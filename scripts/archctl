@@ -65,7 +65,7 @@ case "$1" in
     if [ "${2:-}" = "--systemd" ] && [ -f "$DIR/mvpu25_rv64_systemd.dtb" ]; then
       USE_DTB="$DIR/mvpu25_rv64_systemd.dtb"
     fi
-    "$BIN" -f "$IMG" -b "$USE_DTB" -d "$DISK" -s 500000 --net "$NETIF" --daemon --sock "$SOCK" --log "$LOG"
+    "$BIN" -f "$IMG" -b "$USE_DTB" -d "$DISK" -s 2000000 --net "$NETIF" --daemon --sock "$SOCK" --log "$LOG"
     setup_net || echo "warning: net setup failed (check /dev/tun)"
     ;;
   net)

@@ -4,7 +4,7 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WORK_DIR="$REPO_DIR/build/guest_src"
 MODE="${1:-arch}"
-DISK_MB="${DISK_MB:-768}"
+DISK_MB="${DISK_MB:-1536}"
 
 mkdir -p "$REPO_DIR/guest" "$WORK_DIR"
 

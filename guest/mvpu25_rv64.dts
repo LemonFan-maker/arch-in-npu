@@ -9,6 +9,7 @@
 	chosen {
 		bootargs = "root=/dev/vda rootfstype=f2fs rw earlycon=sbi console=ttyS0 init=/sbin/mvpu-init";
 		stdout-path = "/soc/serial@10000000";
+		rng-seed = <0x524e4753 0x45454430 0x4d565055 0x36393839 0x11223344 0x55667788 0x99aabbcc 0xddeeff00>;
 	};
 
 	memory@80000000 {
@@ -37,6 +38,23 @@
 				compatible = "riscv,cpu-intc";
 			};
 		};
+
+		cpu1: cpu@1 {
+			device_type = "cpu";
+			reg = <1>;
+			status = "okay";
+			compatible = "riscv";
+			riscv,isa = "rv64imafdc";
+			riscv,isa-base = "rv64i";
+			riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "zicntr", "zicsr", "zifencei";
+			mmu-type = "riscv,sv39";
+
+			cpu1_intc: interrupt-controller {
+				#interrupt-cells = <1>;
+				interrupt-controller;
+				compatible = "riscv,cpu-intc";
+			};
+		};
 	};
 
 	soc {
@@ -51,7 +69,7 @@
 			interrupt-controller;
 			reg = <0x0 0x0c000000 0x0 0x4000000>;
 			riscv,ndev = <31>;
-			interrupts-extended = <&cpu0_intc 11 &cpu0_intc 9>;
+			interrupts-extended = <&cpu0_intc 11 &cpu0_intc 9 &cpu1_intc 11 &cpu1_intc 9>;
 		};
 
 		serial@10000000 {
