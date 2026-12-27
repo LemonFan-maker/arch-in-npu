@@ -10,12 +10,14 @@ The Arch Linux guest running inside MVPU 2.5 even ships its own Linux 7.4 kernel
 
 ## Highlights
 
-- **Full Arch Linux inside MVPU 2.5**: boots mainline Linux `7.4.0` with Sv39 virtual memory, Landlock LSM, `pacman`, `bash`, and optional `systemd` / `systemd-udevd`.
+- **Full Arch Linux inside MVPU 2.5**: boots mainline Linux `7.4.0` (`SMP PREEMPT`) with Sv39 virtual memory, Landlock LSM, `pacman`, `bash`, and optional `systemd` / `systemd-udevd`.
+- **Dual-core MVPU 2.5 SMP (`--smp 2`)**: boots real 2-CPU Linux 7.4 SMP across both 1.45 GHz MVPU 2.5 cores (`cores=0x3`, `nproc=2`) via concurrent dual-subcmd `RUN_STALE`, SBI `HSM`/`IPI`/`RFENCE`, shared monotonic `timer_us`, Peterson-locked AMO and stores, and an O(1)-invalidated 16 KB SRAM write-through D-cache (`0x19670000`).
+- **4 MB on-chip VLM L2 victim cache (`--vlm-l2`)**: places a 16384-line exclusive victim L2 cache in MT6989's 7 MB on-chip VLM (`0x02000000`, `vlm_usage=7MB, vlm_force=1`), preserving contents across `RUN_STALE` slices and cutting DRAM writebacks by up to **65.0%** (`614,760` to `215,290`).
 - **0.4% to 0.8% host CPU overhead**: the Android ARM64 process reuses a single kernel command via `MDW_CMD_IOCTL_RUN_STALE` and bridges UART, disk, network, and NPU ioctls.
 - **Persistent, expandable F2FS disk with SSH preinstalled**: root filesystem lives in `/data/local/tmp/arch_riscv64.f2fs` (default `1.5 GiB`, auto-sized with `+512 MB` headroom), preinstalls `openssh` and 12 CLI tools (`nano`, `vim`, `htop`, `tmux`, `less`, `tree`, `jq`, `which`, `fastfetch`, `wget`, `git`, `python`), seeds Linux 7.4 CRNG via `chosen/rng-seed`, and expands offline on Android with `/system/bin/resize.f2fs`.
 - **Android network sharing and SSH**: `virtio-net` (`eth0` at `172.29.0.2`) bridges to Android `mvpu0` (`172.29.0.1`) via `ioctl(TUNSETIFF)` with NAT over `wlan0` or cellular (`SSH-2.0-OpenSSH_10.6`, `9.08 ms` ping).
-- **Dynamic IMEM Block JIT (`src/mvpu_jit.c`) + native L1 `fast_mem`**: compiles hot kernel RV64I/C basic blocks into ~76 KB of 1.45 GHz `RV32IMAC` IMEM (`0x1960d000..0x1961ff7f`) with direct block chaining, per-block `miss_tail`, `VL` check reuse, and caller-saved register caching; combined with signature-scanned (zero-hardcode) L1-backed `memset`/`memcpy`/`strlen` (`cache_zero_line` skips DRAM reads), full cold-boot `--demo` drops to **`76.49 s` IP / `77.37 s` wall** (`3.21 MIPS` equivalent, `0.6%` host CPU).
-- **Zero-copy `/dev/mdla0` NPU driver**: guest CMA DMA allocations share the same `/dev/apusys` DMA-BUF IOVA mapping as the host, delivering `91.2 GOPS` (`23 us`) from Arch Linux userspace.
+- **Dynamic IMEM Block JIT (`src/mvpu_jit.c`) + native L1 `fast_mem`**: compiles hot kernel RV64I/C basic blocks into ~76 KB of 1.45 GHz `RV32IMAC` IMEM (`0x1960d000..0x1961ff7f`) with direct block chaining, per-block `miss_tail`, `VL` check reuse, and caller-saved register caching; combined with signature-scanned (zero-hardcode) L1-backed `memset`/`memcpy`/`strlen` (`cache_zero_line` skips DRAM reads), full single-core UP cold-boot `--demo` drops to **`76.49 s` IP / `77.37 s` wall** (`3.21 MIPS` equivalent, `0.6%` host CPU).
+- **Zero-copy `/dev/mdla0` NPU driver**: guest CMA DMA allocations share the same `/dev/apusys` DMA-BUF IOVA mapping as the host, delivering up to `95.3 GOPS` (`22 us`) from Arch Linux userspace.
 - **Persistent daemon console**: `archctl start` keeps Arch Linux running in the background across USB/ADB disconnects; `archctl attach` reconnects anytime (`Ctrl-]` detaches without shutting down).
 - **Fast-boot RV32IMA mode included**: boots Linux `6.1.14` + BusyBox nommu in `17.21 s` from a `7.5 KB` IMEM VM core.
 
@@ -59,7 +61,11 @@ Measured on iQOO Neo9S Pro.
 
 | Mode | Kernel / Rootfs | Time | Host CPU | Guest Speed | L1 Hit | TLB Hit |
 | --- | --- | --- | --- | --- | --- | --- |
-| `mvpu_arch` (JIT v5 + `fast_mem` `--demo`) | Full cold boot, login, `uname`, `pacman --version`, `mdla_test`, F2FS write, `poweroff` | 77.37 s (76.49 s IP) | 0.6% | 3.21 MIPS eq. (3.04 MIPS / 232.8M + 204.5K `fmem`) | 99.12% | 99.36% |
+| `mvpu_arch --smp 2` (`-s 200000 --demo`) | Dual-core MVPU 2.5 SMP (`cores=0x3`, `nproc=2`, `mdla_test`, F2FS, `poweroff`) | 356.78 s (347.83 s IP) | 0.7% | 1.30 MIPS (450.7M instrs) | 92.91% | 99.19% |
+| `mvpu_arch --smp 1 --vlm-l2` (SMP kernel, no `fmem`) | Full cold-boot `--demo` with 4 MB VLM L2 (`l2=687K/2.30M`, 23.0%) | 87.13 s (85.14 s IP) | 0.7% | 3.04 MIPS (wb=215,290, -65.0%) | 99.15% | 99.41% |
+| `mvpu_arch --smp 1` (SMP kernel, no L2, no `fmem`) | Full cold-boot `--demo` baseline for VLM L2 comparison | 90.78 s (89.71 s IP) | 0.5% | 3.07 MIPS (wb=614,760) | 99.16% | 99.42% |
+| `mvpu_arch --smp 1 --vlm-l2` (SMP kernel + `fmem`) | Full cold-boot `--demo` (`l2=642K/2.38M`, 21.3%, `fmem=212,709`) | 89.12 s (88.02 s IP) | 0.5% | 2.97 MIPS (wb=233,577, -62.0%) | 99.13% | 99.38% |
+| `mvpu_arch` (UP kernel, JIT v5 + `fast_mem` `--demo`) | Full cold boot, login, `uname`, `pacman --version`, `mdla_test`, F2FS write, `poweroff` | 77.37 s (76.49 s IP) | 0.6% | 3.21 MIPS eq. (3.04 MIPS / 232.8M + 204.5K `fmem`) | 99.12% | 99.36% |
 | `mvpu_arch` (JIT v5 `--demo`) | Full cold boot, login, `uname`, `pacman --version`, `mdla_test`, F2FS write, `poweroff` | 79.93 s (78.07 s IP) | 0.8% | 3.15 MIPS (245.7M instrs) | 99.19% | 99.40% |
 | `mvpu_arch` (JIT v4 `--demo`) | Full cold boot, login, `uname`, `pacman --version`, `mdla_test`, F2FS write, `poweroff` | 80.38 s (78.55 s IP) | 0.8% | 3.13 MIPS (245.8M instrs) | 99.15% | 99.40% |
 | `mvpu_arch` (pre-JIT `RUN_STALE` `--demo`) | Full cold boot, login, `uname`, `pacman --version`, `mdla_test`, F2FS write, `poweroff` | 84.57 s (83.59 s IP) | 0.4% | 2.94 MIPS (245.9M instrs) | 99.19% | 99.41% |
@@ -95,6 +101,18 @@ Full `--demo` with JIT v4 (`526` slices, `245.8M` instrs): **`78.55 s` IP / `3.1
 
 JIT v5 excludes dead `.init.text` (`jit_text_hi = 0x803dd000`) and skips `< 4`-op non-loop blocks (`78.07 s` IP / `3.15 MIPS`). Adding signature-scanned L1-backed `memset`/`memcpy`/`strlen` (`fast_mem`, with `cache_zero_line` avoiding DRAM reads on 256B zero fills) brings full `--demo` to **`76.49 s` IP / `77.37 s` wall** (`jit=111/77600B/537984/6822247`, `fmem=204515`, `wb=517894`, `-7.10 s` IP / **`-7.20 s` wall** vs pre-JIT `RUN_STALE`).
 
+### Dual-Core MVPU 2.5 SMP & 4 MB VLM L2 on MT6989
+
+| Test | Configuration | Result | Notes |
+| --- | --- | --- | --- |
+| `--smp 1 -n 5` (10M) | 128 KB L1 only | 3.10 s IP (3.23 MIPS) | `wb=51,338` |
+| `--smp 1 --vlm-l2 -n 5` (10M) | 128 KB L1 + 4 MB VLM L2 | 3.05 s IP (3.28 MIPS) | `wb=11,660` (-77.3%), `l2=28,453/48,934` (36.8%) |
+| `--smp 2 -n 20` | Dual-core, direct DRAM data | 13.00 s IP (0.79 MIPS) | `cores=0x3`, `Brought up 1 node, 2 CPUs` |
+| `--smp 2 -n 20` | Dual-core + 16 KB O(1) SRAM D-cache | 9.59 s IP (1.06 MIPS, +34.2%) | `cores=0x3`, `cache=95.95%`, `tlb=99.75%` |
+| `--smp 2 -s 200000 --demo` | Full dual-core Arch Linux cold boot | 347.83 s IP / 356.78 s wall | `cores=0x3`, `nproc=2`, `450.7M` instrs, `mdla=95.3 GOPS` |
+
+Use `-s 200000` (or keep single-slice IP time well under 5 s) in `--smp 2` mode to avoid MT6989 `mtk-smmu-v3` abort/timeout handling on long single subcommands.
+
 ### `/dev/mdla0` Zero-Copy NPU Offload
 
 <table>
@@ -103,8 +121,8 @@ JIT v5 excludes dead `.init.text` (`jit_text_hi = 0x803dd000`) and skips `< 4`-o
 <tr><th>Operation</th><th>Shape</th><th>CMA IOVA</th><th>IP Time</th><th>Throughput</th><th>Cores</th><th>Accuracy</th></tr>
 </thead>
 <tbody>
-<tr><td>INT8 GEMM</td><td><code>[64x64] x [64x64]</code></td><td><code>0xb1211000</code></td><td>23 us</td><td>22.8 GOPS</td><td><code>0x1</code></td><td>4096/4096</td></tr>
-<tr><td>INT8 GEMM</td><td><code>[128x64] x [64x128]</code></td><td><code>0xbdc00000</code></td><td>23 us</td><td>91.2 GOPS</td><td><code>0x1</code></td><td>16384/16384</td></tr>
+<tr><td>INT8 GEMM</td><td><code>[64x64] x [64x64]</code></td><td><code>0xb20cd000</code></td><td>15 us</td><td>35.0 GOPS</td><td><code>0x1</code></td><td>4096/4096</td></tr>
+<tr><td>INT8 GEMM</td><td><code>[128x64] x [64x128]</code></td><td><code>0xbdc00000</code></td><td>22 us</td><td>95.3 GOPS</td><td><code>0x1</code></td><td>16384/16384</td></tr>
 </tbody>
 </table>
 

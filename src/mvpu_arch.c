@@ -470,7 +470,7 @@ static int mvpu_runner_init(struct mvpu_arch_runner *mr, uint32_t ram_size,
     memset(mr->m_smp.vaddr, 0, sizeof(struct mvpu_smp_shared));
     memset(mr->m_code.vaddr, 0, align_up(code_aligned, 4096));
     memcpy(mr->m_code.vaddr, imem, imem_len);
-    mvpu_jit_init(&mr->jit, 0x80001000U, 0x803dd000U);
+    mvpu_jit_init(&mr->jit, 0x80001000U, 0x80403000U);
     memcpy(mr->m_jit.vaddr, mr->jit.code, MVPU64_JIT_SIZE);
     memset(mr->m_jtbl.vaddr, 0, align_up(jtbl_bytes, 4096));
     mr->jit.dirty = 0U;
@@ -1394,7 +1394,7 @@ static void patch_dtb_rng_seed(uint8_t *dtb, size_t dtb_len)
 static uint32_t find_kernel_sig(const uint8_t *img, size_t img_len,
     const uint8_t *sig, size_t sig_len)
 {
-    size_t max_off = img_len < 0x3dd000U ? img_len : 0x3dd000U;
+    size_t max_off = img_len < 0x420000U ? img_len : 0x420000U;
     for (size_t i = 0x2000U; i + sig_len <= max_off; i += 2) {
         if (memcmp(img + i, sig, sig_len) == 0)
             return 0x80000000U + (uint32_t)i;
@@ -1837,7 +1837,7 @@ int main(int argc, char **argv)
         ch->use_cache = use_cache;
         ch->jit_enable = use_jit;
         ch->jit_text_lo = 0x80001000U;
-        ch->jit_text_hi = 0x803dd000U;
+        ch->jit_text_hi = 0x80403000U;
         ch->memset_pc = memset_pc;
         ch->memcpy_pc = memcpy_pc;
         ch->strlen_pc = strlen_pc;
