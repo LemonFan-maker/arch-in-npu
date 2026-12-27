@@ -16,9 +16,14 @@
 #define MVPU64_EXIT_VIRTIO_BLK 3U
 #define MVPU64_EXIT_MDLA 4U
 #define MVPU64_EXIT_VIRTIO_NET 5U
+#define MVPU64_EXIT_SBI_HSM 6U
+#define MVPU64_EXIT_SBI_IPI 7U
+#define MVPU64_EXIT_SBI_RFENCE 8U
 #define MVPU64_EXIT_POWEROFF 0x5555U
 #define MVPU64_EXIT_REBOOT 0x7777U
 #define MVPU64_EXIT_FAULT 0xdeadU
+
+#define MVPU64_MAX_HARTS 2U
 
 struct mvpu_rv64_cpu {
     uint64_t x[32];
@@ -50,6 +55,8 @@ struct mvpu_plic_state {
     uint32_t enable;
     uint32_t threshold;
     uint32_t claimed;
+    uint32_t enable1;
+    uint32_t threshold1;
 };
 
 struct mvpu_uart_state {
@@ -124,6 +131,33 @@ struct mvpu_mdla_mmio_state {
     uint32_t doorbell;
 };
 
+struct mvpu_smp_shared {
+    volatile uint32_t flag[MVPU64_MAX_HARTS];
+    volatile uint32_t turn;
+    volatile uint32_t rfence_gen;
+    volatile uint32_t dev_flag[MVPU64_MAX_HARTS];
+    volatile uint32_t dev_turn;
+    volatile uint32_t ipi_pending[MVPU64_MAX_HARTS];
+    volatile uint32_t hsm_state[MVPU64_MAX_HARTS];
+    volatile uint64_t timer_us;
+    struct mvpu_plic_state plic;
+    struct mvpu_uart_state uart;
+    struct mvpu_virtio_blk_state vblk;
+    struct mvpu_virtio_net_state vnet;
+    struct mvpu_mdla_mmio_state mdla;
+};
+
+#define MVPU64_JIT_BASE 0x0000e000U
+#define MVPU64_JIT_SIZE 0x00011f80U
+#define MVPU64_JIT_SLOTS 2048U
+#define MVPU64_JIT_SLOT_MASK (MVPU64_JIT_SLOTS - 1U)
+#define MVPU64_JIT_HOT_N 32U
+
+struct mvpu_jit_slot {
+    uint32_t pc_lo;
+    uint32_t entry;
+};
+
 struct mvpu_rv64_ctrl {
     uint32_t ram_iova;
     uint32_t ram_size;
@@ -142,6 +176,30 @@ struct mvpu_rv64_ctrl {
     uint32_t tx_tail;
     uint32_t rx_head;
     uint32_t rx_tail;
+    uint32_t jit_enable;
+    uint32_t jit_hits;
+    uint32_t jit_instrs;
+    uint32_t jit_text_lo;
+    uint32_t jit_text_hi;
+    uint32_t memset_pc;
+    uint32_t memcpy_pc;
+    uint32_t strlen_pc;
+    uint32_t fast_mem_calls;
+    uint32_t hart_id;
+    uint32_t smp_mode;
+    uint32_t hsm_state;
+    uint32_t sbi_req_hart;
+    uint32_t sbi_req_mask;
+    uint32_t ipi_pending;
+    uint32_t rfence_gen;
+    uint32_t amo_lock_iova;
+    uint32_t vlm_l2_base;
+    uint32_t vlm_l2_flags; // bit0=init, bit1=flush_all
+    uint32_t vlm_l2_hits;
+    uint32_t vlm_l2_misses;
+    uint64_t sbi_req_a0;
+    uint64_t sbi_req_a1;
+    uint32_t jit_hot_pc[MVPU64_JIT_HOT_N];
     uint32_t pad0;
     struct mvpu_rv64_cpu cpu;
     struct mvpu_plic_state plic;

@@ -41,14 +41,17 @@ $(BUILD)/mvpu_rv64_bin.h: $(BUILD)/mvpu_rv64_core.bin
 $(BUILD)/mdla5_emit.o: src/mdla5_emit.c include/mdla5.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/mvpu_arch.o: src/mvpu_arch.c include/apusys_open.h include/mvpu25_isa.h include/mvpu_rv64_abi.h include/mdla5.h $(BUILD)/mvpu_rv64_bin.h | $(BUILD)
+$(BUILD)/mvpu_jit.o: src/mvpu_jit.c include/mvpu_jit.h include/mvpu_rv64_abi.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/mvpu_arch: $(BUILD)/apusys_open.o $(BUILD)/mvpu25_isa.o $(BUILD)/mdla5_emit.o $(BUILD)/mvpu_arch.o
+$(BUILD)/mvpu_arch.o: src/mvpu_arch.c include/apusys_open.h include/mvpu25_isa.h include/mvpu_rv64_abi.h include/mvpu_jit.h include/mdla5.h $(BUILD)/mvpu_rv64_bin.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/mvpu_arch: $(BUILD)/apusys_open.o $(BUILD)/mvpu25_isa.o $(BUILD)/mdla5_emit.o $(BUILD)/mvpu_jit.o $(BUILD)/mvpu_arch.o
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@
 
-$(BUILD)/mvpu_arch_host: src/mvpu_arch.c src/mvpu_rv64_core.c src/mdla5_emit.c include/mvpu_rv64_abi.h include/softfp.h include/mdla5.h | $(BUILD)
-	$(HOST_CC) -O2 -Wall -Wextra -Werror -std=c11 -DHOST_SIM -Iinclude src/mvpu_arch.c src/mvpu_rv64_core.c src/mdla5_emit.c -o $@
+$(BUILD)/mvpu_arch_host: src/mvpu_arch.c src/mvpu_rv64_core.c src/mdla5_emit.c src/mvpu_jit.c include/mvpu_rv64_abi.h include/mvpu_jit.h include/softfp.h include/mdla5.h | $(BUILD)
+	$(HOST_CC) -O2 -Wall -Wextra -Werror -std=c11 -DHOST_SIM -pthread -Iinclude src/mvpu_arch.c src/mvpu_rv64_core.c src/mdla5_emit.c src/mvpu_jit.c -o $@
 
 $(BUILD)/mvpu_vm_core.o: src/mvpu_vm_core.c include/mvpu_vm_abi.h | $(BUILD)
 	$(RV_CC) --target=riscv32 -march=rv32imac -mabi=ilp32 -O2 -ffreestanding -fno-builtin -fno-stack-protector -fno-jump-tables -Iinclude -c $< -o $@
