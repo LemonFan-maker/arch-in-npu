@@ -131,6 +131,18 @@ struct mvpu_mdla_mmio_state {
     uint32_t doorbell;
 };
 
+struct mvpu_smp_vlm_locks {
+    volatile uint32_t flag[MVPU64_MAX_HARTS];
+    volatile uint32_t turn;
+    volatile uint32_t rfence_gen;
+    volatile uint32_t dev_flag[MVPU64_MAX_HARTS];
+    volatile uint32_t dev_turn;
+    volatile uint32_t ipi_pending[MVPU64_MAX_HARTS];
+    volatile uint32_t stop_req;
+    volatile uint32_t l2_inv_req;
+    volatile uint32_t active_mask;
+};
+
 struct mvpu_smp_shared {
     volatile uint32_t flag[MVPU64_MAX_HARTS];
     volatile uint32_t turn;
@@ -138,6 +150,9 @@ struct mvpu_smp_shared {
     volatile uint32_t dev_flag[MVPU64_MAX_HARTS];
     volatile uint32_t dev_turn;
     volatile uint32_t ipi_pending[MVPU64_MAX_HARTS];
+    volatile uint32_t stop_req;
+    volatile uint32_t l2_inv_req;
+    volatile uint32_t active_mask;
     volatile uint32_t hsm_state[MVPU64_MAX_HARTS];
     volatile uint64_t timer_us;
     struct mvpu_plic_state plic;
@@ -147,8 +162,8 @@ struct mvpu_smp_shared {
     struct mvpu_mdla_mmio_state mdla;
 };
 
-#define MVPU64_JIT_BASE 0x0000e000U
-#define MVPU64_JIT_SIZE 0x00011f80U
+#define MVPU64_JIT_BASE 0x00010000U
+#define MVPU64_JIT_SIZE 0x0000ff80U
 #define MVPU64_JIT_SLOTS 2048U
 #define MVPU64_JIT_SLOT_MASK (MVPU64_JIT_SLOTS - 1U)
 #define MVPU64_JIT_HOT_N 32U

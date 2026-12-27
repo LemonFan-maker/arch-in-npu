@@ -19,11 +19,11 @@
 #define SRAM_JIT_CTX 0x1964ec00U
 #define SRAM_JIT_HOT_CNT 0x1964ed00U
 #define SRAM_CACHE_DATA 0x19650000U
-#define SRAM_JIT_TABLE 0x19670000U
+#define SRAM_JIT_TABLE 0x19679000U
 #define SRAM_SMP_DC_DATA 0x19670000U
-#define SRAM_SMP_DC_TAGS 0x19674000U
-#define SRAM_SMP_DC_REV 0x19674100U
-#define SMP_DC_LINES 64U
+#define SRAM_SMP_DC_TAGS 0x19678000U
+#define SRAM_SMP_DC_REV 0x19678400U
+#define SMP_DC_LINES 128U
 #define SMP_DC_MASK (SMP_DC_LINES - 1U)
 _Static_assert(offsetof(struct mvpu_rv64_cpu, pc) == 0x200, "cpu.pc offset");
 
@@ -76,12 +76,18 @@ struct sv39_tlb_entry {
 #define L2_TAG_SHIFT (CACHE_LINE_SHIFT + 14U)
 #define L2_DATA_OFF 0x10000U
 
+#define SMP_L2_LINES 8192U
+#define SMP_L2_MASK (SMP_L2_LINES - 1U)
+#define SMP_L2_TAG_SHIFT (CACHE_LINE_SHIFT + 13U)
+#define SMP_L2_TAGS_OFF 0x8000U
+#define SMP_L2_DATA_OFF 0x10000U
+
 #ifndef HOST_SIM
 typedef uint32_t (*jit_tramp_fn)(uint32_t cur_gen, uint32_t rem, uint32_t entry);
 #define mvpu_jit_tramp ((jit_tramp_fn)MVPU64_JIT_BASE)
 typedef void (*simd_copy256_fn)(uint32_t dst, uint32_t src);
 #define mvpu_simd_copy256 ((simd_copy256_fn)0x00004040U)
-static inline void smp_amo_lock(struct mvpu_smp_shared *s, uint32_t me)
+static inline void smp_amo_lock(struct mvpu_smp_vlm_locks *s, uint32_t me)
 {
     uint32_t other = me ^ 1U;
     s->flag[me] = 1U;
@@ -91,12 +97,12 @@ static inline void smp_amo_lock(struct mvpu_smp_shared *s, uint32_t me)
     while (s->flag[other] && s->turn == other)
         ;
 }
-static inline void smp_amo_unlock(struct mvpu_smp_shared *s, uint32_t me)
+static inline void smp_amo_unlock(struct mvpu_smp_vlm_locks *s, uint32_t me)
 {
     __asm__ volatile("fence rw,rw" ::: "memory");
     s->flag[me] = 0U;
 }
-static inline void smp_dev_lock(struct mvpu_smp_shared *s, uint32_t me)
+static inline void smp_dev_lock(struct mvpu_smp_vlm_locks *s, uint32_t me)
 {
     uint32_t other = me ^ 1U;
     s->dev_flag[me] = 1U;
@@ -106,7 +112,7 @@ static inline void smp_dev_lock(struct mvpu_smp_shared *s, uint32_t me)
     while (s->dev_flag[other] && s->dev_turn == other)
         ;
 }
-static inline void smp_dev_unlock(struct mvpu_smp_shared *s, uint32_t me)
+static inline void smp_dev_unlock(struct mvpu_smp_vlm_locks *s, uint32_t me)
 {
     __asm__ volatile("fence rw,rw" ::: "memory");
     s->dev_flag[me] = 0U;
@@ -143,22 +149,22 @@ static void mvpu_simd_copy256(uint8_t *dst, const uint8_t *src)
 {
     memcpy(dst, src, CACHE_LINE_SIZE);
 }
-static inline void smp_amo_lock(struct mvpu_smp_shared *s, uint32_t me)
+static inline void smp_amo_lock(struct mvpu_smp_vlm_locks *s, uint32_t me)
 {
     (void)s; (void)me;
     pthread_mutex_lock(&g_host_amo_mtx);
 }
-static inline void smp_amo_unlock(struct mvpu_smp_shared *s, uint32_t me)
+static inline void smp_amo_unlock(struct mvpu_smp_vlm_locks *s, uint32_t me)
 {
     (void)s; (void)me;
     pthread_mutex_unlock(&g_host_amo_mtx);
 }
-static inline void smp_dev_lock(struct mvpu_smp_shared *s, uint32_t me)
+static inline void smp_dev_lock(struct mvpu_smp_vlm_locks *s, uint32_t me)
 {
     (void)s; (void)me;
     pthread_mutex_lock(&g_host_dev_mtx);
 }
-static inline void smp_dev_unlock(struct mvpu_smp_shared *s, uint32_t me)
+static inline void smp_dev_unlock(struct mvpu_smp_vlm_locks *s, uint32_t me)
 {
     (void)s; (void)me;
     pthread_mutex_unlock(&g_host_dev_mtx);
@@ -216,8 +222,10 @@ struct vm64_ctx {
     uint32_t fast_mem_calls;
     uint32_t hart_id;
     uint32_t smp_mode;
+    uint32_t smp_guest;
     uint32_t hsm_state;
     struct mvpu_smp_shared *amo_lock;
+    struct mvpu_smp_vlm_locks *vlm_locks;
     struct mvpu_plic_state *plic;
     struct mvpu_uart_state *uart;
     struct mvpu_virtio_blk_state *vblk;
@@ -226,11 +234,14 @@ struct vm64_ctx {
     uint32_t vlm_l2_base;
     uint32_t *l2_tags;
     uint8_t *l2_data;
+    uint32_t smp_l2_en;
     uint32_t l2_hits;
     uint32_t l2_misses;
     uint32_t *smp_dc_tags;
     uint16_t *smp_dc_rev;
     uint8_t *smp_dc_data;
+    uint32_t i_page_bm0;
+    uint32_t i_page_bm1;
     uint32_t jit_hits;
     uint32_t jit_instrs;
     uint32_t jit_hot_idx;
@@ -356,6 +367,75 @@ static void l2_flush_all(struct vm64_ctx *v)
     }
 }
 
+static inline uint8_t *smp_l2_ensure(struct vm64_ctx *v, uint32_t line_ofs)
+{
+    uint32_t idx = (line_ofs >> CACHE_LINE_SHIFT) & SMP_L2_MASK;
+    uint32_t tag = line_ofs >> SMP_L2_TAG_SHIFT;
+    uint32_t cur = v->l2_tags[idx];
+    uint8_t *l2_line = v->l2_data + (idx << CACHE_LINE_SHIFT);
+    if ((cur & (CACHE_TAG_VALID | CACHE_TAG_MASK)) == (CACHE_TAG_VALID | tag)) {
+        v->l2_hits++;
+        return l2_line;
+    }
+    v->l2_misses++;
+    if ((cur & (CACHE_TAG_VALID | CACHE_TAG_DIRTY)) == (CACHE_TAG_VALID | CACHE_TAG_DIRTY)) {
+        uint32_t ev_ofs = ((cur & CACHE_TAG_MASK) << SMP_L2_TAG_SHIFT) | (idx << CACHE_LINE_SHIFT);
+        v->wbs++;
+#ifndef HOST_SIM
+        mvpu_simd_copy256(v->ram_iova + ev_ofs, (uint32_t)(uintptr_t)l2_line);
+#else
+        mvpu_simd_copy256(v->ram + ev_ofs, l2_line);
+#endif
+    }
+#ifndef HOST_SIM
+    mvpu_simd_copy256((uint32_t)(uintptr_t)l2_line, v->ram_iova + line_ofs);
+#else
+    mvpu_simd_copy256(l2_line, v->ram + line_ofs);
+#endif
+    v->l2_tags[idx] = tag | CACHE_TAG_VALID;
+    return l2_line;
+}
+
+static inline void smp_l2_mark_dirty(struct vm64_ctx *v, uint32_t line_ofs)
+{
+    uint32_t idx = (line_ofs >> CACHE_LINE_SHIFT) & SMP_L2_MASK;
+    v->l2_tags[idx] |= CACHE_TAG_DIRTY;
+}
+
+static void smp_l2_flush_inv(struct vm64_ctx *v)
+{
+    for (uint32_t idx = 0; idx < SMP_L2_LINES; idx++) {
+        uint32_t cur = v->l2_tags[idx];
+        if ((cur & (CACHE_TAG_VALID | CACHE_TAG_DIRTY)) == (CACHE_TAG_VALID | CACHE_TAG_DIRTY)) {
+            uint32_t ev_ofs = ((cur & CACHE_TAG_MASK) << SMP_L2_TAG_SHIFT) | (idx << CACHE_LINE_SHIFT);
+            uint8_t *l2_line = v->l2_data + (idx << CACHE_LINE_SHIFT);
+            v->wbs++;
+#ifndef HOST_SIM
+            mvpu_simd_copy256(v->ram_iova + ev_ofs, (uint32_t)(uintptr_t)l2_line);
+#else
+            mvpu_simd_copy256(v->ram + ev_ofs, l2_line);
+#endif
+        }
+        v->l2_tags[idx] = 0U;
+    }
+}
+
+#ifdef HOST_SIM
+void mvpu_rv64_host_smp_l2_flush(uint8_t *ram_ptr)
+{
+    pthread_mutex_lock(&g_host_amo_mtx);
+    for (uint32_t idx = 0; idx < SMP_L2_LINES; idx++) {
+        uint32_t cur = g_host_l2_tags[idx];
+        if ((cur & (CACHE_TAG_VALID | CACHE_TAG_DIRTY)) == (CACHE_TAG_VALID | CACHE_TAG_DIRTY)) {
+            uint32_t ev_ofs = ((cur & CACHE_TAG_MASK) << SMP_L2_TAG_SHIFT) | (idx << CACHE_LINE_SHIFT);
+            memcpy(ram_ptr + ev_ofs, g_host_l2_data + (idx << CACHE_LINE_SHIFT), CACHE_LINE_SIZE);
+        }
+        g_host_l2_tags[idx] = 0U;
+    }
+    pthread_mutex_unlock(&g_host_amo_mtx);
+}
+#endif
+
 __attribute__((noinline))
 static void smp_inv_l1(struct vm64_ctx *v)
 {
@@ -369,6 +449,8 @@ static void smp_inv_l1(struct vm64_ctx *v)
         v->smp_dc_tags[i] = 0U;
         v->smp_dc_rev[i] = 0xffffU;
     }
+    v->i_page_bm0 = 0U;
+    v->i_page_bm1 = 0U;
     vl_bump_data_pc(v, 1);
     l0_clear_all(v);
 }
@@ -388,15 +470,13 @@ static inline void smp_inv_dr(struct vm64_ctx *v)
     v->vl_cur_gen = v->vl_gen | (SRAM_CPU(v)->priv & 1U);
 }
 
-static inline void smp_inv_line(struct vm64_ctx *v, uint32_t ofs)
+static inline void smp_inv_i_line(struct vm64_ctx *v, uint32_t ofs)
 {
-    uint32_t didx = (ofs >> CACHE_LINE_SHIFT) & SMP_DC_MASK;
-    uint16_t dr = v->smp_dc_rev[didx];
-    v->smp_dc_tags[didx] = 0U;
-    if (dr < VL_SIZE) {
-        if (VL_DR_TBL(v)[dr].ptr == v->smp_dc_data + (didx << CACHE_LINE_SHIFT))
-            VL_DR_TBL(v)[dr].tag0 = 0U;
-        v->smp_dc_rev[didx] = 0xffffU;
+    uint32_t pb = (ofs >> 12) & 63U;
+    if (pb < 32U) {
+        if (!(v->i_page_bm0 & (1U << pb))) return;
+    } else {
+        if (!(v->i_page_bm1 & (1U << (pb - 32U)))) return;
     }
     uint32_t set = (ofs >> CACHE_LINE_SHIFT) & CACHE_SET_MASK;
     uint32_t tag = (ofs >> CACHE_TAG_SHIFT) & CACHE_TAG_MASK;
@@ -416,6 +496,31 @@ static inline void smp_inv_line(struct vm64_ctx *v, uint32_t ofs)
             r = v->rev_dw[slot];
             if (r < VL_SIZE) { if (VL_DW_TBL(v)[r].ptr == line) VL_DW_TBL(v)[r].tag0 = 0U; v->rev_dw[slot] = 0xffffU; }
         }
+    }
+}
+
+static inline void smp_inv_line(struct vm64_ctx *v, uint32_t ofs)
+{
+    uint32_t didx = (ofs >> CACHE_LINE_SHIFT) & SMP_DC_MASK;
+    uint16_t dr = v->smp_dc_rev[didx];
+    v->smp_dc_tags[didx] = 0U;
+    if (dr < VL_SIZE) {
+        if (VL_DR_TBL(v)[dr].ptr == v->smp_dc_data + (didx << CACHE_LINE_SHIFT))
+            VL_DR_TBL(v)[dr].tag0 = 0U;
+        v->smp_dc_rev[didx] = 0xffffU;
+    }
+    smp_inv_i_line(v, ofs);
+}
+
+static inline void smp_dc_inv_only(struct vm64_ctx *v, uint32_t ofs)
+{
+    uint32_t didx = (ofs >> CACHE_LINE_SHIFT) & SMP_DC_MASK;
+    uint16_t dr = v->smp_dc_rev[didx];
+    v->smp_dc_tags[didx] = 0U;
+    if (dr < VL_SIZE) {
+        if (VL_DR_TBL(v)[dr].ptr == v->smp_dc_data + (didx << CACHE_LINE_SHIFT))
+            VL_DR_TBL(v)[dr].tag0 = 0U;
+        v->smp_dc_rev[didx] = 0xffffU;
     }
 }
 
@@ -467,15 +572,31 @@ static uint8_t *cache_miss(struct vm64_ctx *v, uint32_t ofs, uint32_t set, uint3
     if (!v->smp_mode && v->vlm_l2_base)
         l2_st = l2_fetch_line(v, new_ofs, line);
     if (!l2_st) {
+        if (v->smp_mode && v->smp_l2_en) {
+            smp_amo_lock(v->vlm_locks, v->hart_id);
+            uint8_t *l2p = smp_l2_ensure(v, new_ofs);
 #ifndef HOST_SIM
-        mvpu_simd_copy256((uint32_t)(uintptr_t)line, v->ram_iova + new_ofs);
+            mvpu_simd_copy256((uint32_t)(uintptr_t)line, (uint32_t)(uintptr_t)l2p);
 #else
-        mvpu_simd_copy256(line, v->ram + new_ofs);
+            mvpu_simd_copy256(line, l2p);
 #endif
+            smp_amo_unlock(v->vlm_locks, v->hart_id);
+        } else {
+#ifndef HOST_SIM
+            mvpu_simd_copy256((uint32_t)(uintptr_t)line, v->ram_iova + new_ofs);
+#else
+            mvpu_simd_copy256(line, v->ram + new_ofs);
+#endif
+        }
     }
     uint32_t dirty = (is_write && !v->smp_mode) || (l2_st == 2) ? CACHE_TAG_DIRTY : 0U;
     v->tags[slot] = tag | CACHE_TAG_VALID | dirty;
     v->lru[set] = (uint8_t)(way ^ 1U);
+    if (v->smp_mode) {
+        uint32_t pb = (new_ofs >> 12) & 63U;
+        if (pb < 32U) v->i_page_bm0 |= (1U << pb);
+        else v->i_page_bm1 |= (1U << (pb - 32U));
+    }
     return line;
 }
 
@@ -538,12 +659,31 @@ static void cache_flush_all(struct vm64_ctx *v)
 
 static inline uint8_t ram_ld1(struct vm64_ctx *v, uint32_t ofs)
 {
-    return (v->use_cache && !v->smp_mode) ? *cache_lookup(v, ofs, 0) : v->ram[ofs];
+    if (v->smp_mode) {
+        if (v->smp_l2_en) {
+            smp_amo_lock(v->vlm_locks, v->hart_id);
+            uint8_t val = smp_l2_ensure(v, ofs & ~CACHE_LINE_MASK)[ofs & CACHE_LINE_MASK];
+            smp_amo_unlock(v->vlm_locks, v->hart_id);
+            return val;
+        }
+        return v->ram[ofs];
+    }
+    return v->use_cache ? *cache_lookup(v, ofs, 0) : v->ram[ofs];
 }
 
 static inline uint16_t ram_ld2(struct vm64_ctx *v, uint32_t ofs)
 {
     if (!v->use_cache || v->smp_mode) {
+        if (v->smp_mode && v->smp_l2_en && (ofs & CACHE_LINE_MASK) <= CACHE_LINE_SIZE - 2U) {
+            smp_amo_lock(v->vlm_locks, v->hart_id);
+            const uint8_t *p = smp_l2_ensure(v, ofs & ~CACHE_LINE_MASK) + (ofs & CACHE_LINE_MASK);
+            uint16_t val = ((ofs & 1U) == 0U) ? *(const uint16_t *)p :
+                ((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+            smp_amo_unlock(v->vlm_locks, v->hart_id);
+            return val;
+        }
+        if (v->smp_mode && v->smp_l2_en)
+            return (uint16_t)ram_ld1(v, ofs) | ((uint16_t)ram_ld1(v, ofs + 1U) << 8);
         if ((ofs & 1U) == 0) return *(const uint16_t *)(v->ram + ofs);
         return (uint16_t)v->ram[ofs] | ((uint16_t)v->ram[ofs + 1U] << 8);
     }
@@ -558,6 +698,17 @@ static inline uint16_t ram_ld2(struct vm64_ctx *v, uint32_t ofs)
 static inline uint32_t ram_ld4(struct vm64_ctx *v, uint32_t ofs)
 {
     if (!v->use_cache || v->smp_mode) {
+        if (v->smp_mode && v->smp_l2_en && (ofs & CACHE_LINE_MASK) <= CACHE_LINE_SIZE - 4U) {
+            smp_amo_lock(v->vlm_locks, v->hart_id);
+            const uint8_t *p = smp_l2_ensure(v, ofs & ~CACHE_LINE_MASK) + (ofs & CACHE_LINE_MASK);
+            uint32_t val = ((ofs & 3U) == 0U) ? *(const uint32_t *)p :
+                ((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
+            smp_amo_unlock(v->vlm_locks, v->hart_id);
+            return val;
+        }
+        if (v->smp_mode && v->smp_l2_en)
+            return (uint32_t)ram_ld1(v, ofs) | ((uint32_t)ram_ld1(v, ofs + 1U) << 8) |
+                ((uint32_t)ram_ld1(v, ofs + 2U) << 16) | ((uint32_t)ram_ld1(v, ofs + 3U) << 24);
         if ((ofs & 3U) == 0) return *(const uint32_t *)(v->ram + ofs);
         return (uint32_t)v->ram[ofs] | ((uint32_t)v->ram[ofs + 1U] << 8) |
             ((uint32_t)v->ram[ofs + 2U] << 16) | ((uint32_t)v->ram[ofs + 3U] << 24);
@@ -574,8 +725,22 @@ static inline uint32_t ram_ld4(struct vm64_ctx *v, uint32_t ofs)
 
 static inline uint64_t ram_ld8(struct vm64_ctx *v, uint32_t ofs)
 {
-    if (v->smp_mode && v->amo_lock) {
-        smp_amo_lock(v->amo_lock, v->hart_id);
+    if (v->smp_mode && v->vlm_locks) {
+        if (v->smp_l2_en && (ofs & CACHE_LINE_MASK) <= CACHE_LINE_SIZE - 8U) {
+            smp_amo_lock(v->vlm_locks, v->hart_id);
+            const uint8_t *p = smp_l2_ensure(v, ofs & ~CACHE_LINE_MASK) + (ofs & CACHE_LINE_MASK);
+            uint32_t lo, hi;
+            if ((ofs & 3U) == 0U) {
+                const uint32_t *w = (const uint32_t *)p;
+                lo = w[0]; hi = w[1];
+            } else {
+                lo = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+                hi = (uint32_t)p[4] | ((uint32_t)p[5] << 8) | ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
+            }
+            smp_amo_unlock(v->vlm_locks, v->hart_id);
+            return (uint64_t)lo | ((uint64_t)hi << 32);
+        }
+        smp_amo_lock(v->vlm_locks, v->hart_id);
         uint32_t lo, hi;
         if ((ofs & 3U) == 0U) {
             const volatile uint32_t *w = (const volatile uint32_t *)(v->ram + ofs);
@@ -587,7 +752,7 @@ static inline uint64_t ram_ld8(struct vm64_ctx *v, uint32_t ofs)
             hi = (uint32_t)v->ram[ofs + 4U] | ((uint32_t)v->ram[ofs + 5U] << 8) |
                 ((uint32_t)v->ram[ofs + 6U] << 16) | ((uint32_t)v->ram[ofs + 7U] << 24);
         }
-        smp_amo_unlock(v->amo_lock, v->hart_id);
+        smp_amo_unlock(v->vlm_locks, v->hart_id);
         return (uint64_t)lo | ((uint64_t)hi << 32);
     }
     if (!v->use_cache) {
@@ -607,10 +772,22 @@ static inline uint64_t ram_ld8(struct vm64_ctx *v, uint32_t ofs)
 static inline void ram_st1(struct vm64_ctx *v, uint32_t ofs, uint8_t val)
 {
     if (v->smp_mode) {
-        if (v->amo_lock) smp_amo_lock(v->amo_lock, v->hart_id);
-        *(volatile uint8_t *)(v->ram + ofs) = val;
-        smp_inv_line(v, ofs);
-        if (v->amo_lock) smp_amo_unlock(v->amo_lock, v->hart_id);
+        uint32_t line_ofs = ofs & ~CACHE_LINE_MASK;
+        uint32_t lo = ofs & CACHE_LINE_MASK;
+        uint32_t didx = (ofs >> CACHE_LINE_SHIFT) & SMP_DC_MASK;
+        uint32_t want = line_ofs | v->vl_gen;
+        if (v->vlm_locks) smp_amo_lock(v->vlm_locks, v->hart_id);
+        if (v->smp_l2_en) {
+            uint8_t *l2p = smp_l2_ensure(v, line_ofs);
+            l2p[lo] = val;
+            smp_l2_mark_dirty(v, line_ofs);
+        } else {
+            *(volatile uint8_t *)(v->ram + ofs) = val;
+        }
+        if (v->smp_dc_tags[didx] == want)
+            v->smp_dc_data[(didx << CACHE_LINE_SHIFT) + lo] = val;
+        if (v->vlm_locks) smp_amo_unlock(v->vlm_locks, v->hart_id);
+        smp_inv_i_line(v, ofs);
         return;
     }
     if (v->use_cache) *cache_lookup(v, ofs, 1) = val;
@@ -620,14 +797,43 @@ static inline void ram_st1(struct vm64_ctx *v, uint32_t ofs, uint8_t val)
 static inline void ram_st2(struct vm64_ctx *v, uint32_t ofs, uint16_t val)
 {
     if (!v->use_cache || v->smp_mode) {
-        if (v->smp_mode && v->amo_lock) smp_amo_lock(v->amo_lock, v->hart_id);
+        if (v->smp_mode) {
+            uint32_t line_ofs = ofs & ~CACHE_LINE_MASK;
+            uint32_t lo = ofs & CACHE_LINE_MASK;
+            uint32_t didx = (ofs >> CACHE_LINE_SHIFT) & SMP_DC_MASK;
+            uint32_t want = line_ofs | v->vl_gen;
+            if (v->smp_l2_en && lo > CACHE_LINE_SIZE - 2U) {
+                ram_st1(v, ofs, (uint8_t)val);
+                ram_st1(v, ofs + 1U, (uint8_t)(val >> 8));
+                return;
+            }
+            if (v->vlm_locks) smp_amo_lock(v->vlm_locks, v->hart_id);
+            if (v->smp_l2_en) {
+                uint8_t *l2p = smp_l2_ensure(v, line_ofs) + lo;
+                if ((lo & 1U) == 0U) *(uint16_t *)l2p = val;
+                else { l2p[0] = (uint8_t)val; l2p[1] = (uint8_t)(val >> 8); }
+                smp_l2_mark_dirty(v, line_ofs);
+            } else {
+                if ((ofs & 1U) == 0) *(volatile uint16_t *)(v->ram + ofs) = val;
+                else { v->ram[ofs] = (uint8_t)val; v->ram[ofs + 1U] = (uint8_t)(val >> 8); }
+            }
+            if (lo <= CACHE_LINE_SIZE - 2U) {
+                if (v->smp_dc_tags[didx] == want) {
+                    uint8_t *dp = v->smp_dc_data + (didx << CACHE_LINE_SHIFT) + lo;
+                    if ((lo & 1U) == 0U) *(uint16_t *)dp = val;
+                    else { dp[0] = (uint8_t)val; dp[1] = (uint8_t)(val >> 8); }
+                }
+            } else {
+                smp_dc_inv_only(v, ofs);
+                smp_dc_inv_only(v, ofs + 1U);
+            }
+            if (v->vlm_locks) smp_amo_unlock(v->vlm_locks, v->hart_id);
+            smp_inv_i_line(v, ofs);
+            if (((ofs + 1U) & ~CACHE_LINE_MASK) != line_ofs) smp_inv_i_line(v, ofs + 1U);
+            return;
+        }
         if ((ofs & 1U) == 0) *(volatile uint16_t *)(v->ram + ofs) = val;
         else { v->ram[ofs] = (uint8_t)val; v->ram[ofs + 1U] = (uint8_t)(val >> 8); }
-        if (v->smp_mode) {
-            smp_inv_line(v, ofs);
-            if (((ofs + 1U) & ~CACHE_LINE_MASK) != (ofs & ~CACHE_LINE_MASK)) smp_inv_line(v, ofs + 1U);
-            if (v->amo_lock) smp_amo_unlock(v->amo_lock, v->hart_id);
-        }
         return;
     }
     if ((ofs & CACHE_LINE_MASK) <= CACHE_LINE_SIZE - 2U) {
@@ -644,16 +850,53 @@ static inline void ram_st2(struct vm64_ctx *v, uint32_t ofs, uint16_t val)
 static inline void ram_st4(struct vm64_ctx *v, uint32_t ofs, uint32_t val)
 {
     if (!v->use_cache || v->smp_mode) {
-        if (v->smp_mode && v->amo_lock) smp_amo_lock(v->amo_lock, v->hart_id);
+        if (v->smp_mode) {
+            uint32_t line_ofs = ofs & ~CACHE_LINE_MASK;
+            uint32_t lo = ofs & CACHE_LINE_MASK;
+            uint32_t didx = (ofs >> CACHE_LINE_SHIFT) & SMP_DC_MASK;
+            uint32_t want = line_ofs | v->vl_gen;
+            if (v->smp_l2_en && lo > CACHE_LINE_SIZE - 4U) {
+                for (uint32_t i = 0; i < 4U; i++) ram_st1(v, ofs + i, (uint8_t)(val >> (i * 8U)));
+                return;
+            }
+            if (v->vlm_locks) smp_amo_lock(v->vlm_locks, v->hart_id);
+            if (v->smp_l2_en) {
+                uint8_t *l2p = smp_l2_ensure(v, line_ofs) + lo;
+                if ((lo & 3U) == 0U) *(uint32_t *)l2p = val;
+                else {
+                    l2p[0] = (uint8_t)val; l2p[1] = (uint8_t)(val >> 8);
+                    l2p[2] = (uint8_t)(val >> 16); l2p[3] = (uint8_t)(val >> 24);
+                }
+                smp_l2_mark_dirty(v, line_ofs);
+            } else {
+                if ((ofs & 3U) == 0) *(volatile uint32_t *)(v->ram + ofs) = val;
+                else {
+                    v->ram[ofs] = (uint8_t)val; v->ram[ofs + 1U] = (uint8_t)(val >> 8);
+                    v->ram[ofs + 2U] = (uint8_t)(val >> 16); v->ram[ofs + 3U] = (uint8_t)(val >> 24);
+                }
+            }
+            if (lo <= CACHE_LINE_SIZE - 4U) {
+                if (v->smp_dc_tags[didx] == want) {
+                    uint8_t *dp = v->smp_dc_data + (didx << CACHE_LINE_SHIFT) + lo;
+                    if ((lo & 3U) == 0U) *(uint32_t *)dp = val;
+                    else {
+                        dp[0] = (uint8_t)val; dp[1] = (uint8_t)(val >> 8);
+                        dp[2] = (uint8_t)(val >> 16); dp[3] = (uint8_t)(val >> 24);
+                    }
+                }
+            } else {
+                smp_dc_inv_only(v, ofs);
+                smp_dc_inv_only(v, ofs + 3U);
+            }
+            if (v->vlm_locks) smp_amo_unlock(v->vlm_locks, v->hart_id);
+            smp_inv_i_line(v, ofs);
+            if (((ofs + 3U) & ~CACHE_LINE_MASK) != line_ofs) smp_inv_i_line(v, ofs + 3U);
+            return;
+        }
         if ((ofs & 3U) == 0) *(volatile uint32_t *)(v->ram + ofs) = val;
         else {
             v->ram[ofs] = (uint8_t)val; v->ram[ofs + 1U] = (uint8_t)(val >> 8);
             v->ram[ofs + 2U] = (uint8_t)(val >> 16); v->ram[ofs + 3U] = (uint8_t)(val >> 24);
-        }
-        if (v->smp_mode) {
-            smp_inv_line(v, ofs);
-            if (((ofs + 3U) & ~CACHE_LINE_MASK) != (ofs & ~CACHE_LINE_MASK)) smp_inv_line(v, ofs + 3U);
-            if (v->amo_lock) smp_amo_unlock(v->amo_lock, v->hart_id);
         }
         return;
     }
@@ -675,20 +918,70 @@ static inline void ram_st4(struct vm64_ctx *v, uint32_t ofs, uint32_t val)
 static inline void ram_st8(struct vm64_ctx *v, uint32_t ofs, uint64_t val)
 {
     if (!v->use_cache || v->smp_mode) {
-        if (v->smp_mode && v->amo_lock) smp_amo_lock(v->amo_lock, v->hart_id);
+        if (v->smp_mode) {
+            uint32_t line_ofs = ofs & ~CACHE_LINE_MASK;
+            uint32_t lo = ofs & CACHE_LINE_MASK;
+            uint32_t didx = (ofs >> CACHE_LINE_SHIFT) & SMP_DC_MASK;
+            uint32_t want = line_ofs | v->vl_gen;
+            if (v->smp_l2_en && lo > CACHE_LINE_SIZE - 8U) {
+                ram_st4(v, ofs, (uint32_t)val);
+                ram_st4(v, ofs + 4U, (uint32_t)(val >> 32));
+                return;
+            }
+            if (v->vlm_locks) smp_amo_lock(v->vlm_locks, v->hart_id);
+            if (v->smp_l2_en) {
+                uint8_t *l2p = smp_l2_ensure(v, line_ofs) + lo;
+                if ((lo & 3U) == 0U) {
+                    uint32_t *dw = (uint32_t *)l2p;
+                    dw[0] = (uint32_t)val;
+                    dw[1] = (uint32_t)(val >> 32);
+                } else {
+                    uint32_t vl = (uint32_t)val, vh = (uint32_t)(val >> 32);
+                    for (int i = 0; i < 4; i++) l2p[i] = (uint8_t)(vl >> (i * 8));
+                    for (int i = 0; i < 4; i++) l2p[4 + i] = (uint8_t)(vh >> (i * 8));
+                }
+                smp_l2_mark_dirty(v, line_ofs);
+            } else {
+                if ((ofs & 3U) == 0U) {
+                    volatile uint32_t *w = (volatile uint32_t *)(v->ram + ofs);
+                    w[0] = (uint32_t)val;
+                    w[1] = (uint32_t)(val >> 32);
+                } else {
+                    uint32_t vl = (uint32_t)val, vh = (uint32_t)(val >> 32);
+                    for (int i = 0; i < 4; i++) v->ram[ofs + i] = (uint8_t)(vl >> (i * 8));
+                    for (int i = 0; i < 4; i++) v->ram[ofs + 4 + i] = (uint8_t)(vh >> (i * 8));
+                }
+            }
+            if (lo <= CACHE_LINE_SIZE - 8U) {
+                if (v->smp_dc_tags[didx] == want) {
+                    uint8_t *dp = v->smp_dc_data + (didx << CACHE_LINE_SHIFT) + lo;
+                    if ((lo & 3U) == 0U) {
+                        uint32_t *dw = (uint32_t *)dp;
+                        dw[0] = (uint32_t)val;
+                        dw[1] = (uint32_t)(val >> 32);
+                    } else {
+                        uint32_t vl = (uint32_t)val, vh = (uint32_t)(val >> 32);
+                        for (int i = 0; i < 4; i++) dp[i] = (uint8_t)(vl >> (i * 8));
+                        for (int i = 0; i < 4; i++) dp[4 + i] = (uint8_t)(vh >> (i * 8));
+                    }
+                }
+            } else {
+                smp_dc_inv_only(v, ofs);
+                smp_dc_inv_only(v, ofs + 7U);
+            }
+            if (v->vlm_locks) smp_amo_unlock(v->vlm_locks, v->hart_id);
+            smp_inv_i_line(v, ofs);
+            if (((ofs + 7U) & ~CACHE_LINE_MASK) != line_ofs) smp_inv_i_line(v, ofs + 7U);
+            return;
+        }
         if ((ofs & 3U) == 0U) {
             volatile uint32_t *w = (volatile uint32_t *)(v->ram + ofs);
             w[0] = (uint32_t)val;
             w[1] = (uint32_t)(val >> 32);
         } else {
-            uint32_t lo = (uint32_t)val, hi = (uint32_t)(val >> 32);
-            for (int i = 0; i < 4; i++) v->ram[ofs + i] = (uint8_t)(lo >> (i * 8));
-            for (int i = 0; i < 4; i++) v->ram[ofs + 4 + i] = (uint8_t)(hi >> (i * 8));
-        }
-        if (v->smp_mode) {
-            smp_inv_line(v, ofs);
-            if (((ofs + 7U) & ~CACHE_LINE_MASK) != (ofs & ~CACHE_LINE_MASK)) smp_inv_line(v, ofs + 7U);
-            if (v->amo_lock) smp_amo_unlock(v->amo_lock, v->hart_id);
+            uint32_t vl = (uint32_t)val, vh = (uint32_t)(val >> 32);
+            for (int i = 0; i < 4; i++) v->ram[ofs + i] = (uint8_t)(vl >> (i * 8));
+            for (int i = 0; i < 4; i++) v->ram[ofs + 4 + i] = (uint8_t)(vh >> (i * 8));
         }
         return;
     } else if ((ofs & 7U) == 0U && (ofs & CACHE_LINE_MASK) <= CACHE_LINE_SIZE - 8U) {
@@ -750,7 +1043,7 @@ __attribute__((noinline))
 static uint64_t mmio_read(struct vm64_ctx *v, uint64_t addr, uint32_t size)
 {
     uint64_t res = 0ULL;
-    if (v->smp_mode) smp_dev_lock(v->amo_lock, v->hart_id);
+    if (v->smp_mode) smp_dev_lock(v->vlm_locks, v->hart_id);
     // plic
     if (addr >= 0x0c000000ULL && addr < 0x10000000ULL) {
         struct mvpu_plic_state *pl = v->plic;
@@ -893,14 +1186,14 @@ static uint64_t mmio_read(struct vm64_ctx *v, uint64_t addr, uint32_t size)
         }
     }
 out:
-    if (v->smp_mode) smp_dev_unlock(v->amo_lock, v->hart_id);
+    if (v->smp_mode) smp_dev_unlock(v->vlm_locks, v->hart_id);
     return res;
 }
 
 __attribute__((noinline))
 static void mmio_write(struct vm64_ctx *v, uint64_t addr, uint64_t val, uint32_t size)
 {
-    if (v->smp_mode) smp_dev_lock(v->amo_lock, v->hart_id);
+    if (v->smp_mode) smp_dev_lock(v->vlm_locks, v->hart_id);
     // PLIC
     if (addr >= 0x0c000000ULL && addr < 0x10000000ULL) {
         struct mvpu_plic_state *pl = v->plic;
@@ -1066,7 +1359,7 @@ static void mmio_write(struct vm64_ctx *v, uint64_t addr, uint64_t val, uint32_t
         }
     }
 out:
-    if (v->smp_mode) smp_dev_unlock(v->amo_lock, v->hart_id);
+    if (v->smp_mode) smp_dev_unlock(v->vlm_locks, v->hart_id);
 }
 
 __attribute__((noinline))
@@ -1182,11 +1475,22 @@ static int vmem_read_slow(struct vm64_ctx *v, uint64_t va, uint32_t size, uint64
                 v->hits++;
             } else {
                 v->misses++;
+                if (v->smp_l2_en) {
+                    smp_amo_lock(v->vlm_locks, v->hart_id);
+                    uint8_t *l2p = smp_l2_ensure(v, line_ofs);
 #ifndef HOST_SIM
-                mvpu_simd_copy256((uint32_t)(uintptr_t)base, v->ram_iova + line_ofs);
+                    mvpu_simd_copy256((uint32_t)(uintptr_t)base, (uint32_t)(uintptr_t)l2p);
 #else
-                mvpu_simd_copy256(base, v->ram + line_ofs);
+                    mvpu_simd_copy256(base, l2p);
 #endif
+                    smp_amo_unlock(v->vlm_locks, v->hart_id);
+                } else {
+#ifndef HOST_SIM
+                    mvpu_simd_copy256((uint32_t)(uintptr_t)base, v->ram_iova + line_ofs);
+#else
+                    mvpu_simd_copy256(base, v->ram + line_ofs);
+#endif
+                }
                 v->smp_dc_tags[didx] = want;
             }
             vl_insert(VL_DR_TBL(v), v->smp_dc_rev, didx, base, va, v->vl_cur_gen);
@@ -1644,12 +1948,13 @@ static void handle_sbi(struct vm64_ctx *v)
     }
     if (eid == 0x52464e43ULL) { // SBI_EXT_RFENCE
         tlb_flush(v);
-        if (v->smp_mode && v->amo_lock) {
-            smp_inv_l1(v);
-            smp_dev_lock(v->amo_lock, v->hart_id);
-            uint32_t ng = v->amo_lock->rfence_gen + 1U;
-            v->amo_lock->rfence_gen = ng;
-            smp_dev_unlock(v->amo_lock, v->hart_id);
+        if (v->smp_guest && v->vlm_locks) {
+            if (v->smp_mode) smp_inv_l1(v);
+            else if (v->use_cache) cache_flush_all(v);
+            if (v->smp_mode) smp_dev_lock(v->vlm_locks, v->hart_id);
+            uint32_t ng = v->vlm_locks->rfence_gen + 1U;
+            v->vlm_locks->rfence_gen = ng;
+            if (v->smp_mode) smp_dev_unlock(v->vlm_locks, v->hart_id);
             v->ctrl->rfence_gen = ng;
             uint64_t a1 = c->x[11];
             uint32_t mask = (a1 == ~0ULL) ? ((1U << MVPU64_MAX_HARTS) - 1U) :
@@ -1666,10 +1971,10 @@ static void handle_sbi(struct vm64_ctx *v)
             uint64_t a1 = c->x[11];
             uint32_t mask = (a1 == ~0ULL) ? ((1U << MVPU64_MAX_HARTS) - 1U) :
                 ((a1 < 32ULL) ? (uint32_t)(a0 << a1) & ((1U << MVPU64_MAX_HARTS) - 1U) : 0U);
-            if (v->smp_mode && v->amo_lock) {
+            if (v->smp_guest && v->vlm_locks) {
                 for (uint32_t h = 0; h < MVPU64_MAX_HARTS; h++) {
                     if (mask & (1U << h))
-                        v->amo_lock->ipi_pending[h] = 1U;
+                        v->vlm_locks->ipi_pending[h] = 1U;
                 }
                 v->ctrl->sbi_req_mask = mask;
                 v->exit_code = MVPU64_EXIT_SBI_IPI;
@@ -1686,7 +1991,7 @@ static void handle_sbi(struct vm64_ctx *v)
     }
     if (eid == 0x48534dULL) { // SBI_EXT_HSM
         if (fid == 0ULL) { // hart_start
-            if (v->smp_mode && v->amo_lock && a0 < MVPU64_MAX_HARTS) {
+            if (v->smp_guest && v->amo_lock && a0 < MVPU64_MAX_HARTS) {
                 v->ctrl->sbi_req_hart = (uint32_t)a0;
                 v->ctrl->sbi_req_a0 = c->x[11];
                 v->ctrl->sbi_req_a1 = c->x[12];
@@ -1700,7 +2005,7 @@ static void handle_sbi(struct vm64_ctx *v)
             return;
         }
         if (fid == 1ULL) { // hart_stop
-            if (v->smp_mode && v->amo_lock) {
+            if (v->smp_guest && v->amo_lock) {
                 v->amo_lock->hsm_state[v->hart_id] = 0U;
                 v->exit_code = MVPU64_EXIT_SBI_HSM;
                 c->x[10] = 0ULL;
@@ -1712,10 +2017,10 @@ static void handle_sbi(struct vm64_ctx *v)
             return;
         }
         if (fid == 2ULL) { // hart_get_status
-            if (a0 >= MVPU64_MAX_HARTS || (!v->smp_mode && a0 != 0ULL)) {
+            if (a0 >= MVPU64_MAX_HARTS || (!v->smp_guest && a0 != 0ULL)) {
                 c->x[10] = (uint64_t)-3LL;
                 c->x[11] = 0ULL;
-            } else if (v->smp_mode && v->amo_lock) {
+            } else if (v->smp_guest && v->amo_lock) {
                 c->x[10] = 0ULL;
                 c->x[11] = v->amo_lock->hsm_state[a0] ? 0ULL : 1ULL; // STARTED=0 STOPPED=1
             } else {
@@ -1902,20 +2207,24 @@ static int exec_amo(struct vm64_ctx *v, uint32_t ir)
     uint32_t sz = (f3 == 2U) ? 4U : 8U;
     uint32_t amo = ir >> 27;
 
-    if (v->smp_mode && v->amo_lock) {
+    if (v->smp_mode && v->vlm_locks) {
         uint64_t pa = 0ULL;
         int acc = (amo == 2U) ? 1 : 2;
         int err = sv39_translate(v, va, acc, &pa);
         if (err) { raise_s_trap(v, (uint64_t)err, va); return 1; }
         if (pa >= MVPU64_RAM_BASE && pa - MVPU64_RAM_BASE <= (uint64_t)v->ram_size - sz) {
             uint32_t ofs = (uint32_t)(pa - MVPU64_RAM_BASE);
+            uint32_t line_ofs = ofs & ~CACHE_LINE_MASK;
+            uint32_t lo = ofs & CACHE_LINE_MASK;
             if (amo == 2U) {
-                smp_amo_lock(v->amo_lock, v->hart_id);
-                uint64_t val = (sz == 4U) ? (uint64_t)(*(volatile uint32_t *)(v->ram + ofs)) :
-                    ((uint64_t)(*(volatile uint32_t *)(v->ram + ofs)) |
-                    ((uint64_t)(*(volatile uint32_t *)(v->ram + ofs + 4U)) << 32));
+                smp_amo_lock(v->vlm_locks, v->hart_id);
+                volatile uint32_t *wptr = v->smp_l2_en ?
+                    (volatile uint32_t *)(smp_l2_ensure(v, line_ofs) + lo) :
+                    (volatile uint32_t *)(v->ram + ofs);
+                uint64_t val = (sz == 4U) ? (uint64_t)wptr[0] :
+                    ((uint64_t)wptr[0] | ((uint64_t)wptr[1] << 32));
                 smp_inv_dr(v);
-                smp_amo_unlock(v->amo_lock, v->hart_id);
+                smp_amo_unlock(v->vlm_locks, v->hart_id);
                 c->lr_addr = va;
                 c->lr_valid = 1U;
                 if (rd) x[rd] = (sz == 4U) ? (uint64_t)(int64_t)(int32_t)val : val;
@@ -1923,15 +2232,16 @@ static int exec_amo(struct vm64_ctx *v, uint32_t ir)
             }
             if (amo == 3U) {
                 if (c->lr_valid && c->lr_addr == va) {
-                    smp_amo_lock(v->amo_lock, v->hart_id);
-                    if (sz == 4U) *(volatile uint32_t *)(v->ram + ofs) = (uint32_t)x[rs2];
-                    else {
-                        *(volatile uint32_t *)(v->ram + ofs) = (uint32_t)x[rs2];
-                        *(volatile uint32_t *)(v->ram + ofs + 4U) = (uint32_t)(x[rs2] >> 32);
-                    }
+                    smp_amo_lock(v->vlm_locks, v->hart_id);
+                    volatile uint32_t *wptr = v->smp_l2_en ?
+                        (volatile uint32_t *)(smp_l2_ensure(v, line_ofs) + lo) :
+                        (volatile uint32_t *)(v->ram + ofs);
+                    if (sz == 4U) wptr[0] = (uint32_t)x[rs2];
+                    else { wptr[0] = (uint32_t)x[rs2]; wptr[1] = (uint32_t)(x[rs2] >> 32); }
+                    if (v->smp_l2_en) smp_l2_mark_dirty(v, line_ofs);
                     smp_inv_line(v, ofs);
                     smp_inv_dr(v);
-                    smp_amo_unlock(v->amo_lock, v->hart_id);
+                    smp_amo_unlock(v->vlm_locks, v->hart_id);
                     c->lr_valid = 0U;
                     if (rd) x[rd] = 0ULL;
                 } else {
@@ -1940,10 +2250,12 @@ static int exec_amo(struct vm64_ctx *v, uint32_t ir)
                 }
                 return 0;
             }
-            smp_amo_lock(v->amo_lock, v->hart_id);
-            uint64_t oldv = (sz == 4U) ? (uint64_t)(*(volatile uint32_t *)(v->ram + ofs)) :
-                ((uint64_t)(*(volatile uint32_t *)(v->ram + ofs)) |
-                ((uint64_t)(*(volatile uint32_t *)(v->ram + ofs + 4U)) << 32));
+            smp_amo_lock(v->vlm_locks, v->hart_id);
+            volatile uint32_t *wptr = v->smp_l2_en ?
+                (volatile uint32_t *)(smp_l2_ensure(v, line_ofs) + lo) :
+                (volatile uint32_t *)(v->ram + ofs);
+            uint64_t oldv = (sz == 4U) ? (uint64_t)wptr[0] :
+                ((uint64_t)wptr[0] | ((uint64_t)wptr[1] << 32));
             uint64_t src = x[rs2];
             uint64_t newv = src;
             int bad = 0;
@@ -1962,11 +2274,12 @@ static int exec_amo(struct vm64_ctx *v, uint32_t ir)
                 default: bad = 1; break;
                 }
                 if (!bad) {
-                    *(volatile uint32_t *)(v->ram + ofs) = (uint32_t)newv;
+                    wptr[0] = (uint32_t)newv;
+                    if (v->smp_l2_en) smp_l2_mark_dirty(v, line_ofs);
                     smp_inv_line(v, ofs);
                 }
                 smp_inv_dr(v);
-                smp_amo_unlock(v->amo_lock, v->hart_id);
+                smp_amo_unlock(v->vlm_locks, v->hart_id);
                 if (bad) { raise_s_trap(v, 2ULL, ir); return 1; }
                 if (rd) x[rd] = (uint64_t)(int64_t)(int32_t)o32;
             } else {
@@ -1983,12 +2296,13 @@ static int exec_amo(struct vm64_ctx *v, uint32_t ir)
                 default: bad = 1; break;
                 }
                 if (!bad) {
-                    *(volatile uint32_t *)(v->ram + ofs) = (uint32_t)newv;
-                    *(volatile uint32_t *)(v->ram + ofs + 4U) = (uint32_t)(newv >> 32);
+                    wptr[0] = (uint32_t)newv;
+                    wptr[1] = (uint32_t)(newv >> 32);
+                    if (v->smp_l2_en) smp_l2_mark_dirty(v, line_ofs);
                     smp_inv_line(v, ofs);
                 }
                 smp_inv_dr(v);
-                smp_amo_unlock(v->amo_lock, v->hart_id);
+                smp_amo_unlock(v->vlm_locks, v->hart_id);
                 if (bad) { raise_s_trap(v, 2ULL, ir); return 1; }
                 if (rd) x[rd] = oldv;
             }
@@ -2265,8 +2579,6 @@ static uint8_t *cache_zero_line(struct vm64_ctx *v, uint32_t ofs)
 __attribute__((noinline))
 static int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
 {
-    if (v->smp_mode)
-        return 0;
     struct mvpu_rv64_cpu *c = SRAM_CPU(v);
     uint64_t *x = c->x;
 
@@ -2300,7 +2612,27 @@ static int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
             uint32_t lo = ofs & CACHE_LINE_MASK;
             uint32_t chunk = CACHE_LINE_SIZE - lo;
             if (chunk > rem) chunk = rem;
-            if (byte == 0U && lo == 0U && chunk == CACHE_LINE_SIZE) {
+            if (v->smp_mode) {
+                uint32_t line_ofs = ofs & ~CACHE_LINE_MASK;
+                uint32_t didx = (ofs >> CACHE_LINE_SHIFT) & SMP_DC_MASK;
+                uint32_t want = line_ofs | v->vl_gen;
+                if (v->vlm_locks) smp_amo_lock(v->vlm_locks, v->hart_id);
+                uint8_t *dp = v->smp_l2_en ? (smp_l2_ensure(v, line_ofs) + lo) : (v->ram + ofs);
+                uint32_t n = chunk;
+                while (n > 0U && (((uintptr_t)dp & 3U) != 0U)) { *dp++ = byte; n--; }
+                while (n >= 4U) { *(uint32_t *)dp = pat; dp += 4; n -= 4U; }
+                while (n > 0U) { *dp++ = byte; n--; }
+                if (v->smp_l2_en) smp_l2_mark_dirty(v, line_ofs);
+                if (v->smp_dc_tags[didx] == want) {
+                    uint8_t *cp = v->smp_dc_data + (didx << CACHE_LINE_SHIFT) + lo;
+                    n = chunk;
+                    while (n > 0U && (((uintptr_t)cp & 3U) != 0U)) { *cp++ = byte; n--; }
+                    while (n >= 4U) { *(uint32_t *)cp = pat; cp += 4; n -= 4U; }
+                    while (n > 0U) { *cp++ = byte; n--; }
+                }
+                if (v->vlm_locks) smp_amo_unlock(v->vlm_locks, v->hart_id);
+                smp_inv_i_line(v, ofs);
+            } else if (byte == 0U && lo == 0U && chunk == CACHE_LINE_SIZE) {
                 cache_zero_line(v, ofs);
             } else {
                 uint8_t *dp = cache_lookup(v, ofs, 1);
@@ -2369,10 +2701,29 @@ static int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
             if (chunk > sc) chunk = sc;
             if (chunk > dc) chunk = dc;
             if (chunk > 64U) chunk = 64U;
-            const uint8_t *sp = cache_lookup(v, sofs, 0);
-            for (uint32_t i = 0; i < chunk; i++) tmp[i] = sp[i];
-            uint8_t *dp = cache_lookup(v, dofs, 1);
-            for (uint32_t i = 0; i < chunk; i++) dp[i] = tmp[i];
+            if (v->smp_mode) {
+                uint32_t sline = sofs & ~CACHE_LINE_MASK;
+                uint32_t dline = dofs & ~CACHE_LINE_MASK;
+                uint32_t didx = (dofs >> CACHE_LINE_SHIFT) & SMP_DC_MASK;
+                uint32_t dwant = dline | v->vl_gen;
+                if (v->vlm_locks) smp_amo_lock(v->vlm_locks, v->hart_id);
+                const uint8_t *sp = v->smp_l2_en ? (smp_l2_ensure(v, sline) + (sofs & CACHE_LINE_MASK)) : (v->ram + sofs);
+                for (uint32_t i = 0; i < chunk; i++) tmp[i] = sp[i];
+                uint8_t *dp = v->smp_l2_en ? (smp_l2_ensure(v, dline) + (dofs & CACHE_LINE_MASK)) : (v->ram + dofs);
+                for (uint32_t i = 0; i < chunk; i++) dp[i] = tmp[i];
+                if (v->smp_l2_en) smp_l2_mark_dirty(v, dline);
+                if (v->smp_dc_tags[didx] == dwant) {
+                    uint8_t *cp = v->smp_dc_data + (didx << CACHE_LINE_SHIFT) + (dofs & CACHE_LINE_MASK);
+                    for (uint32_t i = 0; i < chunk; i++) cp[i] = tmp[i];
+                }
+                if (v->vlm_locks) smp_amo_unlock(v->vlm_locks, v->hart_id);
+                smp_inv_i_line(v, dofs);
+            } else {
+                const uint8_t *sp = cache_lookup(v, sofs, 0);
+                for (uint32_t i = 0; i < chunk; i++) tmp[i] = sp[i];
+                uint8_t *dp = cache_lookup(v, dofs, 1);
+                for (uint32_t i = 0; i < chunk; i++) dp[i] = tmp[i];
+            }
             s += chunk;
             d += chunk;
             rem -= chunk;
@@ -2393,13 +2744,37 @@ static int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
             uint32_t ofs = (uint32_t)(pa - MVPU64_RAM_BASE);
             uint32_t chunk = CACHE_LINE_SIZE - (ofs & CACHE_LINE_MASK);
             if (scanned + chunk > 4096U) chunk = 4096U - scanned;
-            const uint8_t *sp = cache_lookup(v, ofs, 0);
-            for (uint32_t i = 0; i < chunk; i++) {
-                if (sp[i] == 0U) {
-                    x[10] = (uint64_t)(scanned + i);
-                    c->pc = x[1] & ~1ULL;
-                    v->fast_mem_calls++;
-                    return 1;
+            if (v->smp_mode) {
+                uint32_t line_ofs = ofs & ~CACHE_LINE_MASK;
+                uint32_t lo = ofs & CACHE_LINE_MASK;
+                uint32_t didx = (ofs >> CACHE_LINE_SHIFT) & SMP_DC_MASK;
+                if (v->smp_l2_en && v->vlm_locks) smp_amo_lock(v->vlm_locks, v->hart_id);
+                const uint8_t *sp;
+                if (v->smp_dc_tags[didx] == (line_ofs | v->vl_gen))
+                    sp = v->smp_dc_data + (didx << CACHE_LINE_SHIFT) + lo;
+                else if (v->smp_l2_en)
+                    sp = smp_l2_ensure(v, line_ofs) + lo;
+                else
+                    sp = v->ram + ofs;
+                for (uint32_t i = 0; i < chunk; i++) {
+                    if (sp[i] == 0U) {
+                        if (v->smp_l2_en && v->vlm_locks) smp_amo_unlock(v->vlm_locks, v->hart_id);
+                        x[10] = (uint64_t)(scanned + i);
+                        c->pc = x[1] & ~1ULL;
+                        v->fast_mem_calls++;
+                        return 1;
+                    }
+                }
+                if (v->smp_l2_en && v->vlm_locks) smp_amo_unlock(v->vlm_locks, v->hart_id);
+            } else {
+                const uint8_t *sp = cache_lookup(v, ofs, 0);
+                for (uint32_t i = 0; i < chunk; i++) {
+                    if (sp[i] == 0U) {
+                        x[10] = (uint64_t)(scanned + i);
+                        c->pc = x[1] & ~1ULL;
+                        v->fast_mem_calls++;
+                        return 1;
+                    }
                 }
             }
             scanned += chunk;
@@ -2414,8 +2789,8 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
     struct mvpu_rv64_cpu *c = SRAM_CPU(v);
     uint64_t *x = c->x;
 
-    if (v->smp_mode && v->amo_lock) {
-        if (v->hart_id == 0U)
+    if (v->smp_guest && v->amo_lock) {
+        if (v->hart_id == 0U || !v->smp_mode)
             v->amo_lock->timer_us += elapsed_us;
         c->timer = v->amo_lock->timer_us;
     } else {
@@ -2430,17 +2805,19 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
 
     plic_update_seip(v);
 
-    if (v->smp_mode && v->amo_lock) {
+    if (v->smp_mode && v->vlm_locks) {
+        if (v->smp_l2_en && v->ctrl->pad0 && v->vlm_locks->stop_req == v->ctrl->pad0)
+            return 0U;
         smp_inv_dr(v);
-        uint32_t rg = v->amo_lock->rfence_gen;
+        uint32_t rg = v->vlm_locks->rfence_gen;
         if (rg != v->ctrl->rfence_gen) {
             tlb_flush(v);
             smp_inv_l1(v);
             v->ctrl->rfence_gen = rg;
         }
-        if (v->ctrl->ipi_pending || v->amo_lock->ipi_pending[v->hart_id]) {
+        if (v->ctrl->ipi_pending || v->vlm_locks->ipi_pending[v->hart_id]) {
             v->ctrl->ipi_pending = 0U;
-            v->amo_lock->ipi_pending[v->hart_id] = 0U;
+            v->vlm_locks->ipi_pending[v->hart_id] = 0U;
             c->sip |= (1ULL << 1);
             c->wfi = 0U;
         }
@@ -2495,7 +2872,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
             }
         } else {
             if (c->priv == 1U && (uint32_t)(pc >> 32) == 0xffffffffU &&
-                (c->satp >> 60) == 8ULL && v->use_cache && !v->smp_mode) {
+                (c->satp >> 60) == 8ULL && v->use_cache) {
                 uint32_t plo = (uint32_t)pc;
                 if ((plo == v->memset_pc || plo == v->memcpy_pc || plo == v->strlen_pc) &&
                     plo != 0U && try_fast_mem(v, plo)) {
@@ -3114,11 +3491,13 @@ void mvpu_vm_main(uint32_t ctrl_iova)
     v.ram = ram_ptr;
     v.ram_iova = ctrl->ram_iova;
     v.amo_lock = smp;
+    v.smp_l2_en = (ctrl->smp_mode && ctrl->vlm_l2_base && (ctrl->vlm_l2_flags & 4U)) ? 1U : 0U;
     v.l2_tags = g_host_l2_tags;
     v.l2_data = g_host_l2_data;
     v.smp_dc_tags = g_host_smp_dc_tags[hid];
     v.smp_dc_rev = g_host_smp_dc_rev[hid];
     v.smp_dc_data = g_host_smp_dc_data[hid];
+    v.vlm_locks = smp ? (struct mvpu_smp_vlm_locks *)smp : NULL;
 #else
     struct mvpu_rv64_ctrl *ctrl = (struct mvpu_rv64_ctrl *)(uintptr_t)ctrl_iova;
     uint32_t hid = ctrl->hart_id < MVPU64_MAX_HARTS ? ctrl->hart_id : 0U;
@@ -3137,18 +3516,49 @@ void mvpu_vm_main(uint32_t ctrl_iova)
     v.ram_iova = ctrl->ram_iova;
     v.ram = (uint8_t *)(uintptr_t)v.ram_iova;
     v.amo_lock = (struct mvpu_smp_shared *)(uintptr_t)ctrl->amo_lock_iova;
-    v.l2_tags = (uint32_t *)(uintptr_t)ctrl->vlm_l2_base;
-    v.l2_data = (uint8_t *)(uintptr_t)(ctrl->vlm_l2_base + L2_DATA_OFF);
+    v.smp_l2_en = (ctrl->smp_mode && ctrl->vlm_l2_base && (ctrl->vlm_l2_flags & 4U)) ? 1U : 0U;
+    v.l2_tags = (uint32_t *)(uintptr_t)(ctrl->vlm_l2_base + (ctrl->smp_mode ? SMP_L2_TAGS_OFF : 0U));
+    v.l2_data = (uint8_t *)(uintptr_t)(ctrl->vlm_l2_base + (ctrl->smp_mode ? SMP_L2_DATA_OFF : L2_DATA_OFF));
     v.smp_dc_tags = (uint32_t *)(uintptr_t)SRAM_SMP_DC_TAGS;
     v.smp_dc_rev = (uint16_t *)(uintptr_t)SRAM_SMP_DC_REV;
     v.smp_dc_data = (uint8_t *)(uintptr_t)SRAM_SMP_DC_DATA;
+    v.vlm_locks = ctrl->smp_mode ? (struct mvpu_smp_vlm_locks *)(uintptr_t)(ctrl->vlm_l2_base ? ctrl->vlm_l2_base : ctrl->amo_lock_iova) : NULL;
 #endif
     v.hart_id = hid;
-    v.smp_mode = ctrl->smp_mode;
-    v.vlm_l2_base = v.smp_mode ? 0U : ctrl->vlm_l2_base;
+    v.smp_guest = ctrl->smp_mode ? 1U : 0U;
+    uint32_t solo_fast = (v.smp_guest && (ctrl->vlm_l2_flags & 8U)) ? 1U : 0U;
+    if (v.smp_guest && (ctrl->vlm_l2_flags & 16U)) {
+        ctrl->exit_code = MVPU64_EXIT_WFI;
+        ctrl->instrs_done = 0U;
+        ctrl->cache_hits = 0U;
+        ctrl->cache_misses = 0U;
+        ctrl->cache_writebacks = 0U;
+        ctrl->tlb_hits = 0U;
+        ctrl->tlb_misses = 0U;
+        ctrl->jit_hits = 0U;
+        ctrl->jit_instrs = 0U;
+        ctrl->fast_mem_calls = 0U;
+        ctrl->vlm_l2_hits = 0U;
+        ctrl->vlm_l2_misses = 0U;
+        return;
+    }
+    v.smp_mode = solo_fast ? 0U : ctrl->smp_mode;
+    if (solo_fast)
+        v.smp_l2_en = 0U;
+    v.vlm_l2_base = v.smp_guest ? 0U : ctrl->vlm_l2_base;
     v.l2_hits = 0U;
     v.l2_misses = 0U;
-    if (v.smp_mode && v.amo_lock) {
+    if (v.smp_guest && v.amo_lock) {
+        if (hid == 0U && v.vlm_locks && (ctrl->vlm_l2_flags & 1U)) {
+            uint32_t *lw = (uint32_t *)v.vlm_locks;
+            for (uint32_t i = 0; i < sizeof(struct mvpu_smp_vlm_locks) / 4U; i++)
+                lw[i] = 0U;
+            if (v.smp_l2_en) {
+                for (uint32_t i = 0; i < SMP_L2_LINES; i++)
+                    v.l2_tags[i] = 0U;
+            }
+            ctrl->vlm_l2_flags &= ~1U;
+        }
         if (!v.amo_lock->hsm_state[hid]) {
             ctrl->exit_code = MVPU64_EXIT_WFI;
             ctrl->instrs_done = 0U;
@@ -3185,7 +3595,7 @@ void mvpu_vm_main(uint32_t ctrl_iova)
     v.rx_head = ctrl->rx_head;
     v.rx_tail = ctrl->rx_tail;
     v.exit_code = MVPU64_EXIT_BUDGET;
-    v.jit_enable = v.smp_mode ? 0U : ctrl->jit_enable;
+    v.jit_enable = ctrl->jit_enable;
     v.jit_text_lo = ctrl->jit_text_lo;
     v.jit_text_hi = ctrl->jit_text_hi;
     v.memset_pc = ctrl->memset_pc;
@@ -3203,14 +3613,22 @@ void mvpu_vm_main(uint32_t ctrl_iova)
 #endif
 
     // load sram state
-    uint32_t copy_words = v.smp_mode ? (uint32_t)(sizeof(struct mvpu_rv64_cpu) / 4U) :
+    uint32_t copy_words = v.smp_guest ? (uint32_t)(sizeof(struct mvpu_rv64_cpu) / 4U) :
         (uint32_t)(sizeof(struct sram_state_blk) / 4U);
     const uint32_t *sc = (const uint32_t *)&ctrl->cpu;
     uint32_t *dc = (uint32_t *)&v.s->cpu;
     for (uint32_t i = 0; i < copy_words; i++)
         dc[i] = sc[i];
-    if (v.smp_mode && v.amo_lock)
+    if (v.smp_guest && v.amo_lock)
         v.s->cpu.timer = v.amo_lock->timer_us;
+    if (solo_fast && v.vlm_locks) {
+        ctrl->rfence_gen = v.vlm_locks->rfence_gen;
+        if (v.vlm_locks->ipi_pending[hid]) {
+            v.vlm_locks->ipi_pending[hid] = 0U;
+            v.s->cpu.sip |= (1ULL << 1);
+            v.s->cpu.wfi = 0U;
+        }
+    }
 
     tlb_flush(&v);
     for (uint32_t i = 0; i < VL_SIZE; i++) {
@@ -3227,6 +3645,8 @@ void mvpu_vm_main(uint32_t ctrl_iova)
         for (uint32_t i = 0; i < CACHE_NUM_SETS * 2U; i++) v.tags[i] = 0U;
         for (uint32_t i = 0; i < CACHE_NUM_SETS; i++) v.lru[i] = 0U;
     }
+    v.i_page_bm0 = 0U;
+    v.i_page_bm1 = 0U;
     if (v.smp_mode) {
         for (uint32_t i = 0; i < SMP_DC_LINES; i++) {
             v.smp_dc_tags[i] = 0U;
@@ -3265,7 +3685,21 @@ void mvpu_vm_main(uint32_t ctrl_iova)
 
     if (v.use_cache)
         cache_flush_all(&v);
-    if (v.vlm_l2_base && ((ctrl->vlm_l2_flags & 2U) ||
+    if (v.smp_l2_en && v.vlm_locks) {
+        int need_flush = (v.exit_code == MVPU64_EXIT_VIRTIO_BLK ||
+            v.exit_code == MVPU64_EXIT_VIRTIO_NET ||
+            v.exit_code == MVPU64_EXIT_MDLA ||
+            v.exit_code == MVPU64_EXIT_POWEROFF ||
+            v.exit_code == MVPU64_EXIT_REBOOT);
+        if (need_flush && ctrl->pad0)
+            v.vlm_locks->stop_req = ctrl->pad0;
+        if (need_flush || (ctrl->pad0 && v.vlm_locks->stop_req == ctrl->pad0) || (ctrl->vlm_l2_flags & 2U)) {
+            smp_amo_lock(v.vlm_locks, v.hart_id);
+            smp_l2_flush_inv(&v);
+            smp_amo_unlock(v.vlm_locks, v.hart_id);
+            ctrl->vlm_l2_flags &= ~2U;
+        }
+    } else if (v.vlm_l2_base && ((ctrl->vlm_l2_flags & 2U) ||
         v.exit_code == MVPU64_EXIT_VIRTIO_BLK ||
         v.exit_code == MVPU64_EXIT_VIRTIO_NET ||
         v.exit_code == MVPU64_EXIT_MDLA ||

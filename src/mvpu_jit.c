@@ -325,7 +325,7 @@ static void build_trampoline(struct emit_buf *e)
     uint32_t b2 = e_br_ph(e);
     e_li32(e, R_A1, 0x80001000U);
     uint32_t b3 = e_br_ph(e);
-    e_li32(e, R_A1, 0x803dd000U);
+    e_li32(e, R_A1, 0x80403000U);
     uint32_t b4 = e_br_ph(e);
     e_srli(e, R_A1, R_T0, 1);
     e_lui(e, R_A2, MVPU64_JIT_TBL_ADDR >> 12);
@@ -997,6 +997,8 @@ int mvpu_jit_compile_block(struct mvpu_jit_state *js, const uint8_t *ram,
         int is_term = 0;
         if (!op_supported(ir, &is_term))
             break;
+        if (js->no_stores && (ir & 0x7fU) == 0x23U)
+            break;
         irs[nops] = ir;
         ilens[nops] = ilen;
         pcs[nops] = cur_pc;
@@ -1113,7 +1115,7 @@ int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
             js->seen_cnt[h] = 1U;
         } else {
             js->seen_cnt[h]++;
-            if (js->seen_cnt[h] == 2U) {
+            if (js->seen_cnt[h] == 4U) {
                 if (mvpu_jit_compile_block(js, ram, ram_size, pc) > 0)
                     compiled++;
             }

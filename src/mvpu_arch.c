@@ -471,6 +471,7 @@ static int mvpu_runner_init(struct mvpu_arch_runner *mr, uint32_t ram_size,
     memset(mr->m_code.vaddr, 0, align_up(code_aligned, 4096));
     memcpy(mr->m_code.vaddr, imem, imem_len);
     mvpu_jit_init(&mr->jit, 0x80001000U, 0x80403000U);
+    mr->jit.no_stores = (num_harts > 1U) ? 1U : 0U;
     memcpy(mr->m_jit.vaddr, mr->jit.code, MVPU64_JIT_SIZE);
     memset(mr->m_jtbl.vaddr, 0, align_up(jtbl_bytes, 4096));
     mr->jit.dirty = 0U;
@@ -534,7 +535,7 @@ static int mvpu_runner_init(struct mvpu_arch_runner *mr, uint32_t ram_size,
         uint8_t *e4 = e0 + 0x100;
         wr32(e4 + 0x00, 0x30404208U);
         wr32(e4 + 0x04, (uint32_t)mr->m_jtbl.iova);
-        wr32(e4 + 0x08, 0x19670000U);
+        wr32(e4 + 0x08, 0x19679000U);
         wr32(e4 + 0x0c, (1U << 16) | jtbl_bytes);
         wr32(e4 + 0x10, 0x00010001U);
         wr32(e4 + 0x1c, jtbl_bytes); wr32(e4 + 0x20, jtbl_bytes); wr32(e4 + 0x24, jtbl_bytes);
@@ -594,8 +595,12 @@ static int mvpu_runner_init(struct mvpu_arch_runner *mr, uint32_t ram_size,
             mr->sc[h].vlm_usage = 7U * 1024U * 1024U;
             mr->sc[h].vlm_force = 1U;
         }
-        if (num_harts > 1U)
+        if (num_harts > 1U) {
             mr->sc[h].affinity = 1U << h;
+            mr->sc[h].vlm_usage = 3U * 1024U * 1024U;
+            mr->sc[h].vlm_force = 1U;
+            mr->sc[h].vlm_ctx_id = 1U;
+        }
         mr->sc[h].num_cmdbufs = 2;
         mr->sc[h].cmdbufs = (uint64_t)(uintptr_t)mr->cbs[h];
     }
@@ -618,7 +623,7 @@ static int mvpu_runner_step(struct mvpu_arch_runner *mr, uint32_t *out_ip_us, ui
         apu_buf_sync(&mr->m_ctrl[h], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
     if (mr->num_harts > 1U)
         apu_buf_sync(&mr->m_smp, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
-    if (mr->jit.dirty && mr->num_harts == 1U) {
+    if (mr->jit.dirty) {
         uint32_t jtbl_bytes = MVPU64_JIT_SLOTS * (uint32_t)sizeof(struct mvpu_jit_slot);
         memcpy(mr->m_jit.vaddr, mr->jit.code, MVPU64_JIT_SIZE);
         memcpy(mr->m_jtbl.vaddr, mr->jit.table, jtbl_bytes);
@@ -1402,6 +1407,27 @@ static uint32_t find_kernel_sig(const uint8_t *img, size_t img_len,
     return 0U;
 }
 
+static int hart_is_parked(uint32_t h, struct mvpu_rv64_ctrl *ch,
+    struct mvpu_smp_shared *smp, uint64_t now_timer_us)
+{
+    if (!smp->hsm_state[h])
+        return 1;
+    if (ch->exit_code != MVPU64_EXIT_WFI)
+        return 0;
+    if (ch->ipi_pending || smp->ipi_pending[h])
+        return 0;
+    if (ch->cpu.sip & ch->cpu.sie)
+        return 0;
+    if (h == 0U && ch->rx_head != ch->rx_tail && (smp->uart.ier & 1U))
+        return 0;
+    if (h == 0U && (smp->plic.pending & smp->plic.enable))
+        return 0;
+    if ((ch->cpu.sie & (1ULL << 5)) && ch->cpu.stimecmp != 0ULL &&
+        ch->cpu.stimecmp <= now_timer_us + 2000ULL)
+        return 0;
+    return 1;
+}
+
 static void handle_sbi_hsm(struct mvpu_rv64_ctrl *src_ctrl, struct mvpu_rv64_ctrl **ctrls,
     struct mvpu_smp_shared *smp, uint32_t num_harts, uint32_t src_hart)
 {
@@ -1628,10 +1654,6 @@ int main(int argc, char **argv)
         fprintf(stderr, "invalid --smp %u (supported: 1..%u)\n", num_harts, MVPU64_MAX_HARTS);
         return 1;
     }
-    if (num_harts > 1U) {
-        use_jit = 0U;
-        use_vlm_l2 = 0U;
-    }
 
     if (attach_path)
         return run_attach_client(attach_path);
@@ -1844,7 +1866,10 @@ int main(int argc, char **argv)
         ch->hart_id = h;
         ch->smp_mode = smp_mode;
         ch->amo_lock_iova = smp_iova;
-        if (use_vlm_l2 && h == 0U) {
+        if (smp_mode) {
+            ch->vlm_l2_base = 0x02000000U;
+            ch->vlm_l2_flags = ((h == 0U) ? 1U : 0U) | (use_vlm_l2 ? 4U : 0U);
+        } else if (use_vlm_l2 && h == 0U) {
             ch->vlm_l2_base = 0x02000000U;
             ch->vlm_l2_flags = 1U;
         }
@@ -1872,6 +1897,7 @@ int main(int argc, char **argv)
 
     uint64_t t_boot = now_us();
     uint64_t t_prev = t_boot;
+    uint64_t smp_vtime_us = 0;
     uint64_t tot_instrs = 0, tot_ip_us = 0;
     uint64_t tot_hits = 0, tot_misses = 0, tot_wbs = 0;
     uint64_t tot_tlb_hits = 0, tot_tlb_misses = 0;
@@ -1879,7 +1905,7 @@ int main(int argc, char **argv)
     uint64_t tot_jit_hits = 0, tot_jit_instrs = 0, tot_fmem = 0;
     uint64_t io_reads = 0, io_writes = 0, mdla_calls = 0;
     uint64_t net_tx = 0, net_rx = 0;
-    uint32_t slices = 0, core_mask = 0;
+    uint32_t slices = 0, core_mask = 0, solo_slices = 0;
     int hit_stop = 0;
     size_t auto_pos = 0;
     if (demo_mode) {
@@ -1949,10 +1975,28 @@ int main(int argc, char **argv)
         if (dt > 50000U) dt = 50000U;
         t_prev = t_now;
 
-        for (uint32_t h = 0; h < num_harts; h++)
+        for (uint32_t h = 0; h < num_harts; h++) {
             ctrls[h]->elapsed_us = smp_mode ? 0U : (uint32_t)dt;
-        if (smp_mode)
-            smp->timer_us = t_now - t_boot;
+            ctrls[h]->pad0 = slices + 1U;
+            ctrls[h]->step_budget = budget;
+            ctrls[h]->vlm_l2_flags &= ~(8U | 16U);
+        }
+        if (smp_mode) {
+            smp->timer_us = smp_vtime_us;
+            int p0 = hart_is_parked(0U, ctrls[0], smp, smp->timer_us);
+            int p1 = hart_is_parked(1U, ctrls[1], smp, smp->timer_us);
+            if (!p0 && p1) {
+                ctrls[0]->vlm_l2_flags |= 8U;
+                ctrls[1]->vlm_l2_flags |= 16U;
+                ctrls[1]->step_budget = 0U;
+                solo_slices++;
+            } else if (p0 && !p1) {
+                ctrls[1]->vlm_l2_flags |= 8U;
+                ctrls[0]->vlm_l2_flags |= 16U;
+                ctrls[0]->step_budget = 0U;
+                solo_slices++;
+            }
+        }
         struct mvpu_virtio_net_state *vnet_p = smp_mode ? &smp->vnet : &ctrl->vnet;
         struct mvpu_virtio_blk_state *vblk_p = smp_mode ? &smp->vblk : &ctrl->vblk;
         struct mvpu_mdla_mmio_state *mdla_p = smp_mode ? &smp->mdla : &ctrl->mdla;
@@ -1979,8 +2023,11 @@ int main(int argc, char **argv)
         core_mask |= cores;
         int all_wfi = 1;
         int do_blk = 0, do_net = 0, do_mdla = 0, do_stop = 0;
+        uint32_t max_done = 0U;
         for (uint32_t h = 0; h < num_harts; h++) {
             struct mvpu_rv64_ctrl *ch = ctrls[h];
+            if (ch->instrs_done > max_done)
+                max_done = ch->instrs_done;
             tot_instrs += ch->instrs_done;
             tot_hits += ch->cache_hits;
             tot_misses += ch->cache_misses;
@@ -1998,6 +2045,15 @@ int main(int argc, char **argv)
             else if (ch->exit_code == MVPU64_EXIT_MDLA) do_mdla = 1;
             else if (ch->exit_code == MVPU64_EXIT_SBI_HSM && smp_mode)
                 handle_sbi_hsm(ch, ctrls, smp, num_harts, h);
+            else if (ch->exit_code == MVPU64_EXIT_SBI_IPI && smp_mode) {
+                for (uint32_t t = 0; t < num_harts; t++) {
+                    if (ch->sbi_req_mask & (1U << t)) {
+                        ctrls[t]->ipi_pending = 1U;
+                        if (ctrls[t]->exit_code == MVPU64_EXIT_WFI)
+                            ctrls[t]->exit_code = MVPU64_EXIT_BUDGET;
+                    }
+                }
+            }
             else if (ch->exit_code == MVPU64_EXIT_POWEROFF) {
                 fprintf(stderr, "\nguest poweroff\n");
                 do_stop = 1;
@@ -2009,8 +2065,12 @@ int main(int argc, char **argv)
                 all_wfi = 0;
         }
 #ifndef HOST_SIM
-        if (use_jit && ctrl->jit_enable && !smp_mode)
-            mvpu_jit_record_hot(&mr.jit, ram, ram_size, ctrl->jit_hot_pc, MVPU64_JIT_HOT_N);
+        if (use_jit) {
+            for (uint32_t h = 0; h < num_harts; h++) {
+                if (ctrls[h]->jit_enable)
+                    mvpu_jit_record_hot(&mr.jit, ram, ram_size, ctrls[h]->jit_hot_pc, MVPU64_JIT_HOT_N);
+            }
+        }
 #endif
         if (hit_stop) {
             if (auto_cmd && !cmd_armed) {
@@ -2036,6 +2096,11 @@ int main(int argc, char **argv)
         }
         if (do_stop)
             break;
+        if (smp_mode) {
+            uint64_t vdt = all_wfi ? dt : ((max_done / 100U) ? (uint64_t)(max_done / 100U) : 100ULL);
+            if (!all_wfi && vdt > 5000ULL) vdt = 5000ULL;
+            smp_vtime_us += vdt;
+        }
         if (do_blk || do_net || do_mdla)
             continue;
         if (all_wfi) {
@@ -2100,8 +2165,8 @@ int main(int argc, char **argv)
     jit_blocks = mr.jit.blocks;
     jit_bytes = mr.jit.code_len;
 #endif
-    fprintf(stderr, "\n[stats] smp=%u wall=%.2fs npu_ip=%.2fs host_cpu=%.2fs (%.1f%%) slices=%u cores=0x%x instrs=%" PRIu64 " guest=%.2f MIPS cache=%.2f%% (wb=%" PRIu64 ") l2=%" PRIu64 "/%" PRIu64 " (%.1f%%) tlb=%.2f%% jit=%u/%uB/%" PRIu64 "/%" PRIu64 " fmem=%" PRIu64 " blk_r=%" PRIu64 " blk_w=%" PRIu64 " net_tx=%" PRIu64 " net_rx=%" PRIu64 " mdla=%" PRIu64 " pc=0x%016" PRIx64 "\n",
-        num_harts, wall_s, npu_s, host_cpu_s, host_pct, slices, core_mask, tot_instrs, guest_mips, hit_rate, tot_wbs,
+    fprintf(stderr, "\n[stats] smp=%u wall=%.2fs npu_ip=%.2fs host_cpu=%.2fs (%.1f%%) slices=%u solo=%u cores=0x%x instrs=%" PRIu64 " guest=%.2f MIPS cache=%.2f%% (wb=%" PRIu64 ") l2=%" PRIu64 "/%" PRIu64 " (%.1f%%) tlb=%.2f%% jit=%u/%uB/%" PRIu64 "/%" PRIu64 " fmem=%" PRIu64 " blk_r=%" PRIu64 " blk_w=%" PRIu64 " net_tx=%" PRIu64 " net_rx=%" PRIu64 " mdla=%" PRIu64 " pc=0x%016" PRIx64 "\n",
+        num_harts, wall_s, npu_s, host_cpu_s, host_pct, slices, solo_slices, core_mask, tot_instrs, guest_mips, hit_rate, tot_wbs,
         tot_l2_hits, tot_l2_misses, l2_rate, tlb_rate,
         jit_blocks, jit_bytes, tot_jit_hits, tot_jit_instrs, tot_fmem,
         io_reads, io_writes, net_tx, net_rx, mdla_calls, ctrl->cpu.pc);

@@ -11,7 +11,7 @@
 #define MVPU64_JIT_CODE_OFF 0x100U
 #define MVPU64_JIT_MAX_OPS 40U
 #define MVPU64_VL_MASK_JIT 0x1ff
-#define MVPU64_JIT_TBL_ADDR 0x19670000U
+#define MVPU64_JIT_TBL_ADDR 0x19679000U
 #define MVPU64_JIT_X_ADDR 0x19645400U
 #define MVPU64_JIT_PC_ADDR 0x19645600U
 #define MVPU64_JIT_VL_DR_ADDR 0x19648000U
@@ -25,6 +25,7 @@ struct mvpu_jit_state {
     uint32_t text_lo;
     uint32_t text_hi;
     uint32_t dirty;
+    uint32_t no_stores;
     uint32_t seen_pc[4096];
     uint32_t seen_cnt[4096];
 };

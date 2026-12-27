@@ -11,13 +11,13 @@ The Arch Linux guest running inside MVPU 2.5 even ships its own Linux 7.4 kernel
 ## Highlights
 
 - **Full Arch Linux inside MVPU 2.5**: boots mainline Linux `7.4.0` (`SMP PREEMPT`) with Sv39 virtual memory, Landlock LSM, `pacman`, `bash`, and optional `systemd` / `systemd-udevd`.
-- **Dual-core MVPU 2.5 SMP (`--smp 2`)**: boots real 2-CPU Linux 7.4 SMP across both 1.45 GHz MVPU 2.5 cores (`cores=0x3`, `nproc=2`) via concurrent dual-subcmd `RUN_STALE`, SBI `HSM`/`IPI`/`RFENCE`, shared monotonic `timer_us`, Peterson-locked AMO and stores, and an O(1)-invalidated 16 KB SRAM write-through D-cache (`0x19670000`).
+- **Dual-core MVPU 2.5 SMP (`--smp 2`)**: boots real 2-CPU Linux 7.4 SMP across both 1.45 GHz MVPU 2.5 cores (`cores=0x3`, `nproc=2`) via concurrent dual-subcmd `RUN_STALE`, shared on-chip VLM Peterson locks (`0x02000000`, `vlm_ctx_id=1`, `6.73x` faster than DRAM), a 32 KB write-update SRAM D-cache (`0x19670000`), `i_page_bm` I-cache invalidation filtering, per-line SMP `fast_mem`, dual-core IMEM JIT (`0x19679000` 16 KB table, `no_stores`), guest-proportional `smp_vtime_us` scheduling, and dynamic `solo_fast` 1C/2C switching (full cold-boot `--demo` cut from `356.78 s` to **`197.90 s`** wall, `-44.5%`).
 - **4 MB on-chip VLM L2 victim cache (`--vlm-l2`)**: places a 16384-line exclusive victim L2 cache in MT6989's 7 MB on-chip VLM (`0x02000000`, `vlm_usage=7MB, vlm_force=1`), preserving contents across `RUN_STALE` slices and cutting DRAM writebacks by up to **65.0%** (`614,760` to `215,290`).
 - **0.4% to 0.8% host CPU overhead**: the Android ARM64 process reuses a single kernel command via `MDW_CMD_IOCTL_RUN_STALE` and bridges UART, disk, network, and NPU ioctls.
 - **Persistent, expandable F2FS disk with SSH preinstalled**: root filesystem lives in `/data/local/tmp/arch_riscv64.f2fs` (default `1.5 GiB`, auto-sized with `+512 MB` headroom), preinstalls `openssh` and 12 CLI tools (`nano`, `vim`, `htop`, `tmux`, `less`, `tree`, `jq`, `which`, `fastfetch`, `wget`, `git`, `python`), seeds Linux 7.4 CRNG via `chosen/rng-seed`, and expands offline on Android with `/system/bin/resize.f2fs`.
 - **Android network sharing and SSH**: `virtio-net` (`eth0` at `172.29.0.2`) bridges to Android `mvpu0` (`172.29.0.1`) via `ioctl(TUNSETIFF)` with NAT over `wlan0` or cellular (`SSH-2.0-OpenSSH_10.6`, `9.08 ms` ping).
 - **Dynamic IMEM Block JIT (`src/mvpu_jit.c`) + native L1 `fast_mem`**: compiles hot kernel RV64I/C basic blocks into ~76 KB of 1.45 GHz `RV32IMAC` IMEM (`0x1960d000..0x1961ff7f`) with direct block chaining, per-block `miss_tail`, `VL` check reuse, and caller-saved register caching; combined with signature-scanned (zero-hardcode) L1-backed `memset`/`memcpy`/`strlen` (`cache_zero_line` skips DRAM reads), full single-core UP cold-boot `--demo` drops to **`76.49 s` IP / `77.37 s` wall** (`3.21 MIPS` equivalent, `0.6%` host CPU).
-- **Zero-copy `/dev/mdla0` NPU driver**: guest CMA DMA allocations share the same `/dev/apusys` DMA-BUF IOVA mapping as the host, delivering up to `95.3 GOPS` (`22 us`) from Arch Linux userspace.
+- **Zero-copy `/dev/mdla0` NPU driver**: guest CMA DMA allocations share the same `/dev/apusys` DMA-BUF IOVA mapping as the host, delivering up to `139.8 GOPS` (`15 us`) from Arch Linux userspace.
 - **Persistent daemon console**: `archctl start` keeps Arch Linux running in the background across USB/ADB disconnects; `archctl attach` reconnects anytime (`Ctrl-]` detaches without shutting down).
 - **Fast-boot RV32IMA mode included**: boots Linux `6.1.14` + BusyBox nommu in `17.21 s` from a `7.5 KB` IMEM VM core.
 
@@ -61,7 +61,10 @@ Measured on iQOO Neo9S Pro.
 
 | Mode | Kernel / Rootfs | Time | Host CPU | Guest Speed | L1 Hit | TLB Hit |
 | --- | --- | --- | --- | --- | --- | --- |
-| `mvpu_arch --smp 2` (`-s 200000 --demo`) | Dual-core MVPU 2.5 SMP (`cores=0x3`, `nproc=2`, `mdla_test`, F2FS, `poweroff`) | 356.78 s (347.83 s IP) | 0.7% | 1.30 MIPS (450.7M instrs) | 92.91% | 99.19% |
+| `mvpu_arch --smp 2` (`-s 500000 --demo`) | Dual-core SMP + VLM locks + 32 KB D-cache + `fast_mem` + dual-core JIT + `icount` + `solo_fast` | 197.90 s (194.61 s IP) | 0.6% | 1.34 MIPS (260.4M instrs, 3365 slices, `solo=1108`, `fmem=211.8K`, `jit=146/5.70M`) | 95.29% | 99.14% |
+| `mvpu_arch --smp 2 --no-jit` (`-s 500000 --demo`) | Same dual-core stack without JIT | 206.71 s (200.72 s IP) | 0.9% | 1.46 MIPS (292.2M instrs, 6048 slices, `solo=2791`, `fmem=215.0K`) | 95.34% | 99.18% |
+| `mvpu_arch --smp 2` (`-s 500000 --demo`, no `solo_fast`) | Dual-core + VLM locks + 32 KB D-cache + `fast_mem` + dual-core JIT (wall-clock timer) | 339.07 s (330.57 s IP) | 0.7% | 1.45 MIPS (478.7M instrs, `fmem=297.3K`, `jit=133/19.2M`) | 93.50% | 99.21% |
+| `mvpu_arch --smp 2` (`-s 200000 --demo`, v1) | Dual-core MVPU 2.5 SMP baseline (`cores=0x3`, `nproc=2`, `mdla_test`, F2FS, `poweroff`) | 356.78 s (347.83 s IP) | 0.7% | 1.30 MIPS (450.7M instrs) | 92.91% | 99.19% |
 | `mvpu_arch --smp 1 --vlm-l2` (SMP kernel, no `fmem`) | Full cold-boot `--demo` with 4 MB VLM L2 (`l2=687K/2.30M`, 23.0%) | 87.13 s (85.14 s IP) | 0.7% | 3.04 MIPS (wb=215,290, -65.0%) | 99.15% | 99.41% |
 | `mvpu_arch --smp 1` (SMP kernel, no L2, no `fmem`) | Full cold-boot `--demo` baseline for VLM L2 comparison | 90.78 s (89.71 s IP) | 0.5% | 3.07 MIPS (wb=614,760) | 99.16% | 99.42% |
 | `mvpu_arch --smp 1 --vlm-l2` (SMP kernel + `fmem`) | Full cold-boot `--demo` (`l2=642K/2.38M`, 21.3%, `fmem=212,709`) | 89.12 s (88.02 s IP) | 0.5% | 2.97 MIPS (wb=233,577, -62.0%) | 99.13% | 99.38% |
@@ -109,9 +112,17 @@ JIT v5 excludes dead `.init.text` (`jit_text_hi = 0x803dd000`) and skips `< 4`-o
 | `--smp 1 --vlm-l2 -n 5` (10M) | 128 KB L1 + 4 MB VLM L2 | 3.05 s IP (3.28 MIPS) | `wb=11,660` (-77.3%), `l2=28,453/48,934` (36.8%) |
 | `--smp 2 -n 20` | Dual-core, direct DRAM data | 13.00 s IP (0.79 MIPS) | `cores=0x3`, `Brought up 1 node, 2 CPUs` |
 | `--smp 2 -n 20` | Dual-core + 16 KB O(1) SRAM D-cache | 9.59 s IP (1.06 MIPS, +34.2%) | `cores=0x3`, `cache=95.95%`, `tlb=99.75%` |
-| `--smp 2 -s 200000 --demo` | Full dual-core Arch Linux cold boot | 347.83 s IP / 356.78 s wall | `cores=0x3`, `nproc=2`, `450.7M` instrs, `mdla=95.3 GOPS` |
+| `--smp 2 -n 20` | Dual-core + VLM lock (`667 ns`) + 32 KB write-update D-cache | 7.05 s IP (1.40 MIPS, +77.2%) | `cores=0x3`, `cache=98.10%`, `tlb=99.76%` |
+| `--smp 2 -s 500000 -n 1400` | v3 baseline (VLM lock + 32 KB D-cache) | 63.94 s wall (`61.78 s` IP, `86.98M`) | `blk_r=651`, `clk: Disabling unused clocks` |
+| `--smp 2 --no-jit -s 500000 -n 1400` | v3 + `fast_mem` + `i_page_bm` | 62.38 s wall (`60.23 s` IP, `84.03M`) | `fmem=155,118`, `blk_r=939` (+44.2%) |
+| `--smp 2 -s 500000 -n 1400` | v3 + `fast_mem` + `i_page_bm` + dual-core JIT (`seen=2`) | 74.02 s wall (`71.80 s` IP, `102.0M`) | `jit=139/65376B/5.10M`, `blk_r=1594` (+144.9%), reached `/sbin/mvpu-init` |
+| `--smp 2 -s 500000 -n 1400` | + `icount` + `solo_fast` (`15ms` -> `2ms`) | 50.53 s wall (`49.13 s` IP, `64.97M`) | `solo=56`, `cache=95.95%`, `blk_r=1562` (-31.7% wall vs `74.02 s`) |
+| `--smp 2 -s 200000 --demo` | Full dual-core cold boot (v1 baseline) | 347.83 s IP / 356.78 s wall | `cores=0x3`, `nproc=2`, `450.7M` instrs, `mdla=95.3 GOPS` |
+| `--smp 2 -s 500000 --demo` | Full dual-core cold boot (v3 + `fast_mem` + JIT + `icount` + `solo_fast`) | **194.61 s IP / 197.90 s wall** | `3365` slices, `solo=1108`, `260.4M` instrs, `jit=146/5.70M`, `mdla=139.8 GOPS` |
 
-Use `-s 200000` (or keep single-slice IP time well under 5 s) in `--smp 2` mode to avoid MT6989 `mtk-smmu-v3` abort/timeout handling on long single subcommands.
+MT6989 dual-core VLM hardware note: `0x02000000` is physically shared across both MVPU 2.5 cores only when both subcommands specify the same non-zero `vlm_ctx_id` (here `vlm_usage=3MB, vlm_force=1, vlm_ctx_id=1`). Peterson locking in shared VLM measures `667.4 ns/lock` vs `4490.8 ns/lock` in DRAM (`6.73x`). The experimental 2 MB shared VLM L2 path stays gated behind `--smp 2 --vlm-l2` due to sporadic MT6989 `APU_CID1_MVPU_AXI_0` translation faults near `virtio_blk` probing.
+
+In `--smp 2` mode, keep single-slice IP time well under 5 s to avoid MT6989 `mtk-smmu-v3` abort/timeout handling on long single subcommands.
 
 ### `/dev/mdla0` Zero-Copy NPU Offload
 
