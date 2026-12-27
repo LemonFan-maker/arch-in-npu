@@ -1,0 +1,16 @@
+build/
+direction_b/
+guest/Image
+guest/Image-rv64
+guest/*.f2fs
+guest/*.zst
+guest/*.zip
+*.o
+*.ko
+*.mod
+*.mod.c
+*.elf
+*.bin
+.*.cmd
+Module.symvers
+modules.order

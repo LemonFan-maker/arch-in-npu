@@ -1,0 +1,121 @@
+CC = aarch64-linux-gnu-gcc
+HOST_CC = gcc
+RV_CC = clang
+RV_LD = ld.lld
+RV_OBJCOPY = llvm-objcopy
+DTC = dtc
+CFLAGS = -O2 -Wall -Wextra -Werror -std=c11 -Iinclude -Ibuild
+LDFLAGS = -static
+BUILD = build
+
+.PHONY: all clean test-host arch
+
+all: $(BUILD)/mvpu25.dtb $(BUILD)/mvpu_linux $(BUILD)/mvpu_linux_host $(BUILD)/mvpu_rv_probe arch
+
+arch: $(BUILD)/mvpu25_rv64.dtb $(BUILD)/mvpu25_rv64_systemd.dtb $(BUILD)/mvpu_arch $(BUILD)/mvpu_arch_host
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD)/mvpu25.dtb: guest/mvpu25.dts | $(BUILD)
+	$(DTC) -I dts -O dtb -o $@ $< -S 1536
+
+$(BUILD)/mvpu25_rv64.dtb: guest/mvpu25_rv64.dts | $(BUILD)
+	$(DTC) -I dts -O dtb -o $@ $< -S 2048
+
+$(BUILD)/mvpu25_rv64_systemd.dtb: guest/mvpu25_rv64_systemd.dts | $(BUILD)
+	$(DTC) -I dts -O dtb -o $@ $< -S 2048
+
+$(BUILD)/mvpu_rv64_core.o: src/mvpu_rv64_core.c include/mvpu_rv64_abi.h include/softfp.h | $(BUILD)
+	$(RV_CC) --target=riscv32 -march=rv32imac -mabi=ilp32 -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -fno-jump-tables -Iinclude -c $< -o $@
+
+$(BUILD)/mvpu_rv64_core.elf: $(BUILD)/mvpu_rv64_core.o src/mvpu_vm.ld
+	$(RV_LD) -m elf32lriscv -T src/mvpu_vm.ld $< -o $@
+
+$(BUILD)/mvpu_rv64_core.bin: $(BUILD)/mvpu_rv64_core.elf
+	$(RV_OBJCOPY) -O binary $< $@
+
+$(BUILD)/mvpu_rv64_bin.h: $(BUILD)/mvpu_rv64_core.bin
+	python3 -c 'import sys; b=open(sys.argv[1],"rb").read(); print("static const uint8_t g_mvpu_rv64_bin[] = {" + ",".join(str(x) for x in b) + "};\nstatic const size_t g_mvpu_rv64_bin_len = " + str(len(b)) + ";")' $< > $@
+
+$(BUILD)/mdla5_emit.o: src/mdla5_emit.c include/mdla5.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/mvpu_arch.o: src/mvpu_arch.c include/apusys_open.h include/mvpu25_isa.h include/mvpu_rv64_abi.h include/mdla5.h $(BUILD)/mvpu_rv64_bin.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/mvpu_arch: $(BUILD)/apusys_open.o $(BUILD)/mvpu25_isa.o $(BUILD)/mdla5_emit.o $(BUILD)/mvpu_arch.o
+	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@
+
+$(BUILD)/mvpu_arch_host: src/mvpu_arch.c src/mvpu_rv64_core.c src/mdla5_emit.c include/mvpu_rv64_abi.h include/softfp.h include/mdla5.h | $(BUILD)
+	$(HOST_CC) -O2 -Wall -Wextra -Werror -std=c11 -DHOST_SIM -Iinclude src/mvpu_arch.c src/mvpu_rv64_core.c src/mdla5_emit.c -o $@
+
+$(BUILD)/mvpu_vm_core.o: src/mvpu_vm_core.c include/mvpu_vm_abi.h | $(BUILD)
+	$(RV_CC) --target=riscv32 -march=rv32imac -mabi=ilp32 -O2 -ffreestanding -fno-builtin -fno-stack-protector -fno-jump-tables -Iinclude -c $< -o $@
+
+$(BUILD)/mvpu_vm_core.elf: $(BUILD)/mvpu_vm_core.o src/mvpu_vm.ld
+	$(RV_LD) -m elf32lriscv -T src/mvpu_vm.ld $< -o $@
+
+$(BUILD)/mvpu_vm_core.bin: $(BUILD)/mvpu_vm_core.elf
+	$(RV_OBJCOPY) -O binary $< $@
+
+$(BUILD)/mvpu_vm_bin.h: $(BUILD)/mvpu_vm_core.bin
+	python3 -c 'import sys; b=open(sys.argv[1],"rb").read(); print("static const uint8_t g_mvpu_vm_bin[] = {" + ",".join(str(x) for x in b) + "};\nstatic const size_t g_mvpu_vm_bin_len = " + str(len(b)) + ";")' $< > $@
+
+$(BUILD)/probe_rv32_kernel.o: src/probe_rv32_kernel.c | $(BUILD)
+	$(RV_CC) --target=riscv32 -march=rv32im -mabi=ilp32 -O2 -ffreestanding -fno-builtin -fno-stack-protector -fPIC -c $< -o $@
+
+$(BUILD)/probe_rv32_kernel.elf: $(BUILD)/probe_rv32_kernel.o
+	$(RV_LD) -m elf32lriscv --image-base=0x0 -Ttext=0x80 -e rv_test_dram_rw $< -o $@
+
+$(BUILD)/probe_rv32_kernel.bin: $(BUILD)/probe_rv32_kernel.elf
+	$(RV_OBJCOPY) -O binary $< $@
+
+$(BUILD)/probe_rv32_bin.h: $(BUILD)/probe_rv32_kernel.bin
+	python3 -c 'import sys; b=open(sys.argv[1],"rb").read(); print("static const uint8_t g_probe_rv32_bin[] = {" + ",".join(str(x) for x in b) + "};\nstatic const size_t g_probe_rv32_bin_len = " + str(len(b)) + ";")' $< > $@
+
+$(BUILD)/apusys_open.o: src/apusys_open.c include/apusys_open.h include/mdw_uapi.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/mvpu25_isa.o: src/mvpu25_isa.c include/mvpu25_isa.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/mvpu_rv_probe.o: src/mvpu_rv_probe.c include/apusys_open.h include/mvpu25_isa.h $(BUILD)/probe_rv32_bin.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/mvpu_rv_probe: $(BUILD)/apusys_open.o $(BUILD)/mvpu25_isa.o $(BUILD)/mvpu_rv_probe.o
+	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@
+
+$(BUILD)/mvpu_linux.o: src/mvpu_linux.c include/apusys_open.h include/mvpu25_isa.h include/mvpu_vm_abi.h $(BUILD)/mvpu_vm_bin.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/mvpu_linux: $(BUILD)/apusys_open.o $(BUILD)/mvpu25_isa.o $(BUILD)/mvpu_linux.o
+	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@
+
+$(BUILD)/mvpu_linux_host: src/mvpu_linux.c src/mvpu_vm_core.c include/mvpu_vm_abi.h
+	$(HOST_CC) -O2 -Wall -Wextra -Werror -std=c11 -DHOST_SIM -Iinclude src/mvpu_linux.c src/mvpu_vm_core.c -o $@
+
+test-host: $(BUILD)/mvpu_linux_host $(BUILD)/mvpu25.dtb
+	./$(BUILD)/mvpu_linux_host -f guest/Image -b $(BUILD)/mvpu25.dtb -s 2000000 --demo
+
+test-arch-host: $(BUILD)/mvpu_arch_host $(BUILD)/mvpu25_rv64.dtb guest/Image-rv64 guest/arch_riscv64.f2fs
+	./$(BUILD)/mvpu_arch_host -f guest/Image-rv64 -b $(BUILD)/mvpu25_rv64.dtb -d guest/arch_riscv64.f2fs -s 2000000 --demo
+
+push-arch: arch guest/Image-rv64 guest/arch_riscv64.f2fs
+	bash scripts/push_arch.sh
+
+demo-arch: push-arch
+	adb shell "su -c '/data/local/tmp/mvpu_arch/mvpu_arch -f /data/local/tmp/mvpu_arch/Image-rv64 -b /data/local/tmp/mvpu_arch/mvpu25_rv64.dtb -d /data/local/tmp/arch_riscv64.f2fs -s 500000 --demo'"
+
+push: $(BUILD)/mvpu_linux $(BUILD)/mvpu25.dtb guest/Image
+	adb shell "mkdir -p /data/local/tmp/mvpu_linux"
+	adb push $(BUILD)/mvpu_linux /data/local/tmp/mvpu_linux/mvpu_linux
+	adb push $(BUILD)/mvpu25.dtb /data/local/tmp/mvpu_linux/mvpu25.dtb
+	adb push guest/Image /data/local/tmp/mvpu_linux/Image
+	adb shell "chmod 755 /data/local/tmp/mvpu_linux/mvpu_linux"
+
+demo: push
+	adb shell "su -c '/data/local/tmp/mvpu_linux/mvpu_linux -f /data/local/tmp/mvpu_linux/Image -b /data/local/tmp/mvpu_linux/mvpu25.dtb -s 2000000 --demo'"
+
+clean:
+	rm -rf $(BUILD)

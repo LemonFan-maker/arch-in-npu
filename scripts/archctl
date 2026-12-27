@@ -1,0 +1,105 @@
+#!/system/bin/sh
+DIR=/data/local/tmp/mvpu_arch
+BIN=$DIR/mvpu_arch
+IMG=$DIR/Image-rv64
+DTB=$DIR/mvpu25_rv64.dtb
+DISK=/data/local/tmp/arch_riscv64.f2fs
+SOCK=$DIR/console.sock
+LOG=$DIR/console.log
+NETIF=mvpu0
+HOST_IP=172.29.0.1
+NET_CIDR=172.29.0.0/24
+
+setup_net() {
+  # wait for tap
+  i=0
+  while [ $i -lt 30 ]; do
+    ip link show "$NETIF" >/dev/null 2>&1 && break
+    sleep 0.1
+    i=$((i + 1))
+  done
+  ip link show "$NETIF" >/dev/null 2>&1 || return 1
+
+  ip addr flush dev "$NETIF" 2>/dev/null || true
+  sysctl -w "net.ipv6.conf.${NETIF}.disable_ipv6=1" >/dev/null 2>&1 || true
+  ip addr add "${HOST_IP}/24" dev "$NETIF"
+  ip link set "$NETIF" up
+
+  # pick uplink
+  UPLINK=""
+  for cand in wlan0 wlan1 ccmni4 ccmni3 ccmni2 ccmni1 ccmni0 rmnet_data0 rmnet_data1; do
+    if ip route show table "$cand" 2>/dev/null | grep -q "^default "; then
+      UPLINK="$cand"
+      break
+    fi
+  done
+
+  sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || echo 1 > /proc/sys/net/ipv4/ip_forward
+  ip rule del to "$NET_CIDR" lookup main pref 100 2>/dev/null || true
+  ip rule add to "$NET_CIDR" lookup main pref 100
+
+  ip rule del iif "$NETIF" pref 200 2>/dev/null || true
+  if [ -n "$UPLINK" ]; then
+    ip rule add iif "$NETIF" lookup "$UPLINK" pref 200
+  fi
+
+  iptables -t nat -C POSTROUTING -s "$NET_CIDR" -j MASQUERADE 2>/dev/null || \
+    iptables -t nat -I POSTROUTING -s "$NET_CIDR" -j MASQUERADE
+  iptables -C FORWARD -i "$NETIF" -j ACCEPT 2>/dev/null || \
+    iptables -I FORWARD -i "$NETIF" -j ACCEPT
+  iptables -C FORWARD -o "$NETIF" -j ACCEPT 2>/dev/null || \
+    iptables -I FORWARD -o "$NETIF" -j ACCEPT
+  iptables -C INPUT -i "$NETIF" -j ACCEPT 2>/dev/null || \
+    iptables -I INPUT -i "$NETIF" -j ACCEPT
+
+  echo "net ready: $NETIF=$HOST_IP/24 guest=172.29.0.2 uplink=${UPLINK:-none}"
+}
+
+case "$1" in
+  start)
+    if [ -S "$SOCK" ] && pgrep -f "mvpu_arch.*--daemon" >/dev/null 2>&1; then
+      echo "arch-mvpu already running (use: $0 attach)"
+      exit 0
+    fi
+    USE_DTB="$DTB"
+    if [ "${2:-}" = "--systemd" ] && [ -f "$DIR/mvpu25_rv64_systemd.dtb" ]; then
+      USE_DTB="$DIR/mvpu25_rv64_systemd.dtb"
+    fi
+    "$BIN" -f "$IMG" -b "$USE_DTB" -d "$DISK" -s 500000 --net "$NETIF" --daemon --sock "$SOCK" --log "$LOG"
+    setup_net || echo "warning: net setup failed (check /dev/tun)"
+    ;;
+  net)
+    setup_net
+    ;;
+  attach)
+    if [ ! -S "$SOCK" ]; then
+      echo "not running (run: $0 start)"
+      exit 1
+    fi
+    exec "$BIN" --attach "$SOCK"
+    ;;
+  status)
+    if pgrep -af "mvpu_arch.*--daemon" 2>/dev/null; then
+      [ -S "$SOCK" ] && echo "sock: $SOCK (ready)"
+      ip -br addr show "$NETIF" 2>/dev/null || true
+    else
+      echo "arch-mvpu stopped"
+      exit 1
+    fi
+    ;;
+  log)
+    cat "$LOG" 2>/dev/null || echo "no log yet"
+    ;;
+  stop)
+    pkill -TERM -x mvpu_arch 2>/dev/null || true
+    sleep 1
+    rm -f "$SOCK"
+    ip rule del to "$NET_CIDR" lookup main pref 100 2>/dev/null || true
+    ip rule del iif "$NETIF" pref 200 2>/dev/null || true
+    echo "arch-mvpu stopped"
+    ;;
+  *)
+    echo "usage: $0 {start|attach|net|status|log|stop}"
+    exit 1
+    ;;
+esac

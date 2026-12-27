@@ -1,0 +1,71 @@
+MT6989 COPROCESSOR AND HYPERVISOR AUDIT (IQOO NEO9S PRO / V2339FA)
+
+Measured on live MT6989 (Dimensity 9300+, APU 790) running Android GKI
+6.1.172-android14-11-maybe-dirty with verifiedbootstate=green.
+
+1. MVPU 2.5 DUAL-ISA SILICON PROFILE (DEV_TYPE=6, 2X 1.45 GHZ)
+
+MVPU 2.5 embeds a 4-slot 64-lane VLIW SIMD engine inside RISC-V >32-bit
+extension opcodes (16-bit packet headers 0x1f/0x3b/0x3f/0x7f). Probing
+the scalar frontend directly with clang --target=riscv32 reveals a full
+unprivileged hardware RV32IMAC processor:
+
+    ISA verified: RV32I, RV32M (mul/mulh/divu/remu), RV32A (amoswap.w),
+        RV32C (16-bit compressed instructions).
+    Privileged CSRs (cycle 0xc00, mcycle 0xb00, misa 0x301, mhartid
+        0xf14): trap with sc=65 (illegal instruction).
+    IMEM (0x19604000, RV32 PC 0x00004000): >= 32 KB verified, sustains
+        1449.6 MIPS (~1.00 IPC at 1.45 GHz).
+    DRAM code fetch (jalr into IOVA 0xd8000000+): works directly but
+        uncached (~5.7-6.0 MIPS).
+    Local SRAM (0x19640000..0x19680000+): 0x1963fffc faults (sc=66);
+        0x19644600..0x196448ff holds GLSU/arg_base; 0x19645000..0x19680000
+        provides >236 KB free scratchpad at 19.3 ns/lw (51.7 Mld/s).
+    On-chip VLM TCM (0x02000000, 7 MB): 76.0 ns/lw (13.2 Mld/s).
+    LPDDR5X DRAM IOVA (64 MB contiguous tested, 0xd8000000..0xdc000000):
+        uncached scalar lw is 518.2 ns/lw (1.9 Mld/s).
+    64-lane SIMD 256B burst (v.ld1d.u32 + v.st1d.u32) DRAM <-> SRAM:
+        963.9 ns per 256-byte line (34.4x faster than scalar lw).
+
+2. VLIW-TO-RV32 COHERENCY QUIRKS DISCOVERED ON SILICON
+
+Two non-obvious hardware behaviors surfaced during bring-up:
+
+    (a) u.ld1 [addr].arg (bit 6 = 1) is backed by a read-only constant
+        cache and returns stale values if RV32 updates the same SRAM
+        slot across calls. Passing dynamic 32-bit addresses from RV32 to
+        VLIW uses four zero-padded 128B halfword slots at 0x19645000
+        read uncached via v.ld1d.u16 + v.red.or.u16.
+    (b) The VLIW vector pipe executes asynchronously behind the RV32
+        scalar pipe, and u.barrier 0x3 alone does not stall RV32 loads.
+        Issuing v.st1d.u32 -> u.barrier 0x3 -> v.ld1d.u32 (readback) ->
+        v.red.or.u16 -> rv.u2x forces a hardware scoreboard stall on the
+        RV32 core until the 256B vector store commits.
+    (c) IMEM is fetch-only for RV32 PC 0x4000+; compiling the VM core
+        with -fno-jump-tables avoids .rodata data loads from IMEM.
+
+3. GENIEZONE EL2 HYPERVISOR (GZ_A) AUDIT
+
+Although /proc/config.gz enables CONFIG_KVM=y and CONFIG_MTK_GZVM=m,
+/system_dlkm/lib/modules/gzvm.ko is loaded (gzvm 65536), and
+/apex/com.android.virt/bin/crosvm ships full GenieZone support:
+
+    (a) /proc/device-tree/hypervisor has compatible="mediatek,geniezone-
+        hyp" and status="disabled", preventing gzvm_drv_probe.
+    (b) Disassembly of live /dev/block/by-name/gz_a (GZ_hypervisor
+        3.2.0.040.U0MP1, built Aug 7 2026, base 0x38000000):
+        0x43fb8 registers HVC entity 0x3b -> 0x43f30, which dispatches
+        fid in [0xbb001000, 0xbb0010ff] (including MT_HVC_GZVM_PROBE
+        0xbb00100c) to 0x32e80.
+    (c) 0x32e80 is compiled as a 7-instruction stub unconditionally
+        returning -24 (ERR_NOT_SUPPORTED). Guest VM creation is hard-
+        disabled in the signed EL2 binary.
+
+4. OTHER ON-CHIP COPROCESSORS (LOCKED BL)
+
+    scp_a (dual RV55, 54 MB), apusys_a (RV33 1.2 GHz, 6 MB + 7 MB VLM),
+    vcp_a (RV55, 8 MB), ccu_a (RV33, 2 MB), audio_dsp_a (dual Xtensa
+    HiFi5, 37 MB): all carry 0x58881688 signed headers verified by BL2/
+    EL3 ATF (__arm_smccc_smc) with EMI-MPU protection. Native Linux on
+    these cores requires either an unlocked bootloader or a runtime code
+    execution bug in their FreeRTOS/IPC firmware.
