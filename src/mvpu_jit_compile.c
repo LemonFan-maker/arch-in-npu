@@ -179,13 +179,9 @@ static int op_supported(const struct mvpu_jit_state *js, int is_user, uint32_t i
     case 0x37U: case 0x17U: case 0x03U: case 0x23U: case 0x13U:
         return 1;
     case 0x0fU:
-        if (f3 != 0U)
-            return 0;
-        return (!js->no_fence_nop || (ir & 0x00a00000U) == 0U);
+        return (f3 == 0U);
     case 0x2fU: {
         if (js->no_stores)
-            return 0;
-        if (js->no_fence_nop && (ir & (1U << 26)))
             return 0;
         if (f3 != 2U && f3 != 3U)
             return 0;
@@ -200,6 +196,10 @@ static int op_supported(const struct mvpu_jit_state *js, int is_user, uint32_t i
         uint32_t csr = ir >> 20;
         uint32_t rd = (ir >> 7) & 0x1fU;
         uint32_t rs1 = (ir >> 15) & 0x1fU;
+        if (csr == 0xc01U)
+            return (f3 == 2U && rs1 == 0U);
+        if (csr >= 0x140U && csr <= 0x143U)
+            return (f3 == 1U || (f3 == 2U && rs1 == 0U));
         if (csr != 0x100U)
             return 0;
         if (f3 == 7U && rs1 == 2U) return 1; // csrrci rd, sstatus, 2
@@ -236,10 +236,12 @@ static void tally_reg_use(uint32_t ir, uint32_t *uses, uint32_t *writes, uint8_t
     case 0x13U: case 0x1bU: case 0x03U: case 0x67U: has_rs1 = 1; has_rd = 1; break;
     case 0x33U: case 0x3bU: case 0x2fU: has_rs1 = 1; has_rs2 = 1; has_rd = 1; break;
     case 0x23U: case 0x63U: has_rs1 = 1; has_rs2 = 1; break;
-    case 0x73U:
-        if (((ir >> 12) & 7U) == 2U) has_rs1 = 1;
+    case 0x73U: {
+        uint32_t cf3 = (ir >> 12) & 7U;
+        if (cf3 == 1U || cf3 == 2U) has_rs1 = 1;
         has_rd = 1;
         break;
+    }
     }
     if (has_rs1 && rs1) { uses[rs1]++; if (!writes[rs1]) rbw[rs1] = 1U; }
     if (has_rs2 && rs2) { uses[rs2]++; if (!writes[rs2]) rbw[rs2] = 1U; }
@@ -276,10 +278,46 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
 
     switch (op) {
     case 0x0fU:
-        if (js->no_fence_nop)
-            jit_emit32(e, 0x0330000fU);
+        if (js->no_fence_nop) {
+            if (ir & 0x00a00000U) {
+                jit_emit_jal_off(e, R_A2, MVPU64_JIT_SMP_CHK_OFF);
+                jit_record_miss(js, e, rc, cur_pc, done_so_far);
+                vm->mode = 0;
+            } else {
+                jit_emit32(e, 0x0330000fU);
+            }
+        }
         return 0;
     case 0x73U: {
+        uint32_t csr = ir >> 20;
+        if (csr == 0xc01U) {
+            if (rd) {
+                jit_e_lw(e, R_A0, R_S0, 0x260);
+                jit_e_lw(e, R_A1, R_S0, 0x264);
+                jit_e_store_x64(e, rc, (int)rd, R_A0, R_A1);
+                hi_k[rd] = 0U;
+                if ((int)rd == vm->base_reg) vm->mode = 0;
+            }
+            return 0;
+        }
+        if (csr >= 0x140U && csr <= 0x143U) {
+            int32_t ofs = 0x230 + (int32_t)(csr - 0x140U) * 8;
+            if (rd) {
+                jit_e_lw(e, R_A0, R_S0, ofs);
+                jit_e_lw(e, R_A1, R_S0, ofs + 4);
+            }
+            if (f3 == 1U) {
+                jit_e_load_x64(e, rc, (int)rs1, R_T0, R_T1);
+                jit_e_sw(e, R_S0, R_T0, ofs);
+                jit_e_sw(e, R_S0, R_T1, ofs + 4);
+            }
+            if (rd) {
+                jit_e_store_x64(e, rc, (int)rd, R_A0, R_A1);
+                hi_k[rd] = 0U;
+                if ((int)rd == vm->base_reg) vm->mode = 0;
+            }
+            return 0;
+        }
         if (f3 == 7U) { // csrrci rd, sstatus, 2
             jit_e_lw(e, R_A0, R_S0, 0x208);
             jit_e_andi(e, R_A1, R_A0, ~2);
@@ -334,6 +372,10 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
     case 0x2fU: {
         uint32_t sz = (f3 == 3U) ? 8U : 4U;
         uint32_t f5 = ir >> 27;
+        if (js->no_fence_nop && (ir & (1U << 26))) {
+            jit_emit_jal_off(e, R_A2, MVPU64_JIT_SMP_CHK_OFF);
+            jit_record_miss(js, e, rc, cur_pc, done_so_far);
+        }
         jit_e_load_x64(e, rc, (int)rs1, R_T0, R_T1);
         if (f5 == 0x02U) { // lr
             emit_vl_check(js, e, rc, MVPU64_JIT_VL_DR_ADDR, sz, cur_pc, done_so_far);

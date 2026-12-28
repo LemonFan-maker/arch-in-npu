@@ -265,36 +265,31 @@ int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
         if (!js->table[base].entry) free_slot = (int)base;
         else if (!js->table[base + 1U].entry) free_slot = (int)(base + 1U);
         else if (e->score >= 16U) {
-            uint32_t s0 = 0xffffffffU, s1 = 0xffffffffU;
-            if (js->table[base].pc_lo >= 0x80000000U) {
-                const struct mvpu_jit_prof *p0 = prof_lookup(js, js->table[base].pc_lo);
-                s0 = p0 ? p0->score : 0U;
-            }
-            if (js->table[base + 1U].pc_lo >= 0x80000000U) {
-                const struct mvpu_jit_prof *p1 = prof_lookup(js, js->table[base + 1U].pc_lo);
-                s1 = p1 ? p1->score : 0U;
-            }
+            const struct mvpu_jit_prof *p0 = prof_lookup(js, js->table[base].pc_lo);
+            const struct mvpu_jit_prof *p1 = prof_lookup(js, js->table[base + 1U].pc_lo);
+            uint32_t s0 = p0 ? p0->score : 0U;
+            uint32_t s1 = p1 ? p1->score : 0U;
             uint32_t min_s = (s0 <= s1) ? s0 : s1;
             int min_w = (s0 <= s1) ? (int)base : (int)(base + 1U);
-            if (min_s < 0xffffffffU && e->score > 2ULL * min_s)
+            if (e->score > 2ULL * min_s)
                 free_slot = min_w;
         }
         if (free_slot < 0)
             continue;
-        if (e->score >= 8U) {
+        if (e->score >= 4U) {
             uint32_t p0 = js->npatches;
             int want_hot = (e->score >= 16U) ? 1 : 0;
             int rc = mvpu_jit_compile_zone(js, ram, ram_size, pc, want_hot, free_slot);
             if (rc > 0) {
                 uint32_t rpc = js->last_ret_pc;
                 compiled++;
-                if (e->score >= 12U && js->code_len < follow_limit) {
-                    if (rpc && js->cur_warm_page < MVPU64_JIT_MAX_PAGES - 1U) {
+                if (js->code_len < follow_limit) {
+                    if (rpc && e->score >= 8U && js->cur_warm_page < MVPU64_JIT_MAX_PAGES - 1U) {
                         if (mvpu_jit_compile_zone(js, ram, ram_size, rpc, 0, -1) > 0)
                             compiled++;
                     }
                     uint32_t p1 = js->npatches;
-                    uint32_t max_f = (e->score >= 16U) ? 4U : 2U;
+                    uint32_t max_f = (e->score >= 16U) ? 4U : (e->score >= 8U ? 2U : 1U);
                     uint32_t lim = (p1 - p0 > max_f) ? (p0 + max_f) : p1;
                     for (uint32_t p = p0; p < lim && js->code_len < follow_limit; p++) {
                         uint32_t tgt = js->patches[p].tgt_pc;
