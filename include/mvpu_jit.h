@@ -16,8 +16,9 @@
 #define MVPU64_JIT_VL_DR8_OFF 0x290U
 #define MVPU64_JIT_VL_DW8_OFF 0x298U
 #define MVPU64_JIT_MISS_OFF 0x300U
+#define MVPU64_JIT_SMP_CHK_OFF 0x780U
 #define MVPU64_JIT_CODE_OFF MVPU64_JIT_RESIDENT_SIZE
-#define MVPU64_JIT_MAX_OPS 40U
+#define MVPU64_JIT_MAX_OPS 48U
 #define MVPU64_VL_MASK_JIT 0x1ff
 #define MVPU64_JIT_TBL_ADDR 0x19670000U
 #define MVPU64_JIT_X_ADDR 0x19645400U
@@ -36,6 +37,7 @@ struct mvpu_jit_prof {
     uint32_t pc;
     uint32_t score;
     uint8_t bad;
+    uint8_t smc_cnt;
 };
 
 struct mvpu_jit_state {
@@ -60,6 +62,7 @@ struct mvpu_jit_state {
     uint32_t text_hi;
     uint32_t fmem_pcs[11];
     uint32_t last_ret_pc;
+    uint32_t last_cont_pc;
     uint32_t dirty;
     uint32_t no_stores;
     uint32_t no_fence_nop;

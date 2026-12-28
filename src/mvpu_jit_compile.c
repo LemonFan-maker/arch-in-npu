@@ -122,6 +122,7 @@ static void jit_record_miss(struct mvpu_jit_state *js, struct emit_buf *e,
     }
     uint32_t rc0 = (rc->n > 0 && (rc->self_loop ? rc->any_dirty[0] : rc->dirty[0])) ? (uint32_t)rc->guest[0] : 0U;
     uint32_t rc1 = (rc->n > 1 && (rc->self_loop ? rc->any_dirty[1] : rc->dirty[1])) ? (uint32_t)rc->guest[1] : 0U;
+    uint32_t rc2 = (rc->n > 2 && (rc->self_loop ? rc->any_dirty[2] : rc->dirty[2])) ? (uint32_t)rc->guest[2] : 0U;
     struct mvpu_jit_miss_ent *me = &js->misses[js->nmisses++];
     if (e->page_id <= MVPU64_JIT_HOT_SLOTS)
         me->pool_off = MVPU64_JIT_PAGE_SIZE + e->off;
@@ -129,7 +130,7 @@ static void jit_record_miss(struct mvpu_jit_state *js, struct emit_buf *e,
         me->pool_off = (e->page_id << MVPU64_JIT_PAGE_SHIFT) | e->off;
     me->pc_lo = pc_lo;
     me->info = (uint16_t)((done & 0x3fU) | ((rc0 & 31U) << 6) | ((rc1 & 31U) << 11));
-    me->pad = 0U;
+    me->pad = (uint16_t)(rc2 & 31U);
 }
 
 static void emit_vl_check(struct mvpu_jit_state *js, struct emit_buf *e,
@@ -179,20 +180,17 @@ static int op_supported(const struct mvpu_jit_state *js, int is_user, uint32_t i
     case 0x37U: case 0x17U: case 0x03U: case 0x23U: case 0x13U:
         return 1;
     case 0x0fU:
-        if (f3 != 0U)
-            return 0;
-        return (!js->no_fence_nop || (ir & 0x00a00000U) == 0U);
+        return (f3 == 0U);
     case 0x2fU: {
         if (js->no_stores)
-            return 0;
-        if (js->no_fence_nop && (ir & (1U << 26)))
             return 0;
         if (f3 != 2U && f3 != 3U)
             return 0;
         uint32_t f5 = ir >> 27;
-        if (!js->no_fence_nop && (f5 == 0x02U || f5 == 0x03U))
-            return 1;
-        return (f5 == 0x00U || f5 == 0x01U || f5 == 0x04U || f5 == 0x08U || f5 == 0x0cU);
+        if (js->no_fence_nop && (f5 == 0x02U || f5 == 0x03U))
+            return 0;
+        return (f5 == 0x00U || f5 == 0x01U || f5 == 0x02U || f5 == 0x03U ||
+            f5 == 0x04U || f5 == 0x08U || f5 == 0x0cU);
     }
     case 0x73U: {
         if (is_user)
@@ -200,6 +198,10 @@ static int op_supported(const struct mvpu_jit_state *js, int is_user, uint32_t i
         uint32_t csr = ir >> 20;
         uint32_t rd = (ir >> 7) & 0x1fU;
         uint32_t rs1 = (ir >> 15) & 0x1fU;
+        if (csr == 0xc01U)
+            return (f3 == 2U && rs1 == 0U);
+        if (csr >= 0x140U && csr <= 0x143U)
+            return (f3 == 1U || (f3 == 2U && rs1 == 0U));
         if (csr != 0x100U)
             return 0;
         if (f3 == 7U && rs1 == 2U) return 1; // csrrci rd, sstatus, 2
@@ -236,10 +238,12 @@ static void tally_reg_use(uint32_t ir, uint32_t *uses, uint32_t *writes, uint8_t
     case 0x13U: case 0x1bU: case 0x03U: case 0x67U: has_rs1 = 1; has_rd = 1; break;
     case 0x33U: case 0x3bU: case 0x2fU: has_rs1 = 1; has_rs2 = 1; has_rd = 1; break;
     case 0x23U: case 0x63U: has_rs1 = 1; has_rs2 = 1; break;
-    case 0x73U:
-        if (((ir >> 12) & 7U) == 2U) has_rs1 = 1;
+    case 0x73U: {
+        uint32_t cf3 = (ir >> 12) & 7U;
+        if (cf3 == 1U || cf3 == 2U) has_rs1 = 1;
         has_rd = 1;
         break;
+    }
     }
     if (has_rs1 && rs1) { uses[rs1]++; if (!writes[rs1]) rbw[rs1] = 1U; }
     if (has_rs2 && rs2) { uses[rs2]++; if (!writes[rs2]) rbw[rs2] = 1U; }
@@ -276,10 +280,46 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
 
     switch (op) {
     case 0x0fU:
-        if (js->no_fence_nop)
-            jit_emit32(e, 0x0330000fU);
+        if (js->no_fence_nop) {
+            if (ir & 0x00a00000U) {
+                jit_emit_jal_off(e, R_A2, MVPU64_JIT_SMP_CHK_OFF);
+                jit_record_miss(js, e, rc, cur_pc, done_so_far);
+                vm->mode = 0;
+            } else {
+                jit_emit32(e, 0x0330000fU);
+            }
+        }
         return 0;
     case 0x73U: {
+        uint32_t csr = ir >> 20;
+        if (csr == 0xc01U) {
+            if (rd) {
+                jit_e_lw(e, R_A0, R_S0, 0x260);
+                jit_e_lw(e, R_A1, R_S0, 0x264);
+                jit_e_store_x64(e, rc, (int)rd, R_A0, R_A1);
+                hi_k[rd] = 0U;
+                if ((int)rd == vm->base_reg) vm->mode = 0;
+            }
+            return 0;
+        }
+        if (csr >= 0x140U && csr <= 0x143U) {
+            int32_t ofs = 0x230 + (int32_t)(csr - 0x140U) * 8;
+            if (rd) {
+                jit_e_lw(e, R_A0, R_S0, ofs);
+                jit_e_lw(e, R_A1, R_S0, ofs + 4);
+            }
+            if (f3 == 1U) {
+                jit_e_load_x64(e, rc, (int)rs1, R_T0, R_T1);
+                jit_e_sw(e, R_S0, R_T0, ofs);
+                jit_e_sw(e, R_S0, R_T1, ofs + 4);
+            }
+            if (rd) {
+                jit_e_store_x64(e, rc, (int)rd, R_A0, R_A1);
+                hi_k[rd] = 0U;
+                if ((int)rd == vm->base_reg) vm->mode = 0;
+            }
+            return 0;
+        }
         if (f3 == 7U) { // csrrci rd, sstatus, 2
             jit_e_lw(e, R_A0, R_S0, 0x208);
             jit_e_andi(e, R_A1, R_A0, ~2);
@@ -334,6 +374,10 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
     case 0x2fU: {
         uint32_t sz = (f3 == 3U) ? 8U : 4U;
         uint32_t f5 = ir >> 27;
+        if (js->no_fence_nop && ((ir & (1U << 26)) || f5 == 0x02U || f5 == 0x03U)) {
+            jit_emit_jal_off(e, R_A2, MVPU64_JIT_SMP_CHK_OFF);
+            jit_record_miss(js, e, rc, cur_pc, done_so_far);
+        }
         jit_e_load_x64(e, rc, (int)rs1, R_T0, R_T1);
         if (f5 == 0x02U) { // lr
             emit_vl_check(js, e, rc, MVPU64_JIT_VL_DR_ADDR, sz, cur_pc, done_so_far);
@@ -458,9 +502,12 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
                 jit_e_store_x64(e, rc, (int)rd, R_T0, R_T1);
                 hi_k[rd] = 0U;
             } else {
-                jit_e_li32(e, R_A0, cur_pc + (uint32_t)uimm);
-                jit_e_addi(e, R_A1, R_ZERO, -1);
-                jit_e_store_x64(e, rc, (int)rd, R_A0, R_A1);
+                int dlo = R_A0, dhi = R_A1, dslot = -1;
+                int dl = jit_reg_live(rc, (int)rd, &dlo, &dhi, &dslot);
+                jit_e_li32(e, dlo, cur_pc + (uint32_t)uimm);
+                jit_e_addi(e, dhi, R_ZERO, -1);
+                if (dl) { if (dslot >= 0) rc->dirty[dslot] = 1; }
+                else jit_e_store_x64(e, rc, (int)rd, dlo, dhi);
                 hi_k[rd] = HI_N1;
             }
             if ((int)rd == vm->base_reg) vm->mode = 0;
@@ -506,16 +553,22 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
                 }
             } else {
                 int slo = R_A0, shi = R_A1, sslot = -1;
-                if (!jit_reg_live(rc, (int)rs1, &slo, &shi, &sslot))
-                    jit_e_load_x64(e, rc, (int)rs1, R_A0, R_A1);
+                int sl = jit_reg_live(rc, (int)rs1, &slo, &shi, &sslot);
                 int tlo = (dlo != slo) ? dlo : R_A2;
-                jit_e_addi(e, tlo, slo, imm);
-                jit_e_sltu(e, R_T0, tlo, slo);
-                if (imm > 0) {
-                    jit_e_add(e, dhi, shi, R_T0);
+                if (imm > 0 && (hi_k[rs1] & HI_Z)) {
+                    if (!sl) jit_e_load_x32(e, rc, (int)rs1, R_A0);
+                    jit_e_addi(e, tlo, slo, imm);
+                    jit_e_sltu(e, dhi, tlo, slo);
                 } else {
-                    jit_e_addi(e, dhi, shi, -1);
-                    jit_e_add(e, dhi, dhi, R_T0);
+                    if (!sl) jit_e_load_x64(e, rc, (int)rs1, R_A0, R_A1);
+                    jit_e_addi(e, tlo, slo, imm);
+                    jit_e_sltu(e, R_T0, tlo, slo);
+                    if (imm > 0) {
+                        jit_e_add(e, dhi, shi, R_T0);
+                    } else {
+                        jit_e_addi(e, dhi, shi, -1);
+                        jit_e_add(e, dhi, dhi, R_T0);
+                    }
                 }
                 if (tlo != dlo)
                     jit_e_mv(e, dlo, tlo);
@@ -541,62 +594,124 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
             }
             jit_e_mv(e, R_A1, R_ZERO);
             hi_k[rd] = HI_Z | HI_S;
-        } else if (f3 == 7U) {
-            if (imm >= 0) {
-                jit_e_load_x32(e, rc, (int)rs1, R_A0);
-                jit_e_andi(e, R_A0, R_A0, imm);
-                jit_e_mv(e, R_A1, R_ZERO);
-                hi_k[rd] = HI_Z | HI_S;
-            } else {
-                jit_e_load_x64(e, rc, (int)rs1, R_A0, R_A1);
-                jit_e_andi(e, R_A0, R_A0, imm);
-                hi_k[rd] = hi_k[rs1];
+        } else if (f3 == 7U || f3 == 6U || f3 == 4U) {
+            int dlo = R_A0, dhi = R_A1, dslot = -1;
+            int slo = R_A0, shi = R_A1, sslot = -1;
+            int dl = jit_reg_live(rc, (int)rd, &dlo, &dhi, &dslot);
+            int sl = jit_reg_live(rc, (int)rs1, &slo, &shi, &sslot);
+            int hi_z = (hi_k[rs1] & HI_Z) != 0U;
+            int need_hi = !hi_z && !((f3 == 7U && imm >= 0) || (f3 == 6U && imm < 0));
+            if (!sl) {
+                if (rs1 == 0U) { slo = R_ZERO; shi = R_ZERO; }
+                else if (need_hi) jit_e_load_x64(e, rc, (int)rs1, R_A0, R_A1);
+                else jit_e_lw(e, R_A0, R_S0, (int)rs1 * 8);
             }
-        } else if (f3 == 6U) {
-            jit_e_load_x64(e, rc, (int)rs1, R_A0, R_A1);
-            jit_e_ori(e, R_A0, R_A0, imm);
-            if (imm < 0) jit_e_addi(e, R_A1, R_ZERO, -1);
-            hi_k[rd] = (imm < 0) ? HI_N1 : hi_k[rs1];
-        } else if (f3 == 4U) {
-            jit_e_load_x64(e, rc, (int)rs1, R_A0, R_A1);
-            jit_e_xori(e, R_A0, R_A0, imm);
-            if (imm < 0) jit_e_xori(e, R_A1, R_A1, -1);
-            hi_k[rd] = (imm >= 0) ? hi_k[rs1] : 0U;
+            if (f3 == 7U) {
+                jit_e_andi(e, dlo, slo, imm);
+                if (imm >= 0 || hi_z) jit_e_mv(e, dhi, R_ZERO);
+                else if (dhi != shi) jit_e_mv(e, dhi, shi);
+                hi_k[rd] = (imm >= 0) ? (HI_Z | HI_S) : hi_k[rs1];
+            } else if (f3 == 6U) {
+                jit_e_ori(e, dlo, slo, imm);
+                if (imm < 0) jit_e_addi(e, dhi, R_ZERO, -1);
+                else if (hi_z) jit_e_mv(e, dhi, R_ZERO);
+                else if (dhi != shi) jit_e_mv(e, dhi, shi);
+                hi_k[rd] = (imm < 0) ? HI_N1 : hi_k[rs1];
+            } else {
+                jit_e_xori(e, dlo, slo, imm);
+                if (hi_z) {
+                    if (imm < 0) jit_e_addi(e, dhi, R_ZERO, -1);
+                    else jit_e_mv(e, dhi, R_ZERO);
+                } else if (imm < 0) {
+                    jit_e_xori(e, dhi, shi, -1);
+                } else if (dhi != shi) {
+                    jit_e_mv(e, dhi, shi);
+                }
+                hi_k[rd] = (imm >= 0) ? hi_k[rs1] : 0U;
+            }
+            if (dl) { if (dslot >= 0) rc->dirty[dslot] = 1; }
+            else jit_e_store_x64(e, rc, (int)rd, dlo, dhi);
+            if ((int)rd == vm->base_reg) vm->mode = 0;
+            return 0;
         } else if (f3 == 1U) {
             uint32_t sh = (uint32_t)imm & 0x3fU;
-            jit_e_load_x64(e, rc, (int)rs1, R_A0, R_A1);
+            int dlo = R_A0, dhi = R_A1, dslot = -1;
+            int slo = R_A0, shi = R_A1, sslot = -1;
+            int dl = jit_reg_live(rc, (int)rd, &dlo, &dhi, &dslot);
+            int sl = jit_reg_live(rc, (int)rs1, &slo, &shi, &sslot);
+            int hi_z = (hi_k[rs1] & HI_Z) != 0U;
+            if (!sl) {
+                if (rs1 == 0U) { slo = R_ZERO; shi = R_ZERO; }
+                else if (sh >= 32U || hi_z) jit_e_lw(e, R_A0, R_S0, (int)rs1 * 8);
+                else jit_e_load_x64(e, rc, (int)rs1, R_A0, R_A1);
+            }
             if (sh == 0U) {
+                if (dlo != slo) jit_e_mv(e, dlo, slo);
+                if (hi_z) jit_e_mv(e, dhi, R_ZERO);
+                else if (dhi != shi) jit_e_mv(e, dhi, shi);
             } else if (sh < 32U) {
-                jit_e_slli(e, R_A1, R_A1, sh);
-                jit_e_srli(e, R_A2, R_A0, 32U - sh);
-                jit_e_or(e, R_A1, R_A1, R_A2);
-                jit_e_slli(e, R_A0, R_A0, sh);
+                if (hi_z) {
+                    jit_e_srli(e, dhi, slo, 32U - sh);
+                    jit_e_slli(e, dlo, slo, sh);
+                } else {
+                    jit_e_slli(e, dhi, shi, sh);
+                    jit_e_srli(e, R_A2, slo, 32U - sh);
+                    jit_e_or(e, dhi, dhi, R_A2);
+                    jit_e_slli(e, dlo, slo, sh);
+                }
             } else {
-                jit_e_slli(e, R_A1, R_A0, sh - 32U);
-                jit_e_mv(e, R_A0, R_ZERO);
+                jit_e_slli(e, dhi, slo, sh - 32U);
+                jit_e_mv(e, dlo, R_ZERO);
             }
             hi_k[rd] = (sh == 0U) ? hi_k[rs1] : 0U;
+            if (dl) { if (dslot >= 0) rc->dirty[dslot] = 1; }
+            else jit_e_store_x64(e, rc, (int)rd, dlo, dhi);
+            if ((int)rd == vm->base_reg) vm->mode = 0;
+            return 0;
         } else if (f3 == 5U) {
             uint32_t sh = (uint32_t)imm & 0x3fU;
             int arith = (ir & 0x40000000U) != 0U;
-            jit_e_load_x64(e, rc, (int)rs1, R_A0, R_A1);
+            int dlo = R_A0, dhi = R_A1, dslot = -1;
+            int slo = R_A0, shi = R_A1, sslot = -1;
+            int dl = jit_reg_live(rc, (int)rd, &dlo, &dhi, &dslot);
+            int sl = jit_reg_live(rc, (int)rs1, &slo, &shi, &sslot);
+            int hi_z = (hi_k[rs1] & HI_Z) != 0U;
+            if (!sl) {
+                if (rs1 == 0U) { slo = R_ZERO; shi = R_ZERO; }
+                else if (sh >= 32U) jit_e_lw(e, R_A1, R_S0, (int)rs1 * 8 + 4);
+                else if (hi_z && !arith) jit_e_lw(e, R_A0, R_S0, (int)rs1 * 8);
+                else jit_e_load_x64(e, rc, (int)rs1, R_A0, R_A1);
+            }
             if (sh == 0U) {
+                if (dlo != slo) jit_e_mv(e, dlo, slo);
+                if (hi_z && !arith) jit_e_mv(e, dhi, R_ZERO);
+                else if (dhi != shi) jit_e_mv(e, dhi, shi);
             } else if (sh < 32U) {
-                jit_e_srli(e, R_A0, R_A0, sh);
-                jit_e_slli(e, R_A2, R_A1, 32U - sh);
-                jit_e_or(e, R_A0, R_A0, R_A2);
-                if (arith) jit_e_srai(e, R_A1, R_A1, sh);
-                else jit_e_srli(e, R_A1, R_A1, sh);
+                if (hi_z && !arith) {
+                    jit_e_srli(e, dlo, slo, sh);
+                    jit_e_mv(e, dhi, R_ZERO);
+                } else {
+                    jit_e_srli(e, dlo, slo, sh);
+                    jit_e_slli(e, R_A2, shi, 32U - sh);
+                    jit_e_or(e, dlo, dlo, R_A2);
+                    if (arith) jit_e_srai(e, dhi, shi, sh);
+                    else jit_e_srli(e, dhi, shi, sh);
+                }
             } else if (arith) {
-                jit_e_srai(e, R_A0, R_A1, sh - 32U);
-                jit_e_srai(e, R_A1, R_A1, 31U);
+                jit_e_srai(e, dlo, shi, sh - 32U);
+                jit_e_srai(e, dhi, shi, 31U);
             } else {
-                jit_e_srli(e, R_A0, R_A1, sh - 32U);
-                jit_e_mv(e, R_A1, R_ZERO);
+                jit_e_srli(e, dlo, shi, sh - 32U);
+                jit_e_mv(e, dhi, R_ZERO);
             }
             if (sh == 0U) hi_k[rd] = hi_k[rs1];
             else if (sh >= 32U) hi_k[rd] = arith ? HI_S : ((sh > 32U) ? (HI_Z | HI_S) : HI_Z);
+            else if (hi_z && !arith) hi_k[rd] = HI_Z | HI_S;
             else hi_k[rd] = 0U;
+            if (dl) { if (dslot >= 0) rc->dirty[dslot] = 1; }
+            else jit_e_store_x64(e, rc, (int)rd, dlo, dhi);
+            if ((int)rd == vm->base_reg) vm->mode = 0;
+            return 0;
         } else {
             return -1;
         }
@@ -630,35 +745,66 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
     case 0x33U: {
         if (!rd) return 0;
         if (f7 != 1U && (f3 == 0U || f3 == 4U || f3 == 6U || f3 == 7U)) {
-            jit_e_load_x64(e, rc, (int)rs1, R_A0, R_A1);
-            jit_e_load_x64(e, rc, (int)rs2, R_A2, R_T2);
+            int dlo = R_A0, dhi = R_A1, dslot = -1;
+            int s1lo = R_A0, s1hi = R_A1, s1slot = -1;
+            int s2lo = R_A2, s2hi = R_T2, s2slot = -1;
+            int dl = jit_reg_live(rc, (int)rd, &dlo, &dhi, &dslot);
+            int s1l = jit_reg_live(rc, (int)rs1, &s1lo, &s1hi, &s1slot);
+            int s2l = jit_reg_live(rc, (int)rs2, &s2lo, &s2hi, &s2slot);
+            int z1 = (hi_k[rs1] & HI_Z) != 0U;
+            int z2 = (hi_k[rs2] & HI_Z) != 0U;
+            int hi_zero_res = ((f3 == 7U) && (z1 || z2)) || ((f3 == 4U || f3 == 6U) && z1 && z2);
+            int add_both_z = (f3 == 0U && !(f7 & 0x20U) && z1 && z2);
+            int need_hi = !hi_zero_res && !add_both_z;
+            if (!s1l) {
+                if (rs1 == 0U) { s1lo = R_ZERO; s1hi = R_ZERO; }
+                else if (need_hi) jit_e_load_x64(e, rc, (int)rs1, R_A0, R_A1);
+                else jit_e_lw(e, R_A0, R_S0, (int)rs1 * 8);
+            }
+            if (!s2l) {
+                if (rs2 == 0U) { s2lo = R_ZERO; s2hi = R_ZERO; }
+                else if (need_hi) jit_e_load_x64(e, rc, (int)rs2, R_A2, R_T2);
+                else jit_e_lw(e, R_A2, R_S0, (int)rs2 * 8);
+            }
             if (f3 == 0U) {
                 if (f7 & 0x20U) {
-                    jit_e_sltu(e, R_T0, R_A0, R_A2);
-                    jit_e_sub(e, R_A0, R_A0, R_A2);
-                    jit_e_sub(e, R_A1, R_A1, R_T2);
-                    jit_e_sub(e, R_A1, R_A1, R_T0);
+                    jit_e_sltu(e, R_T0, s1lo, s2lo);
+                    jit_e_sub(e, dlo, s1lo, s2lo);
+                    jit_e_sub(e, dhi, s1hi, s2hi);
+                    jit_e_sub(e, dhi, dhi, R_T0);
+                } else if (add_both_z) {
+                    int tlo = (dlo != s1lo && dlo != s2lo) ? dlo : R_T0;
+                    jit_e_add(e, tlo, s1lo, s2lo);
+                    jit_e_sltu(e, dhi, tlo, s1lo);
+                    if (tlo != dlo) jit_e_mv(e, dlo, tlo);
                 } else {
-                    jit_e_add(e, R_T0, R_A0, R_A2);
-                    jit_e_sltu(e, R_T1, R_T0, R_A0);
-                    jit_e_add(e, R_A1, R_A1, R_T2);
-                    jit_e_add(e, R_A1, R_A1, R_T1);
-                    jit_e_mv(e, R_A0, R_T0);
+                    int tlo = (dlo != s1lo && dlo != s2lo) ? dlo : R_T0;
+                    jit_e_add(e, tlo, s1lo, s2lo);
+                    jit_e_sltu(e, R_T1, tlo, s1lo);
+                    jit_e_add(e, dhi, s1hi, s2hi);
+                    jit_e_add(e, dhi, dhi, R_T1);
+                    if (tlo != dlo) jit_e_mv(e, dlo, tlo);
                 }
             } else if (f3 == 4U) {
-                jit_e_xor(e, R_A0, R_A0, R_A2);
-                jit_e_xor(e, R_A1, R_A1, R_T2);
+                jit_e_xor(e, dlo, s1lo, s2lo);
+                if (hi_zero_res) jit_e_mv(e, dhi, R_ZERO);
+                else jit_e_xor(e, dhi, s1hi, s2hi);
             } else if (f3 == 6U) {
-                jit_e_or(e, R_A0, R_A0, R_A2);
-                jit_e_or(e, R_A1, R_A1, R_T2);
+                jit_e_or(e, dlo, s1lo, s2lo);
+                if (hi_zero_res) jit_e_mv(e, dhi, R_ZERO);
+                else jit_e_or(e, dhi, s1hi, s2hi);
             } else {
-                jit_e_and(e, R_A0, R_A0, R_A2);
-                jit_e_and(e, R_A1, R_A1, R_T2);
+                jit_e_and(e, dlo, s1lo, s2lo);
+                if (hi_zero_res) jit_e_mv(e, dhi, R_ZERO);
+                else jit_e_and(e, dhi, s1hi, s2hi);
             }
-            jit_e_store_x64(e, rc, (int)rd, R_A0, R_A1);
-            if (f3 == 7U && ((hi_k[rs1] | hi_k[rs2]) & HI_Z))
+            if (dl) { if (dslot >= 0) rc->dirty[dslot] = 1; }
+            else jit_e_store_x64(e, rc, (int)rd, dlo, dhi);
+            if (f3 == 7U && (z1 || z2))
                 hi_k[rd] = (((hi_k[rs1] & (HI_Z | HI_S)) == (HI_Z | HI_S)) ||
                     ((hi_k[rs2] & (HI_Z | HI_S)) == (HI_Z | HI_S))) ? (HI_Z | HI_S) : HI_Z;
+            else if ((f3 == 4U || f3 == 6U) && z1 && z2)
+                hi_k[rd] = (((hi_k[rs1] & HI_S) && (hi_k[rs2] & HI_S)) ? (HI_Z | HI_S) : HI_Z);
             else
                 hi_k[rd] = 0U;
             if ((int)rd == vm->base_reg) vm->mode = 0;
@@ -741,21 +887,32 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
     }
     case 0x3bU: {
         if (!rd) return 0;
-        jit_e_load_x32(e, rc, (int)rs1, R_A0);
-        jit_e_load_x32(e, rc, (int)rs2, R_A2);
+        int dlo = R_A0, dhi = R_A1, dslot = -1;
+        int s1lo = R_A0, s1hi = R_A1, s1slot = -1;
+        int s2lo = R_A2, s2hi = R_T2, s2slot = -1;
+        int dl = jit_reg_live(rc, (int)rd, &dlo, &dhi, &dslot);
+        if (!jit_reg_live(rc, (int)rs1, &s1lo, &s1hi, &s1slot)) {
+            if (rs1 == 0U) s1lo = R_ZERO;
+            else jit_e_lw(e, R_A0, R_S0, (int)rs1 * 8);
+        }
+        if (!jit_reg_live(rc, (int)rs2, &s2lo, &s2hi, &s2slot)) {
+            if (rs2 == 0U) s2lo = R_ZERO;
+            else jit_e_lw(e, R_A2, R_S0, (int)rs2 * 8);
+        }
         if (f7 == 1U) {
             if (f3 != 0U) return -1;
-            jit_e_mul(e, R_A0, R_A0, R_A2);
+            jit_e_mul(e, dlo, s1lo, s2lo);
         } else if (f3 == 0U) {
-            if (f7 & 0x20U) jit_e_sub(e, R_A0, R_A0, R_A2);
-            else jit_e_add(e, R_A0, R_A0, R_A2);
-        } else if (f3 == 1U) jit_e_sll(e, R_A0, R_A0, R_A2);
+            if (f7 & 0x20U) jit_e_sub(e, dlo, s1lo, s2lo);
+            else jit_e_add(e, dlo, s1lo, s2lo);
+        } else if (f3 == 1U) jit_e_sll(e, dlo, s1lo, s2lo);
         else if (f3 == 5U) {
-            if (f7 & 0x20U) jit_e_sra(e, R_A0, R_A0, R_A2);
-            else jit_e_srl(e, R_A0, R_A0, R_A2);
+            if (f7 & 0x20U) jit_e_sra(e, dlo, s1lo, s2lo);
+            else jit_e_srl(e, dlo, s1lo, s2lo);
         } else return -1;
-        jit_e_srai(e, R_A1, R_A0, 31U);
-        jit_e_store_x64(e, rc, (int)rd, R_A0, R_A1);
+        jit_e_srai(e, dhi, dlo, 31U);
+        if (dl) { if (dslot >= 0) rc->dirty[dslot] = 1; }
+        else jit_e_store_x64(e, rc, (int)rd, dlo, dhi);
         hi_k[rd] = HI_S;
         if ((int)rd == vm->base_reg) vm->mode = 0;
         return 0;
@@ -955,8 +1112,12 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
             se->f3 = skip_f3 ^ 1U;
             se->tgt_pc = tgt_pc;
             se->done = done_so_far + 1U;
-            se->dirty_mask = (uint8_t)(((rc->n > 0 && (rc->self_loop ? rc->any_dirty[0] : rc->dirty[0])) ? 1U : 0U) |
-                ((rc->n > 1 && (rc->self_loop ? rc->any_dirty[1] : rc->dirty[1])) ? 2U : 0U));
+            uint8_t dm = 0U;
+            for (int k = 0; k < rc->n; k++) {
+                if (rc->self_loop ? rc->any_dirty[k] : rc->dirty[k])
+                    dm |= (uint8_t)(1U << k);
+            }
+            se->dirty_mask = dm;
             return 0;
         }
         if (tgt_pc == start_pc) {
@@ -1138,7 +1299,7 @@ static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
         ilens[nops] = ilen;
         pcs[nops] = cur_pc;
         tally_reg_use(ir, uses, writes, rbw);
-        if (is_term && (ir & 0x7fU) == 0x63U && side_cnt < 2U && nops + 2U < MVPU64_JIT_MAX_OPS) {
+        if (is_term && (ir & 0x7fU) == 0x63U && side_cnt < 3U && nops + 2U < MVPU64_JIT_MAX_OPS) {
             int32_t bimm = (int32_t)(((ir & 0xf00U) >> 7) | ((ir & 0x7e000000U) >> 20) |
                 ((ir & 0x80U) << 4) | ((ir >> 31) << 12));
             if (bimm & 0x1000) bimm |= (int32_t)0xffffe000U;
@@ -1209,12 +1370,14 @@ static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
     } else {
         if (promoting)
             return 0;
-        uint32_t min_p = (js->cur_warm_page > MVPU64_JIT_HOT_SLOTS + 16U) ?
-            (js->cur_warm_page - 16U) : (MVPU64_JIT_HOT_SLOTS + 1U);
+        uint32_t min_p = (js->cur_warm_page > MVPU64_JIT_HOT_SLOTS + 64U) ?
+            (js->cur_warm_page - 64U) : (MVPU64_JIT_HOT_SLOTS + 1U);
+        uint32_t need = 48U + nops * 14U;
+        if (need > 240U) need = 240U;
         uint32_t best_p = 0U, best_rem = 0xffffffffU;
         for (uint32_t p = min_p; p <= js->cur_warm_page && p < MVPU64_JIT_MAX_PAGES; p++) {
             uint32_t po = (js->warm_off[p] + 3U) & ~3U;
-            if (po > 0U && po + 220U <= MVPU64_JIT_PAGE_SIZE) {
+            if (po > 0U && po + need <= MVPU64_JIT_PAGE_SIZE) {
                 uint32_t rem = MVPU64_JIT_PAGE_SIZE - po;
                 if (rem < best_rem) {
                     best_rem = rem;
@@ -1255,7 +1418,7 @@ static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
             eb.base = js->pool + (page << MVPU64_JIT_PAGE_SHIFT);
             eb.off = start_off;
             eb.cap = MVPU64_JIT_PAGE_SIZE;
-            eb.imem_base = jit_page_imem_base(page);
+            eb.imem_base = 0U;
             eb.page_id = page;
         }
         eb.overflow = 0;
@@ -1352,6 +1515,7 @@ static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
         js->nmisses = saved_nmisses;
         return -1;
     }
+    js->last_cont_pc = (!ended_term && (!is_user || ((cur_pc ^ pc_lo) & ~0xfffU) == 0U)) ? cur_pc : 0U;
 
     uint32_t imem_entry, packed;
     if (use_hot) {
@@ -1370,8 +1534,8 @@ static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
             js->cur_warm_off = eb.off;
         }
         jit_mark_page_dirty(js, page);
-        imem_entry = jit_page_imem_base(page) + start_off;
-        packed = (page << 17) | imem_entry;
+        imem_entry = start_off;
+        packed = (page << 17) | start_off;
     }
     js->code_len += eb.off - start_off;
     if (js->nmisses > saved_nmisses)
@@ -1403,11 +1567,11 @@ static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
                 pb.base = js->pool + (pp << MVPU64_JIT_PAGE_SHIFT);
                 pb.off = js->patches[i].site_off;
                 pb.cap = MVPU64_JIT_PAGE_SIZE;
-                pb.imem_base = jit_page_imem_base(pp);
+                pb.imem_base = 0U;
                 pb.page_id = pp;
                 pb.overflow = 0;
             }
-            if (page <= MVPU64_JIT_HOT_SLOTS || pp == page) {
+            if ((pp <= MVPU64_JIT_HOT_SLOTS && page <= MVPU64_JIT_HOT_SLOTS) || pp == page) {
                 jit_patch_j_imem(&pb, js->patches[i].site_off, imem_entry);
             } else {
                 jit_e_li32_fixed(&pb, R_A2, packed);

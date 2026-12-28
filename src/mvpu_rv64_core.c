@@ -3,7 +3,7 @@
 #ifdef HOST_SIM
 #ifdef HOST_JIT_SIM
 static uint32_t g_host_jit_hot[MVPU64_MAX_HARTS][MVPU64_JIT_HOT_N];
-static uint32_t g_host_imem_tags[MVPU64_MAX_HARTS][MVPU64_JIT_IMEM_SLOTS];
+static uint32_t g_host_imem_tags[MVPU64_MAX_HARTS][MVPU64_JIT_IMEM_META_WORDS];
 #endif
 static uint32_t g_host_tags[MVPU64_MAX_HARTS][CACHE_NUM_SETS * 2U];
 static uint8_t g_host_lru[MVPU64_MAX_HARTS][CACHE_NUM_SETS];
@@ -48,8 +48,9 @@ static uint32_t jit_recover_miss(struct vm64_ctx *v, uint32_t miss_ra, const uin
     if (miss_ra < MVPU64_JIT_WARM_BASE) {
         key = (miss_ra - MVPU64_JIT_PAGE_BASE) + MVPU64_JIT_PAGE_SIZE;
     } else {
-        uint32_t slot = (miss_ra - MVPU64_JIT_PAGE_BASE) >> MVPU64_JIT_PAGE_SHIFT;
-        uint32_t page_id = (slot < MVPU64_JIT_IMEM_SLOTS) ? itags[slot] : 0U;
+        uint32_t slot = (miss_ra - MVPU64_JIT_WARM_BASE) >> MVPU64_JIT_PAGE_SHIFT;
+        const uint16_t *it16 = (const uint16_t *)itags;
+        uint32_t page_id = (slot < MVPU64_JIT_WARM_SLOTS) ? (uint32_t)it16[slot] : 0U;
         key = (page_id << MVPU64_JIT_PAGE_SHIFT) | (miss_ra & (MVPU64_JIT_PAGE_SIZE - 1U));
     }
     uint32_t lo = 0U, hi = n;
@@ -63,10 +64,13 @@ static uint32_t jit_recover_miss(struct vm64_ctx *v, uint32_t miss_ra, const uin
             uint16_t info = tbl[mid].info;
             uint32_t rc0 = (info >> 6) & 31U;
             uint32_t rc1 = (info >> 11) & 31U;
+            uint32_t rc2 = tbl[mid].pad & 31U;
             if (rc0)
                 c->x[rc0] = (uint64_t)miss_rc[0] | ((uint64_t)miss_rc[1] << 32);
             if (rc1)
                 c->x[rc1] = (uint64_t)miss_rc[2] | ((uint64_t)miss_rc[3] << 32);
+            if (rc2)
+                c->x[rc2] = (uint64_t)miss_rc[4] | ((uint64_t)miss_rc[5] << 32);
             uint32_t plo = tbl[mid].pc_lo;
             if (plo >= 0x80000000U)
                 c->pc = 0xffffffff00000000ULL | (uint64_t)plo;
@@ -166,8 +170,8 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
     fctx[16] = v->ram_size;
     fctx[17] = v->cache_set_mask;
     fctx[26] = (v->ctrl->vlm_l2_base) ? VLM_JIT_POOL_BASE : v->ctrl->jit_pool_iova;
-    fctx[37] = v->memcmp_pc;
-    fctx[38] = v->memchr_pc;
+    fctx[27] = v->memcmp_pc;
+    fctx[28] = v->memchr_pc;
 #endif
     for (; rem > 0U; rem--) {
         if ((rem & 1023U) == 0U && v->smp_mode) {
@@ -231,7 +235,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                 uint32_t fjit = fraw >> 31;
                 uint32_t fdone = fraw & 0x7fffffffU;
                 uint32_t f_miss_ra = fctx[36];
-                uint32_t f_miss_rc[4] = { fctx[32], fctx[33], fctx[34], fctx[35] };
+                uint32_t f_miss_rc[6] = { fctx[32], fctx[33], fctx[34], fctx[35], fctx[37], fctx[38] };
                 if (fdone) {
                     l0_pc_lo = fctx[4];
                     l0_pc_hi = fctx[5];
@@ -239,7 +243,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                 }
 #else
                 uint32_t dj_hits = 0U, dj_instrs = 0U, fl1_hits = 0U;
-                uint32_t f_miss[5] = { 0U, 0U, 0U, 0U, 0U };
+                uint32_t f_miss[7] = { 0U, 0U, 0U, 0U, 0U, 0U, 0U };
                 uint32_t fraw = mvpu_fast_sim_exec(&g_host_jit, c, v->vl_dr, v->vl_dw, v->vl_pc,
                     (uint32_t)sizeof(struct vl_entry), (uint32_t)offsetof(struct vl_entry, ptr),
                     v->cdata, CACHE_NUM_SETS * 2U * CACHE_LINE_SIZE,
@@ -264,7 +268,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                 }
                 uint32_t fjit = fraw >> 31;
                 uint32_t fdone = fraw & 0x7fffffffU;
-                uint32_t f_miss_ra = f_miss[4];
+                uint32_t f_miss_ra = f_miss[6];
                 uint32_t *f_miss_rc = f_miss;
 #endif
                 if (f_miss_ra) {
@@ -417,9 +421,9 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                             v->tlb_hits += fctx[19];
                         }
                         uint32_t j_miss_ra = fctx[36];
-                        uint32_t j_miss_rc[4] = { fctx[32], fctx[33], fctx[34], fctx[35] };
+                        uint32_t j_miss_rc[6] = { fctx[32], fctx[33], fctx[34], fctx[35], fctx[37], fctx[38] };
 #else
-                        uint32_t j_miss[5] = { 0U, 0U, 0U, 0U, 0U };
+                        uint32_t j_miss[7] = { 0U, 0U, 0U, 0U, 0U, 0U, 0U };
                         uint32_t jl1_hits = 0U;
                         uint32_t ran = mvpu_jit_sim_exec(&g_host_jit, c, v->vl_dr, v->vl_dw, v->vl_pc,
                             (uint32_t)sizeof(struct vl_entry), (uint32_t)offsetof(struct vl_entry, ptr),
@@ -434,7 +438,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                             v->hits += jl1_hits;
                             v->tlb_hits += jl1_hits;
                         }
-                        uint32_t j_miss_ra = j_miss[4];
+                        uint32_t j_miss_ra = j_miss[6];
                         uint32_t *j_miss_rc = j_miss;
 #endif
                         if (j_miss_ra) {
@@ -1390,7 +1394,7 @@ void mvpu_vm_main(uint32_t ctrl_iova)
     for (uint32_t i = 0; i < 128U; i++)
         sargs[i] = 0U;
     uint32_t *itags = (uint32_t *)(uintptr_t)SRAM_JIT_IMEM_TAGS;
-    for (uint32_t i = 0; i < MVPU64_JIT_IMEM_SLOTS; i++)
+    for (uint32_t i = 0; i < MVPU64_JIT_IMEM_META_WORDS; i++)
         itags[i] = 0U;
     if (ctrl->vlm_l2_base && ctrl->jit_pool_iova) {
         if (!v.smp_mode || hid == 0U) {
@@ -1425,7 +1429,6 @@ void mvpu_vm_main(uint32_t ctrl_iova)
                 uint32_t s = pbase + (p << MVPU64_JIT_PAGE_SHIFT);
                 mvpu_simd_copy256(d, s);
                 mvpu_simd_copy256(d + 256U, s + 256U);
-                itags[p - 1U] = p;
             }
             __asm__ volatile("fence.i" ::: "memory");
         }
