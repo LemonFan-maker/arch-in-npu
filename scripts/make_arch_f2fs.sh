@@ -144,7 +144,10 @@ rm -rf "$ROOTFS/usr/share/locale" "$ROOTFS/usr/share/man" "$ROOTFS/usr/share/doc
 
 chmod u+w "$ROOTFS/usr/bin" "$ROOTFS/root" 2>/dev/null || true
 rm -f "$ROOTFS/usr/bin/mvpu-init"
-cat > "$ROOTFS/usr/bin/mvpu-init" << 'EOF'
+if [ -f "$REPO_DIR/build/mvpu-init" ]; then
+  cp "$REPO_DIR/build/mvpu-init" "$ROOTFS/usr/bin/mvpu-init"
+else
+  cat > "$ROOTFS/usr/bin/mvpu-init" << 'EOF'
 #!/bin/sh
 mount -t proc proc /proc 2>/dev/null
 mount -t sysfs sysfs /sys 2>/dev/null
@@ -159,13 +162,9 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export HOME=/root
 export TERM=xterm-256color
 export PS1="[root@arch-mvpu \W]# "
-
-# load mdla driver
 if [ -f /lib/modules/7.4.0/mtk_mdla_virt.ko ]; then
   insmod /lib/modules/7.4.0/mtk_mdla_virt.ko 2>/dev/null || true
 fi
-
-# setup eth0
 ip link set lo up 2>/dev/null || true
 if ip link show eth0 >/dev/null 2>&1; then
   echo 1 > /proc/sys/net/ipv6/conf/eth0/disable_ipv6 2>/dev/null || true
@@ -174,18 +173,16 @@ if ip link show eth0 >/dev/null 2>&1; then
   ip route add default via 172.29.0.1 dev eth0 2>/dev/null || true
   printf "nameserver 223.5.5.5\nnameserver 8.8.8.8\n" > /etc/resolv.conf
 fi
-
-# start sshd
 if [ -x /usr/bin/sshd ]; then
   if [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then
     ssh-keygen -A >/dev/null 2>&1 || true
   fi
   (/usr/bin/sshd -E /run/sshd.log >/dev/null 2>&1 &)
 fi
-
 cd /root
 exec setsid -c /bin/bash -i </dev/ttyS0 >/dev/ttyS0 2>&1
 EOF
+fi
 chmod 755 "$ROOTFS/usr/bin/mvpu-init"
 
 # install mdla module
