@@ -33,6 +33,15 @@ static COLD_FN void fast_fill_bytes(uint8_t *dp, uint8_t byte, uint32_t pat, uin
     }
 }
 
+static COLD_FN uint32_t fast_ram_offset(struct vm64_ctx *v, uint64_t va, int acc)
+{
+    uint64_t pa;
+    if (sv39_translate(v, va, acc, &pa) || pa < MVPU64_RAM_BASE ||
+        pa - MVPU64_RAM_BASE >= v->ram_size)
+        return UINT32_MAX;
+    return (uint32_t)(pa - MVPU64_RAM_BASE);
+}
+
 static COLD_FN int check_ram_pages(struct vm64_ctx *v, uint64_t va, uint32_t len, int acc)
 {
     uint32_t pages = (len + ((uint32_t)va & 0xfffU) + 0xfffU) >> 12;
@@ -40,12 +49,20 @@ static COLD_FN int check_ram_pages(struct vm64_ctx *v, uint64_t va, uint32_t len
         return 0;
     va &= ~0xfffULL;
     for (; pages > 0U; pages--, va += 0x1000ULL) {
-        uint64_t pa;
-        if (sv39_translate(v, va, acc, &pa) || pa < MVPU64_RAM_BASE ||
-            pa - MVPU64_RAM_BASE > v->ram_size - 0x1000U)
+        if (fast_ram_offset(v, va, acc) > v->ram_size - 0x1000U)
             return 0;
     }
     return 1;
+}
+
+static COLD_FN const uint8_t *fast_smp_read(struct vm64_ctx *v, uint32_t ofs)
+{
+    uint32_t line = ofs & ~CACHE_LINE_MASK;
+    int hit = smp_dc_find(v, line);
+    if (hit >= 0)
+        return v->smp_dc_data + ((uint32_t)hit << CACHE_LINE_SHIFT) + (ofs & CACHE_LINE_MASK);
+    smp_wb_wait_peer(v, line);
+    return v->ram + ofs;
 }
 
 COLD_FN
@@ -64,9 +81,7 @@ int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
         uint32_t len = (uint32_t)len64;
         if (len == 0U) {
             if (is_user) x[10] = 0ULL;
-            c->pc = x[1] & ~1ULL;
-            v->fast_mem_calls++;
-            return 1;
+            goto done;
         }
         uint64_t saved_ss = c->sstatus;
         if (is_user) c->sstatus |= (1ULL << 18);
@@ -115,9 +130,7 @@ int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
             x[11] = (uint64_t)pat | ((uint64_t)pat << 32);
             x[12] = 0ULL;
         }
-        c->pc = x[1] & ~1ULL;
-        v->fast_mem_calls++;
-        return 1;
+        goto done;
     }
 
     if (plo == v->memcpy_pc || plo == v->memmove_pc || plo == v->copy_user_pc) {
@@ -132,9 +145,7 @@ int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
         uint32_t len = (uint32_t)len64;
         if (len == 0U) {
             if (is_user) x[10] = 0ULL;
-            c->pc = x[1] & ~1ULL;
-            v->fast_mem_calls++;
-            return 1;
+            goto done;
         }
         uint64_t saved_ss = c->sstatus;
         if (is_user) c->sstatus |= (1ULL << 18);
@@ -237,21 +248,13 @@ int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
             smp_pub_flush(v);
         c->sstatus = saved_ss;
         if (is_user) x[10] = 0ULL;
-        c->pc = x[1] & ~1ULL;
-        v->fast_mem_calls++;
-        return 1;
+        goto done;
     }
 
     if (plo == v->strcmp_pc || plo == v->strncmp_pc) {
         uint64_t s1 = x[10], s2 = x[11];
         uint32_t max_n = 4096U;
         if (plo == v->strncmp_pc) {
-            if (x[12] == 0ULL) {
-                x[10] = 0ULL;
-                c->pc = x[1] & ~1ULL;
-                v->fast_mem_calls++;
-                return 1;
-            }
             if (x[12] > 4096ULL)
                 return 0;
             max_n = (uint32_t)x[12];
@@ -259,14 +262,12 @@ int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
         uint32_t scanned = 0U;
         uint8_t tmp[32];
         while (scanned < max_n) {
-            uint64_t pa1 = 0ULL, pa2 = 0ULL;
-            if (sv39_translate(v, s1 + scanned, 1, &pa1) || sv39_translate(v, s2 + scanned, 1, &pa2))
+            uint32_t o1 = fast_ram_offset(v, s1 + scanned, 1);
+            if (o1 == UINT32_MAX)
                 return 0;
-            if (pa1 < MVPU64_RAM_BASE || pa1 - MVPU64_RAM_BASE >= (uint64_t)v->ram_size ||
-                pa2 < MVPU64_RAM_BASE || pa2 - MVPU64_RAM_BASE >= (uint64_t)v->ram_size)
+            uint32_t o2 = fast_ram_offset(v, s2 + scanned, 1);
+            if (o2 == UINT32_MAX)
                 return 0;
-            uint32_t o1 = (uint32_t)(pa1 - MVPU64_RAM_BASE);
-            uint32_t o2 = (uint32_t)(pa2 - MVPU64_RAM_BASE);
             uint32_t c1 = CACHE_LINE_SIZE - (o1 & CACHE_LINE_MASK);
             uint32_t c2 = CACHE_LINE_SIZE - (o2 & CACHE_LINE_MASK);
             uint32_t chunk = c1 < c2 ? c1 : c2;
@@ -275,43 +276,24 @@ int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
             const uint8_t *p1, *p2;
             if (v->smp_mode) {
                 smp_sync_peer(v);
-                uint32_t l1 = o1 & ~CACHE_LINE_MASK, l2 = o2 & ~CACHE_LINE_MASK;
-                int h1 = smp_dc_find(v, l1);
-                int h2 = smp_dc_find(v, l2);
-                if (h1 >= 0)
-                    p1 = v->smp_dc_data + ((uint32_t)h1 << CACHE_LINE_SHIFT) + (o1 & CACHE_LINE_MASK);
-                else { smp_wb_wait_peer(v, l1); p1 = v->ram + o1; }
-                if (h2 >= 0)
-                    p2 = v->smp_dc_data + ((uint32_t)h2 << CACHE_LINE_SHIFT) + (o2 & CACHE_LINE_MASK);
-                else { smp_wb_wait_peer(v, l2); p2 = v->ram + o2; }
-                for (uint32_t i = 0; i < chunk; i++) {
-                    if (p1[i] != p2[i] || p1[i] == 0U) {
-                        x[10] = (uint64_t)(int64_t)((int32_t)p1[i] - (int32_t)p2[i]);
-                        c->pc = x[1] & ~1ULL;
-                        v->fast_mem_calls++;
-                        return 1;
-                    }
-                }
+                p1 = fast_smp_read(v, o1);
+                p2 = fast_smp_read(v, o2);
             } else {
-                p1 = cache_lookup(v, o1, 0);
-                for (uint32_t i = 0; i < chunk; i++) tmp[i] = p1[i];
+                fast_copy_bytes(tmp, cache_lookup(v, o1, 0), chunk);
+                p1 = tmp;
                 p2 = cache_lookup(v, o2, 0);
-                for (uint32_t i = 0; i < chunk; i++) {
-                    if (tmp[i] != p2[i] || tmp[i] == 0U) {
-                        x[10] = (uint64_t)(int64_t)((int32_t)tmp[i] - (int32_t)p2[i]);
-                        c->pc = x[1] & ~1ULL;
-                        v->fast_mem_calls++;
-                        return 1;
-                    }
+            }
+            for (uint32_t i = 0; i < chunk; i++) {
+                if (p1[i] != p2[i] || p1[i] == 0U) {
+                    x[10] = (uint64_t)(int64_t)((int32_t)p1[i] - (int32_t)p2[i]);
+                    goto done;
                 }
             }
             scanned += chunk;
         }
         if (plo == v->strncmp_pc) {
             x[10] = 0ULL;
-            c->pc = x[1] & ~1ULL;
-            v->fast_mem_calls++;
-            return 1;
+            goto done;
         }
         return 0;
     }
@@ -325,55 +307,38 @@ int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
             max_n = (uint32_t)x[11];
         }
         uint32_t scanned = 0U;
-        uint64_t pa = 0ULL;
         while (scanned < max_n) {
-            if (sv39_translate(v, s + scanned, 1, &pa)) return 0;
-            if (pa < MVPU64_RAM_BASE || pa - MVPU64_RAM_BASE >= (uint64_t)v->ram_size)
+            uint32_t ofs = fast_ram_offset(v, s + scanned, 1);
+            if (ofs == UINT32_MAX)
                 return 0;
-            uint32_t ofs = (uint32_t)(pa - MVPU64_RAM_BASE);
             uint32_t chunk = CACHE_LINE_SIZE - (ofs & CACHE_LINE_MASK);
             if (scanned + chunk > max_n) chunk = max_n - scanned;
+            const uint8_t *sp;
             if (v->smp_mode) {
                 smp_sync_peer(v);
-                uint32_t line_ofs = ofs & ~CACHE_LINE_MASK;
-                uint32_t lo = ofs & CACHE_LINE_MASK;
-                const uint8_t *sp;
-                int hit = smp_dc_find(v, line_ofs);
-                if (hit >= 0)
-                    sp = v->smp_dc_data + ((uint32_t)hit << CACHE_LINE_SHIFT) + lo;
-                else {
-                    smp_wb_wait_peer(v, line_ofs);
-                    sp = v->ram + ofs;
-                }
-                for (uint32_t i = 0; i < chunk; i++) {
-                    if (sp[i] == 0U) {
-                        x[10] = (uint64_t)(scanned + i);
-                        c->pc = x[1] & ~1ULL;
-                        v->fast_mem_calls++;
-                        return 1;
-                    }
-                }
+                sp = fast_smp_read(v, ofs);
             } else {
-                const uint8_t *sp = cache_lookup(v, ofs, 0);
-                for (uint32_t i = 0; i < chunk; i++) {
-                    if (sp[i] == 0U) {
-                        x[10] = (uint64_t)(scanned + i);
-                        c->pc = x[1] & ~1ULL;
-                        v->fast_mem_calls++;
-                        return 1;
-                    }
+                sp = cache_lookup(v, ofs, 0);
+            }
+            for (uint32_t i = 0; i < chunk; i++) {
+                if (sp[i] == 0U) {
+                    x[10] = (uint64_t)(scanned + i);
+                    goto done;
                 }
             }
             scanned += chunk;
         }
         if (plo == v->strnlen_pc) {
             x[10] = (uint64_t)max_n;
-            c->pc = x[1] & ~1ULL;
-            v->fast_mem_calls++;
-            return 1;
+            goto done;
         }
         return 0;
     }
     return 0;
+
+done:
+    c->pc = x[1] & ~1ULL;
+    v->fast_mem_calls++;
+    return 1;
 }
 

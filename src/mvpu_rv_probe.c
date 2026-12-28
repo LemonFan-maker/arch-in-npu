@@ -934,7 +934,7 @@ static int test_runtime_imem_write(struct apu_ctx *ctx)
         "v.red.or.u16 u5, v6\n"
         "rv.u2x t6, u5\n";
     static const char call[] =
-        "rv.addi s2, ra, 0\n"
+        "rv.addi x18, ra, 0\n"
         "rv.u2x t4, u1\n"
         "rv.lui t0, 0xf\n"
         "rv.addi t0, t0, -512\n"
@@ -945,7 +945,7 @@ static int test_runtime_imem_write(struct apu_ctx *ctx)
         "rv.u2x t1, u3\n"
         ".word 0x00032e03\n" // lw t3, 0(t1)
         ".word 0x01cea223\n" // sw t3, 4(t4)
-        "rv.addi ra, s2, 0\n"
+        "rv.addi ra, x18, 0\n"
         "u.eop\n"
         "rv.ret\n";
 
@@ -1032,7 +1032,7 @@ int main(int argc, char **argv)
         test_loop_bench(&ctx, 1000000U);
     } else if (!strcmp(mode, "jit_mem")) {
         test_jit_and_bigmem(&ctx);
-    } else if (!strcmp(mode, "imem_write") || !strcmp(mode, "--imem-write")) {
+    } else if (!strcmp(mode, "imem_write")) {
         test_imem_self_write(&ctx);
     } else if (!strcmp(mode, "simd_burst")) {
         test_simd_sram_burst(&ctx);

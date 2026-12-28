@@ -1,6 +1,10 @@
 #include "mvpu_rv64_internal.h"
 
-COLD_FN
+_Static_assert(offsetof(struct mvpu_virtio_blk_state, queue_used_hi) ==
+    offsetof(struct mvpu_virtio_blk_state, queue_desc_lo) + 20U, "virtio-blk queue address layout");
+_Static_assert(offsetof(struct mvpu_virtio_vq, used_hi) ==
+    offsetof(struct mvpu_virtio_vq, desc_lo) + 20U, "virtio-net queue address layout");
+
 COLD_FN
 uint64_t mmio_read(struct vm64_ctx *v, uint64_t addr, uint32_t size)
 {
@@ -245,7 +249,7 @@ void mmio_write(struct vm64_ctx *v, uint64_t addr, uint64_t val, uint32_t size)
             }
             break;
         case 0x080: case 0x084: case 0x090: case 0x094: case 0x0a0: case 0x0a4:
-            if (qs < (net ? 2U : 1U)) {
+            if (!net || qs < 2U) {
                 uint32_t word_off = ((off - 0x80U) >> 4) * 8U + (off & 4U);
                 uint8_t *queue = net ?
                     (uint8_t *)&n->q[qs] + offsetof(struct mvpu_virtio_vq, desc_lo) :

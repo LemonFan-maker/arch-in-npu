@@ -24,10 +24,10 @@ $(BUILD)/mvpu25.dtb: guest/mvpu25.dts | $(BUILD)
 	$(DTC) -I dts -O dtb -o $@ $< -S 1536
 
 $(BUILD)/mvpu25_rv64.dtb: guest/mvpu25_rv64.dts | $(BUILD)
-	$(DTC) -I dts -O dtb -o $@ $< -S 2048
+	$(DTC) -I dts -O dtb -o $@ $< -S 2560
 
 $(BUILD)/mvpu25_rv64_systemd.dtb: guest/mvpu25_rv64_systemd.dts | $(BUILD)
-	$(DTC) -I dts -O dtb -o $@ $< -S 2048
+	$(DTC) -I dts -O dtb -o $@ $< -S 2560
 
 RV64_CORE_SRCS = src/mvpu_rv64_core.c src/mvpu_rv64_cache.c src/mvpu_rv64_mem.c src/mvpu_rv64_dev.c src/mvpu_rv64_exec.c src/mvpu_rv64_fastmem.c
 RV64_CORE_OBJS = $(patsubst src/%.c,$(BUILD)/%.o,$(RV64_CORE_SRCS))

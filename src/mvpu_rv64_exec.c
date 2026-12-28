@@ -8,121 +8,104 @@ COLD_FN
 uint32_t expand_rvc(uint16_t c)
 {
     uint32_t q = c & 3U;
-    uint32_t f3 = (c >> 13) & 7U;
-    uint32_t rd_p = 8U + ((c >> 2) & 7U);
-    uint32_t rs1_p = 8U + ((c >> 7) & 7U);
+    uint32_t f3 = c >> 13;
+    uint32_t rd = (c >> 7) & 0x1fU;
+    uint32_t rs2 = (c >> 2) & 0x1fU;
+    uint32_t rd_p = 8U + (rs2 & 7U);
+    uint32_t rs1_p = 8U + (rd & 7U);
+    uint32_t sign = (c >> 12) & 1U;
+    uint32_t imm6 = rs2 | (sign << 5);
 
-    if (q == 0U) {
+    if (q == 3U)
+        return 0U;
+
+    if (q != 1U) {
         if (f3 == 0U) {
+            if (q == 2U)
+                return 0x1013U | (rd << 7) | (rd << 15) | (imm6 << 20);
             uint32_t imm = (((c >> 6) & 1U) << 2) | (((c >> 5) & 1U) << 3) |
                 (((c >> 11) & 3U) << 4) | (((c >> 7) & 0xfU) << 6);
-            if (imm == 0U) return 0U;
-            return 0x13U | (rd_p << 7) | (2U << 15) | (imm << 20);
-        }
-        if (f3 == 1U || f3 == 3U || f3 == 5U || f3 == 7U) {
-            uint32_t imm = (((c >> 10) & 7U) << 3) | (((c >> 5) & 3U) << 6);
-            if (f3 == 1U) return 0x07U | (rd_p << 7) | (3U << 12) | (rs1_p << 15) | (imm << 20);
-            if (f3 == 3U) return 0x03U | (rd_p << 7) | (3U << 12) | (rs1_p << 15) | (imm << 20);
-            uint32_t op = (f3 == 5U) ? 0x27U : 0x23U;
-            return op | ((imm & 0x1fU) << 7) | (3U << 12) | (rs1_p << 15) | (rd_p << 20) | ((imm >> 5) << 25);
-        }
-        if (f3 == 2U || f3 == 6U) {
-            uint32_t imm = (((c >> 6) & 1U) << 2) | (((c >> 10) & 7U) << 3) | (((c >> 5) & 1U) << 6);
-            if (f3 == 2U) return 0x03U | (rd_p << 7) | (2U << 12) | (rs1_p << 15) | (imm << 20);
-            return 0x23U | ((imm & 0x1fU) << 7) | (2U << 12) | (rs1_p << 15) | (rd_p << 20) | ((imm >> 5) << 25);
-        }
-        return 0U;
-    }
-    if (q == 1U) {
-        uint32_t rd = (c >> 7) & 0x1fU;
-        uint32_t imm6 = ((c >> 2) & 0x1fU) | (((c >> 12) & 1U) << 5);
-        uint32_t simm6 = (imm6 & 0x20U) ? (imm6 | 0xffffffc0U) : imm6;
-        if (f3 == 0U) return 0x13U | (rd << 7) | (rd << 15) | ((simm6 & 0xfffU) << 20);
-        if (f3 == 1U) return 0x1bU | (rd << 7) | (rd << 15) | ((simm6 & 0xfffU) << 20);
-        if (f3 == 2U) return 0x13U | (rd << 7) | ((simm6 & 0xfffU) << 20);
-        if (f3 == 3U) {
-            if (rd == 2U) {
-                uint32_t imm = (((c >> 6) & 1U) << 4) | (((c >> 2) & 1U) << 5) |
-                    (((c >> 5) & 1U) << 6) | (((c >> 3) & 3U) << 7) | (((c >> 12) & 1U) << 9);
-                if (imm == 0U) return 0U;
-                if (imm & 0x200U) imm |= 0xfffffc00U;
-                return 0x13U | (2U << 7) | (2U << 15) | ((imm & 0xfffU) << 20);
-            }
-            if (imm6 == 0U) return 0U;
-            return 0x37U | (rd << 7) | (simm6 << 12);
+            return imm ? 0x10013U | (rd_p << 7) | (imm << 20) : 0U;
         }
         if (f3 == 4U) {
-            uint32_t sub = (c >> 10) & 3U;
-            if (sub == 0U) return 0x13U | (rs1_p << 7) | (5U << 12) | (rs1_p << 15) | (imm6 << 20);
-            if (sub == 1U) return 0x13U | (rs1_p << 7) | (5U << 12) | (rs1_p << 15) | (imm6 << 20) | (0x20U << 25);
-            if (sub == 2U) return 0x13U | (rs1_p << 7) | (7U << 12) | (rs1_p << 15) | ((simm6 & 0xfffU) << 20);
-            uint32_t b12 = (c >> 12) & 1U;
-            uint32_t op2 = (c >> 5) & 3U;
-            if (!b12) {
-                if (op2 == 0U) return 0x33U | (rs1_p << 7) | (rs1_p << 15) | (rd_p << 20) | (0x20U << 25);
-                if (op2 == 1U) return 0x33U | (rs1_p << 7) | (4U << 12) | (rs1_p << 15) | (rd_p << 20);
-                if (op2 == 2U) return 0x33U | (rs1_p << 7) | (6U << 12) | (rs1_p << 15) | (rd_p << 20);
-                return 0x33U | (rs1_p << 7) | (7U << 12) | (rs1_p << 15) | (rd_p << 20);
-            } else {
-                if (op2 == 0U) return 0x3bU | (rs1_p << 7) | (rs1_p << 15) | (rd_p << 20) | (0x20U << 25);
-                if (op2 == 1U) return 0x3bU | (rs1_p << 7) | (rs1_p << 15) | (rd_p << 20);
+            if (q == 0U)
                 return 0U;
-            }
+            if (rs2)
+                return 0x33U | (rd << 7) | ((sign ? rd : 0U) << 15) | (rs2 << 20);
+            if (rd)
+                return 0x67U | (sign << 7) | (rd << 15);
+            return sign ? 0x00100073U : 0U;
         }
-        if (f3 == 5U) {
-            uint32_t imm = (((c >> 3) & 7U) << 1) | (((c >> 11) & 1U) << 4) |
-                (((c >> 2) & 1U) << 5) | (((c >> 7) & 1U) << 6) | (((c >> 6) & 1U) << 7) |
-                (((c >> 9) & 3U) << 8) | (((c >> 8) & 1U) << 10) | (((c >> 12) & 1U) << 11);
-            if (imm & 0x800U) imm |= 0xfffff000U;
-            return 0x6fU | (((imm >> 1) & 0x3ffU) << 21) | (((imm >> 11) & 1U) << 20) |
-                (((imm >> 12) & 0xffU) << 12) | (((imm >> 20) & 1U) << 31);
+
+        int store = f3 >= 5U;
+        uint32_t width = (f3 & 1U) ? 3U : 2U;
+        uint32_t op = (f3 & 3U) == 1U ? 0x07U : 0x03U;
+        uint32_t rs1, reg, imm;
+        if (q == 0U) {
+            rs1 = rs1_p;
+            reg = rd_p;
+            imm = (((c >> 10) & 7U) << 3) | (((c >> 5) & 1U) << 6);
+            if (c & 0x40U)
+                imm |= width == 2U ? 4U : 128U;
+        } else {
+            rs1 = 2U;
+            reg = store ? rs2 : rd;
+            if (store)
+                imm = width == 2U ? (((c >> 9) & 0xfU) << 2) | (((c >> 7) & 3U) << 6) :
+                    (((c >> 10) & 7U) << 3) | (((c >> 7) & 7U) << 6);
+            else
+                imm = width == 2U ? (((c >> 4) & 7U) << 2) | (((c >> 2) & 3U) << 6) | (sign << 5) :
+                    (((c >> 5) & 3U) << 3) | (((c >> 2) & 7U) << 6) | (sign << 5);
         }
-        if (f3 == 6U || f3 == 7U) {
-            uint32_t imm = (((c >> 3) & 3U) << 1) | (((c >> 10) & 3U) << 3) |
-                (((c >> 2) & 1U) << 5) | (((c >> 5) & 3U) << 6) | (((c >> 12) & 1U) << 8);
-            if (imm & 0x100U) imm |= 0xfffffe00U;
-            uint32_t bf3 = (f3 == 6U) ? 0U : 1U;
-            return 0x63U | (bf3 << 12) | (rs1_p << 15) |
-                (((imm >> 1) & 0xfU) << 8) | (((imm >> 5) & 0x3fU) << 25) |
-                (((imm >> 11) & 1U) << 7) | (((imm >> 12) & 1U) << 31);
-        }
-        return 0U;
+        op |= (width << 12) | (rs1 << 15);
+        if (store)
+            return (op | 0x20U) | ((imm & 0x1fU) << 7) | (reg << 20) | ((imm >> 5) << 25);
+        return op | (reg << 7) | (imm << 20);
     }
-    if (q == 2U) {
-        uint32_t rd = (c >> 7) & 0x1fU;
-        uint32_t rs2 = (c >> 2) & 0x1fU;
-        uint32_t sh = rs2 | (((c >> 12) & 1U) << 5);
-        if (f3 == 0U) return 0x13U | (rd << 7) | (1U << 12) | (rd << 15) | (sh << 20);
-        if (f3 == 1U || f3 == 3U) {
-            uint32_t imm = (((c >> 5) & 3U) << 3) | (((c >> 12) & 1U) << 5) | (((c >> 2) & 7U) << 6);
-            return ((f3 == 1U) ? 0x07U : 0x03U) | (rd << 7) | (3U << 12) | (2U << 15) | (imm << 20);
-        }
-        if (f3 == 2U) {
-            uint32_t imm = (((c >> 4) & 7U) << 2) | (((c >> 12) & 1U) << 5) | (((c >> 2) & 3U) << 6);
-            return 0x03U | (rd << 7) | (2U << 12) | (2U << 15) | (imm << 20);
-        }
-        if (f3 == 4U) {
-            uint32_t b12 = (c >> 12) & 1U;
-            if (!b12) {
-                if (rs2 == 0U) return rd ? (0x67U | (rd << 15)) : 0U;
-                return 0x33U | (rd << 7) | (rs2 << 20);
-            } else {
-                if (rs2 == 0U && rd == 0U) return 0x00100073U;
-                if (rs2 == 0U) return 0x67U | (1U << 7) | (rd << 15);
-                return 0x33U | (rd << 7) | (rd << 15) | (rs2 << 20);
-            }
-        }
-        if (f3 == 5U || f3 == 7U) {
-            uint32_t imm = (((c >> 10) & 7U) << 3) | (((c >> 7) & 7U) << 6);
-            uint32_t op = (f3 == 5U) ? 0x27U : 0x23U;
-            return op | ((imm & 0x1fU) << 7) | (3U << 12) | (2U << 15) | (rs2 << 20) | ((imm >> 5) << 25);
-        }
-        if (f3 == 6U) {
-            uint32_t imm = (((c >> 9) & 0xfU) << 2) | (((c >> 7) & 3U) << 6);
-            return 0x23U | ((imm & 0x1fU) << 7) | (2U << 12) | (2U << 15) | (rs2 << 20) | ((imm >> 5) << 25);
-        }
+
+    uint32_t simm6 = (imm6 ^ 0x20U) - 0x20U;
+    if (f3 <= 2U) {
+        uint32_t op = f3 == 1U ? 0x1bU : 0x13U;
+        return op | (rd << 7) | ((f3 == 2U ? 0U : rd) << 15) | (simm6 << 20);
     }
-    return 0U;
+    if (f3 == 3U) {
+        if (rd == 2U) {
+            uint32_t imm = (((c >> 6) & 1U) << 4) | (((c >> 2) & 1U) << 5) |
+                (((c >> 5) & 1U) << 6) | (((c >> 3) & 3U) << 7) | (sign << 9);
+            if (imm == 0U) return 0U;
+            imm = (imm ^ 0x200U) - 0x200U;
+            return 0x10113U | (imm << 20);
+        }
+        return imm6 ? 0x37U | (rd << 7) | (simm6 << 12) : 0U;
+    }
+    if (f3 == 4U) {
+        uint32_t sub = (c >> 10) & 3U;
+        uint32_t regs = (rs1_p << 7) | (rs1_p << 15);
+        if (sub < 2U)
+            return 0x5013U | regs | (imm6 << 20) | (sub << 30);
+        if (sub == 2U)
+            return 0x7013U | regs | (simm6 << 20);
+        uint32_t op2 = (c >> 5) & 3U;
+        if (sign && op2 >= 2U)
+            return 0U;
+        regs |= rd_p << 20;
+        if (op2 == 0U)
+            return (sign ? 0x4000003bU : 0x40000033U) | regs;
+        if (sign)
+            return 0x3bU | regs;
+        uint32_t alu = op2 == 1U ? 4U : op2 + 4U;
+        return 0x33U | (alu << 12) | regs;
+    }
+    if (f3 == 5U) {
+        uint32_t imm = (((c >> 3) & 7U) << 1) | (((c >> 11) & 1U) << 4) |
+            (((c >> 2) & 1U) << 5) | (((c >> 7) & 1U) << 6) | (((c >> 6) & 1U) << 7) |
+            (((c >> 9) & 3U) << 8) | (((c >> 8) & 1U) << 10);
+        return 0x6fU | ((imm & 0x7feU) << 20) | ((0U - sign) & 0x801ff000U);
+    }
+    uint32_t imm = (((c >> 3) & 3U) << 1) | (((c >> 10) & 3U) << 3) |
+        (((c >> 2) & 1U) << 5) | (((c >> 5) & 3U) << 6);
+    return 0x63U | ((f3 & 1U) << 12) | (rs1_p << 15) |
+        ((imm & 0x1eU) << 7) | ((imm & 0xe0U) << 20) | ((0U - sign) & 0xf0000080U);
 }
 
 #ifdef HOST_SIM
