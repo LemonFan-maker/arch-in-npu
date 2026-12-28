@@ -4,6 +4,11 @@
 #include <stdint.h>
 
 // 64-bit math and f32/f64 softfp
+#ifndef HOST_SIM
+#define SFP_COLD __attribute__((minsize))
+#else
+#define SFP_COLD
+#endif
 
 static inline uint64_t udivmod64(uint64_t n, uint64_t d, uint64_t *rem_out)
 {
@@ -101,7 +106,7 @@ static inline uint32_t clz64(uint64_t x)
     return n;
 }
 
-static uint64_t pack_f64(uint32_t sign, int32_t exp, uint64_t sig)
+SFP_COLD static uint64_t pack_f64(uint32_t sign, int32_t exp, uint64_t sig)
 {
     // bit 62 implicit 1
     if (sig == 0ULL)
@@ -139,7 +144,7 @@ static uint64_t pack_f64(uint32_t sign, int32_t exp, uint64_t sig)
     return ((uint64_t)sign << 63) | ((uint64_t)exp << 52) | (frac & 0x000fffffffffffffULL);
 }
 
-static void unpack_f64(uint64_t a, uint32_t *s, int32_t *e, uint64_t *m)
+SFP_COLD static void unpack_f64(uint64_t a, uint32_t *s, int32_t *e, uint64_t *m)
 {
     *s = (uint32_t)(a >> 63);
     int32_t exp = (int32_t)((a >> 52) & 0x7ffU);
@@ -155,7 +160,7 @@ static void unpack_f64(uint64_t a, uint32_t *s, int32_t *e, uint64_t *m)
     }
 }
 
-static uint64_t f32_to_f64(uint32_t a)
+SFP_COLD static uint64_t f32_to_f64(uint32_t a)
 {
     uint32_t s = a >> 31;
     uint32_t e = (a >> 23) & 0xffU;
@@ -173,7 +178,7 @@ static uint64_t f32_to_f64(uint32_t a)
     return ((uint64_t)s << 63) | ((uint64_t)(e - 127U + 1023U) << 52) | ((uint64_t)f << 29);
 }
 
-static uint32_t f64_to_f32(uint64_t a)
+SFP_COLD static uint32_t f64_to_f32(uint64_t a)
 {
     uint32_t s = (uint32_t)(a >> 63);
     int32_t e = (int32_t)((a >> 52) & 0x7ffU);
@@ -202,7 +207,7 @@ static uint32_t f64_to_f32(uint64_t a)
     return (s << 31) | ((uint32_t)ne << 23) | (m & 0x7fffffU);
 }
 
-static uint64_t f64_add(uint64_t a, uint64_t b)
+SFP_COLD static uint64_t f64_add(uint64_t a, uint64_t b)
 {
     if (f64_is_nan(a) || f64_is_nan(b)) return F64_QNAN;
     uint32_t ea = (uint32_t)((a >> 52) & 0x7ffU), eb = (uint32_t)((b >> 52) & 0x7ffU);
@@ -249,7 +254,7 @@ static inline uint64_t f64_sub(uint64_t a, uint64_t b)
     return f64_add(a, b ^ (1ULL << 63));
 }
 
-static uint64_t f64_mul(uint64_t a, uint64_t b)
+SFP_COLD static uint64_t f64_mul(uint64_t a, uint64_t b)
 {
     if (f64_is_nan(a) || f64_is_nan(b)) return F64_QNAN;
     uint32_t sign = (uint32_t)((a ^ b) >> 63);
@@ -274,7 +279,7 @@ static uint64_t f64_mul(uint64_t a, uint64_t b)
     return pack_f64(sign, xa + xb - 1023, sig);
 }
 
-static uint64_t f64_div(uint64_t a, uint64_t b)
+SFP_COLD static uint64_t f64_div(uint64_t a, uint64_t b)
 {
     if (f64_is_nan(a) || f64_is_nan(b)) return F64_QNAN;
     uint32_t sign = (uint32_t)((a ^ b) >> 63);
@@ -309,7 +314,7 @@ static uint64_t f64_div(uint64_t a, uint64_t b)
     return pack_f64(sign, exp, q);
 }
 
-static uint64_t f64_sqrt(uint64_t a)
+SFP_COLD static uint64_t f64_sqrt(uint64_t a)
 {
     if (f64_is_nan(a)) return F64_QNAN;
     uint32_t s = (uint32_t)(a >> 63);
@@ -354,7 +359,7 @@ static int f64_cmp_eq(uint64_t a, uint64_t b)
     return a == b;
 }
 
-static int64_t f64_to_i64(uint64_t a, int is_unsigned, int is_32)
+SFP_COLD static int64_t f64_to_i64(uint64_t a, int is_unsigned, int is_32)
 {
     if (f64_is_nan(a)) {
         if (is_unsigned) return is_32 ? (int64_t)(int32_t)0xffffffffU : (int64_t)~0ULL;
@@ -385,7 +390,7 @@ static int64_t f64_to_i64(uint64_t a, int is_unsigned, int is_32)
     return s ? -(int64_t)val : (int64_t)val;
 }
 
-static uint64_t u64_to_f64(uint64_t v)
+SFP_COLD static uint64_t u64_to_f64(uint64_t v)
 {
     if (v == 0ULL) return 0ULL;
     uint32_t lz = clz64(v);
@@ -395,7 +400,7 @@ static uint64_t u64_to_f64(uint64_t v)
     return pack_f64(0U, exp, (sig >> 1) | sticky);
 }
 
-static uint64_t i64_to_f64(int64_t v)
+SFP_COLD static uint64_t i64_to_f64(int64_t v)
 {
     if (v == 0) return 0ULL;
     uint32_t s = (v < 0) ? 1U : 0U;
@@ -403,7 +408,7 @@ static uint64_t i64_to_f64(int64_t v)
     return u64_to_f64(uv) | ((uint64_t)s << 63);
 }
 
-static uint32_t f64_class(uint64_t a)
+SFP_COLD static uint32_t f64_class(uint64_t a)
 {
     uint32_t s = (uint32_t)(a >> 63);
     uint32_t e = (uint32_t)((a >> 52) & 0x7ffU);
