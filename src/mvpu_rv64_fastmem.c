@@ -92,10 +92,8 @@ int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
         uint32_t pat = (uint32_t)byte * 0x01010101U;
         uint32_t rem = len;
         uint64_t cur = dst;
-        while (rem > 0U) {
-            uint64_t pa;
-            if (sv39_translate(v, cur, 2, &pa)) { c->sstatus = saved_ss; return 0; }
-            uint32_t ofs = (uint32_t)(pa - MVPU64_RAM_BASE);
+        uint32_t ofs = fast_ram_offset(v, cur, 2);
+        while (rem && ofs != UINT32_MAX) {
             uint32_t lo = ofs & CACHE_LINE_MASK;
             uint32_t chunk = CACHE_LINE_SIZE - lo;
             if (chunk > rem) chunk = rem;
@@ -122,8 +120,13 @@ int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
             }
             cur += chunk;
             rem -= chunk;
+            ofs += chunk;
+            if (rem && !(ofs & 0xfffU))
+                ofs = fast_ram_offset(v, cur, 2);
         }
         c->sstatus = saved_ss;
+        if (rem)
+            return 0;
         if (is_user) {
             x[10] = 0ULL;
         } else {
@@ -157,12 +160,9 @@ int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
         uint64_t s = src, d = dst;
         if (v->smp_mode)
             smp_sync_peer(v);
-        while (rem > 0U) {
-            uint64_t spa = 0ULL, dpa = 0ULL;
-            sv39_translate(v, s, 1, &spa);
-            sv39_translate(v, d, 2, &dpa);
-            uint32_t sofs = (uint32_t)(spa - MVPU64_RAM_BASE);
-            uint32_t dofs = (uint32_t)(dpa - MVPU64_RAM_BASE);
+        uint32_t sofs = fast_ram_offset(v, s, 1);
+        uint32_t dofs = fast_ram_offset(v, d, 2);
+        while (rem && sofs != UINT32_MAX && dofs != UINT32_MAX) {
             uint32_t sc = CACHE_LINE_SIZE - (sofs & CACHE_LINE_MASK);
             uint32_t dc = CACHE_LINE_SIZE - (dofs & CACHE_LINE_MASK);
             uint32_t chunk = rem;
@@ -243,18 +243,28 @@ int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
             s += chunk;
             d += chunk;
             rem -= chunk;
+            sofs += chunk;
+            dofs += chunk;
+            if (rem && !(sofs & 0xfffU))
+                sofs = fast_ram_offset(v, s, 1);
+            if (rem && !(dofs & 0xfffU))
+                dofs = fast_ram_offset(v, d, 2);
         }
         if (v->smp_mode)
             smp_pub_flush(v);
         c->sstatus = saved_ss;
+        if (rem)
+            return 0;
         if (is_user) x[10] = 0ULL;
         goto done;
     }
 
-    if (plo == v->strcmp_pc || plo == v->strncmp_pc) {
+    if (plo == v->strcmp_pc || plo == v->strncmp_pc || plo == v->memcmp_pc) {
         uint64_t s1 = x[10], s2 = x[11];
+        int raw = plo == v->memcmp_pc;
+        int bounded = plo != v->strcmp_pc;
         uint32_t max_n = 4096U;
-        if (plo == v->strncmp_pc) {
+        if (bounded) {
             if (x[12] > 4096ULL)
                 return 0;
             max_n = (uint32_t)x[12];
@@ -283,29 +293,39 @@ int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
                 p1 = tmp;
                 p2 = cache_lookup(v, o2, 0);
             }
-            for (uint32_t i = 0; i < chunk; i++) {
-                if (p1[i] != p2[i] || p1[i] == 0U) {
+            uint32_t i = 0U;
+            if (raw && !(((uintptr_t)p1 | (uintptr_t)p2) & 3U)) {
+                while (chunk - i >= 4U && *(const uint32_t *)(p1 + i) == *(const uint32_t *)(p2 + i))
+                    i += 4U;
+            }
+            for (; i < chunk; i++) {
+                if (p1[i] != p2[i] || (!raw && p1[i] == 0U)) {
                     x[10] = (uint64_t)(int64_t)((int32_t)p1[i] - (int32_t)p2[i]);
                     goto done;
                 }
             }
             scanned += chunk;
         }
-        if (plo == v->strncmp_pc) {
+        if (bounded) {
             x[10] = 0ULL;
             goto done;
         }
         return 0;
     }
 
-    if (plo == v->strlen_pc || plo == v->strnlen_pc) {
+    if (plo == v->strlen_pc || plo == v->strnlen_pc || plo == v->memchr_pc) {
         uint64_t s = x[10];
+        int search = plo == v->memchr_pc;
+        int bounded = plo != v->strlen_pc;
+        uint8_t needle = search ? (uint8_t)x[11] : 0U;
+        uint64_t limit = search ? x[12] : x[11];
         uint32_t max_n = 4096U;
-        if (plo == v->strnlen_pc) {
-            if (x[11] > 4096ULL)
+        if (bounded) {
+            if (limit > 4096ULL)
                 return 0;
-            max_n = (uint32_t)x[11];
+            max_n = (uint32_t)limit;
         }
+        uint32_t pat = needle * 0x01010101U;
         uint32_t scanned = 0U;
         while (scanned < max_n) {
             uint32_t ofs = fast_ram_offset(v, s + scanned, 1);
@@ -320,16 +340,25 @@ int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
             } else {
                 sp = cache_lookup(v, ofs, 0);
             }
-            for (uint32_t i = 0; i < chunk; i++) {
-                if (sp[i] == 0U) {
-                    x[10] = (uint64_t)(scanned + i);
+            uint32_t i = 0U;
+            if (!((uintptr_t)sp & 3U)) {
+                while (chunk - i >= 4U) {
+                    uint32_t w = *(const uint32_t *)(sp + i) ^ pat;
+                    if ((w - 0x01010101U) & ~w & 0x80808080U)
+                        break;
+                    i += 4U;
+                }
+            }
+            for (; i < chunk; i++) {
+                if (sp[i] == needle) {
+                    x[10] = (search ? s : 0ULL) + scanned + i;
                     goto done;
                 }
             }
             scanned += chunk;
         }
-        if (plo == v->strnlen_pc) {
-            x[10] = (uint64_t)max_n;
+        if (bounded) {
+            x[10] = search ? 0ULL : (uint64_t)max_n;
             goto done;
         }
         return 0;

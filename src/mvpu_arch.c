@@ -369,6 +369,10 @@ int main(int argc, char **argv)
     uint32_t strnlen_pc = find_kernel_sig(img, img_len, sig_strnlen, sizeof(sig_strnlen));
     fprintf(stderr, "fast_mem: memset=0x%08x memcpy=0x%08x memmove=0x%08x strlen=0x%08x strcmp=0x%08x strncmp=0x%08x strnlen=0x%08x copy_u=0x%08x clear_u=0x%08x\n",
         memset_pc, memcpy_pc, memmove_pc, strlen_pc, strcmp_pc, strncmp_pc, strnlen_pc, copy_user_pc, clear_user_pc);
+    uint32_t memcmp_pc, memchr_pc;
+    find_mem_search_pcs(img, img_len, &memcmp_pc, &memchr_pc);
+    fprintf(stderr, "fast_mem: memcmp=0x%08x memchr=0x%08x page_clear=memset page_copy=memcpy\n",
+        memcmp_pc, memchr_pc);
     free(img);
     free(dtb);
 
@@ -390,9 +394,9 @@ int main(int argc, char **argv)
 
     uint32_t ktext_hi = 0x80000000U + (uint32_t)((img_len < 0x700000U) ? img_len : 0x700000U);
 #if !defined(HOST_SIM) || defined(HOST_JIT_SIM)
-    uint32_t fmem_list[9] = {
+    uint32_t fmem_list[] = {
         memset_pc, memcpy_pc, strlen_pc, memmove_pc, copy_user_pc,
-        clear_user_pc, strcmp_pc, strncmp_pc, strnlen_pc
+        clear_user_pc, strcmp_pc, strncmp_pc, strnlen_pc, memcmp_pc, memchr_pc
     };
 #endif
 #ifndef HOST_SIM
@@ -422,6 +426,8 @@ int main(int argc, char **argv)
         ch->strcmp_pc = strcmp_pc;
         ch->strncmp_pc = strncmp_pc;
         ch->strnlen_pc = strnlen_pc;
+        ch->memcmp_pc = memcmp_pc;
+        ch->memchr_pc = memchr_pc;
         ch->hart_id = h;
         ch->smp_mode = smp_mode;
         ch->amo_lock_iova = smp_iova;
@@ -479,6 +485,7 @@ int main(int argc, char **argv)
     if (demo_mode) {
         stop_str = "[root@arch-mvpu ";
         auto_cmd = "cat /etc/os-release\nuname -a\nnproc\nmount | head -n 4\npacman --version | head -n 2\n/root/mdla_test\n"
+            "if [ -x /root/bench_mips ]; then /root/bench_mips; fi\n"
             "echo mvpu-f2fs-ok > /root/persist_check.txt && sync && cat /root/persist_check.txt\n"
             "poweroff -f\n";
     }
@@ -497,6 +504,7 @@ int main(int argc, char **argv)
         uint32_t eff_budget = (use_jit && slices < 16U && budget > 200000U) ? 200000U : budget;
         for (uint32_t h = 0; h < num_harts; h++) {
             ctrls[h]->elapsed_us = smp_mode ? 0U : (uint32_t)dt;
+            ctrls[h]->bench_wall_us = t_now - t_boot;
             ctrls[h]->pad0 = slices + 1U;
             ctrls[h]->step_budget = eff_budget;
             ctrls[h]->vlm_l2_flags &= ~(8U | 16U);

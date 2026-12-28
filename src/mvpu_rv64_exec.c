@@ -211,69 +211,83 @@ int exec_fp_op(struct vm64_ctx *v, uint32_t ir)
 }
 #endif
 
-__attribute__((noinline))
-COLD_FN
-uint64_t exec_m64(uint32_t f3, uint64_t a, uint64_t b)
+COLD_FN uint64_t exec_m64(uint32_t f3, uint64_t a, uint64_t b)
 {
-    uint64_t rem = 0ULL;
-    switch (f3) {
-    case 0: return a * b;
-    case 1: return (uint64_t)mulh64((int64_t)a, (int64_t)b);
-    case 2: return (uint64_t)mulhsu64((int64_t)a, b);
-    case 3: return mulhu64(a, b);
-    case 4: return (uint64_t)sdiv64((int64_t)a, (int64_t)b);
-    case 5: return udivmod64(a, b, 0);
-    case 6: return (uint64_t)srem64((int64_t)a, (int64_t)b);
-    case 7: udivmod64(a, b, &rem); return rem;
+    if (f3 == 0U)
+        return a * b;
+    if (f3 < 4U) {
+        uint64_t hi = mulhu64(a, b);
+        if (f3 != 3U && (int64_t)a < 0)
+            hi -= b;
+        if (f3 == 1U && (int64_t)b < 0)
+            hi -= a;
+        return hi;
     }
-    return 0ULL;
+    int remainder = f3 & 2U;
+    if (!b)
+        return remainder ? a : UINT64_MAX;
+    int signed_op = !(f3 & 1U);
+    int neg_a = signed_op && (int64_t)a < 0;
+    int neg_b = signed_op && (int64_t)b < 0;
+    uint64_t n = neg_a ? -a : a;
+    uint64_t d = neg_b ? -b : b;
+    uint64_t r = n;
+    uint64_t q = n < d ? 0ULL : udivmod64(n, d, &r);
+    uint64_t result = remainder ? r : q;
+    int neg = remainder ? neg_a : (neg_a ^ neg_b);
+    return neg ? -result : result;
 }
 
-__attribute__((noinline))
-COLD_FN
-int exec_m32(uint32_t f3, uint32_t a, uint32_t b, uint32_t *out)
+COLD_FN int exec_m32(uint32_t f3, uint32_t a, uint32_t b, uint32_t *out)
 {
     switch (f3) {
     case 0: *out = a * b; return 0;
+#ifndef HOST_SIM
+    case 4: __asm__("div %0, %1, %2" : "=r"(*out) : "r"(a), "r"(b)); return 0;
+    case 5: __asm__("divu %0, %1, %2" : "=r"(*out) : "r"(a), "r"(b)); return 0;
+    case 6: __asm__("rem %0, %1, %2" : "=r"(*out) : "r"(a), "r"(b)); return 0;
+    case 7: __asm__("remu %0, %1, %2" : "=r"(*out) : "r"(a), "r"(b)); return 0;
+#else
     case 4:
-        if (b == 0U) *out = 0xffffffffU;
-        else if (a == 0x80000000U && b == 0xffffffffU) *out = a;
+        if (b == 0U) *out = UINT32_MAX;
+        else if (a == 0x80000000U && b == UINT32_MAX) *out = a;
         else *out = (uint32_t)((int32_t)a / (int32_t)b);
         return 0;
-    case 5: *out = (b == 0U) ? 0xffffffffU : (a / b); return 0;
+    case 5: *out = (b == 0U) ? UINT32_MAX : a / b; return 0;
     case 6:
         if (b == 0U) *out = a;
-        else if (a == 0x80000000U && b == 0xffffffffU) *out = 0U;
+        else if (a == 0x80000000U && b == UINT32_MAX) *out = 0U;
         else *out = (uint32_t)((int32_t)a % (int32_t)b);
         return 0;
-    case 7: *out = (b == 0U) ? a : (a % b); return 0;
+    case 7: *out = (b == 0U) ? a : a % b; return 0;
+#endif
     default: return 2;
     }
 }
 
-static COLD_FN int amo_compute(uint32_t amo, uint32_t size, uint64_t src,
-    uint64_t *old_value, uint64_t *new_value)
+static COLD_FN uint64_t amo_compute(uint32_t amo, uint32_t size, uint64_t old, uint64_t src)
 {
-    uint64_t old = *old_value;
-    if (size == 4U) {
-        // Sign extension preserves unsigned order.
-        old = (uint64_t)(int64_t)(int32_t)old;
-        src = (uint64_t)(int64_t)(int32_t)src;
-        *old_value = old;
-    }
     switch (amo) {
-    case 1: *new_value = src; break;
-    case 0: *new_value = old + src; break;
-    case 4: *new_value = old ^ src; break;
-    case 12: *new_value = old & src; break;
-    case 8: *new_value = old | src; break;
-    case 16: *new_value = (int64_t)old < (int64_t)src ? old : src; break;
-    case 20: *new_value = (int64_t)old > (int64_t)src ? old : src; break;
-    case 24: *new_value = old < src ? old : src; break;
-    case 28: *new_value = old > src ? old : src; break;
-    default: return 0;
+    case 0: return old + src;
+    case 4: return old ^ src;
+    case 8: return old | src;
+    case 12: return old & src;
+    case 16:
+    case 20:
+        if (size == 4U) {
+            old = (uint64_t)(int64_t)(int32_t)old;
+            src = (uint64_t)(int64_t)(int32_t)src;
+        }
+        return ((int64_t)old < (int64_t)src) == (amo == 16U) ? old : src;
+    case 24:
+    case 28:
+        if (size == 4U) {
+            old = (uint32_t)old;
+            src = (uint32_t)src;
+        }
+        return (old < src) == (amo == 24U) ? old : src;
+    default: return src;
     }
-    return 1;
 }
 
 COLD_FN
@@ -288,6 +302,10 @@ int exec_amo(struct vm64_ctx *v, uint32_t ir)
     uint64_t va = x[rs1];
     uint32_t sz = (f3 == 2U) ? 4U : 8U;
     uint32_t amo = ir >> 27;
+    if (!(0x1111111fU & (1U << amo))) {
+        raise_s_trap(v, 2ULL, ir);
+        return 1;
+    }
 
     if (v->smp_mode && v->vlm_locks) {
         uint64_t pa;
@@ -303,14 +321,14 @@ int exec_amo(struct vm64_ctx *v, uint32_t ir)
             }
             int hit = smp_dc_find(v, line_ofs);
             int in_m = hit >= 0 && (v->smp_dc_tags[hit] & SMP_DC_DIRTY);
-            if (lr_or_sc && in_m) {
-                smp_wb_flush_one(v, (uint32_t)hit);
-                in_m = 0;
-            }
-            if (amo == 3U && (!c->lr_valid || c->lr_addr != va)) {
+            if (amo == 3U && (in_m || c->lr_valid != 2U || c->lr_addr != pa)) {
                 c->lr_valid = 0U;
                 if (rd) x[rd] = 1ULL;
                 return 0;
+            }
+            if (amo == 2U && in_m) {
+                smp_wb_flush_one(v, (uint32_t)hit);
+                in_m = 0;
             }
             volatile uint32_t *wptr;
             if (in_m) {
@@ -325,19 +343,29 @@ int exec_amo(struct vm64_ctx *v, uint32_t ir)
                 }
                 wptr = (volatile uint32_t *)(v->ram + ofs);
             }
+            if (lr_or_sc) {
+                uint32_t head = v->vlm_locks->inv_head[v->hart_id ^ 1U];
+                if (amo == 2U) {
+                    v->lr_inv_head = head;
+                } else if (head - v->lr_inv_head > MVPU64_INV_RING_SIZE ||
+                    smp_peer_updated(v, line_ofs, v->lr_inv_head, head)) {
+                    c->lr_valid = 0U;
+                    smp_amo_release(v);
+                    if (rd) x[rd] = 1ULL;
+                    return 0;
+                }
+            }
 
             uint64_t old = 0ULL;
             uint64_t value = x[rs2];
-            int valid = 1;
             if (amo != 3U) {
-                if (sz == 4U)
-                    old = (uint64_t)(int64_t)(int32_t)wptr[0];
-                else
-                    old = (uint64_t)wptr[0] | ((uint64_t)wptr[1] << 32);
+                old = wptr[0];
+                if (sz == 8U)
+                    old |= (uint64_t)wptr[1] << 32;
                 if (amo != 2U)
-                    valid = amo_compute(amo, sz, value, &old, &value);
+                    value = amo_compute(amo, sz, old, value);
             }
-            if (valid && amo != 2U) {
+            if (amo != 2U) {
                 wptr[0] = (uint32_t)value;
                 if (sz == 8U)
                     wptr[1] = (uint32_t)(value >> 32);
@@ -351,15 +379,14 @@ int exec_amo(struct vm64_ctx *v, uint32_t ir)
                 smp_amo_release(v);
                 smp_sync_peer(v);
             }
-            if (!valid) { raise_s_trap(v, 2ULL, ir); return 1; }
-
             if (amo == 2U) {
-                c->lr_addr = va;
-                c->lr_valid = 1U;
+                c->lr_addr = pa;
+                c->lr_valid = 2U;
             } else if (amo == 3U) {
                 c->lr_valid = 0U;
             }
-            if (rd) x[rd] = old;
+            if (rd)
+                x[rd] = sz == 4U ? (uint64_t)(int64_t)(int32_t)old : old;
             return 0;
         }
     }
@@ -382,17 +409,13 @@ int exec_amo(struct vm64_ctx *v, uint32_t ir)
     if (amo == 2U) {
         c->lr_addr = va;
         c->lr_valid = 1U;
-        if (sz == 4U) old = (uint64_t)(int64_t)(int32_t)old;
     } else {
-        uint64_t value;
-        if (!amo_compute(amo, sz, x[rs2], &old, &value)) {
-            raise_s_trap(v, 2ULL, ir);
-            return 1;
-        }
+        uint64_t value = amo_compute(amo, sz, old, x[rs2]);
         err = vmem_write(v, va, sz, value);
         if (err) { raise_s_trap(v, (uint64_t)err, va); return 1; }
     }
-    if (rd) x[rd] = old;
+    if (rd)
+        x[rd] = sz == 4U ? (uint64_t)(int64_t)(int32_t)old : old;
     return 0;
 }
 
@@ -423,14 +446,14 @@ int exec_system(struct vm64_ctx *v, uint32_t ir, uint64_t next_pc, uint64_t cur_
         }
         if (csr == 0x102U) {
             if (c->priv < 1U) { raise_s_trap(v, 2ULL, ir); return 1; }
-            uint64_t spie = (c->sstatus >> 5) & 1ULL;
-            uint64_t spp = (c->sstatus >> 8) & 1ULL;
-            c->sstatus = (c->sstatus & ~0x122ULL) | (spie << 1) | (1ULL << 5);
-            c->priv = (uint32_t)spp;
+            uint32_t status = (uint32_t)c->sstatus;
+            uint32_t spp = (status >> 8) & 1U;
+            c->sstatus = (c->sstatus & ~0x122ULL) | ((status >> 4) & 2U) | 0x20U;
+            c->priv = spp;
             c->pc = c->sepc;
             vl_sync_gen(v);
             l0_clear_all(v);
-            if ((c->sip & c->sie) && (c->priv == 0U || (c->sstatus & 2ULL)))
+            if ((!spp || (status & 0x20U)) && (c->sip & c->sie))
                 return 2;
             return 1;
         }
@@ -452,76 +475,76 @@ int exec_system(struct vm64_ctx *v, uint32_t ir, uint64_t next_pc, uint64_t cur_
         return 1;
     }
 
+    uint64_t *reg = NULL;
     uint64_t old = 0ULL;
     switch (csr) {
     case 0x001U: old = c->fcsr & 0x1fU; break;
     case 0x002U: old = (c->fcsr >> 5) & 7U; break;
     case 0x003U: old = c->fcsr & 0xffU; break;
-    case 0x100U: old = c->sstatus; break;
-    case 0x104U: old = c->sie; break;
-    case 0x105U: old = c->stvec; break;
-    case 0x106U: old = c->scounteren; break;
-    case 0x140U: old = c->sscratch; break;
-    case 0x141U: old = c->sepc; break;
-    case 0x142U: old = c->scause; break;
-    case 0x143U: old = c->stval; break;
-    case 0x144U: old = c->sip; break;
-    case 0x14dU: old = c->stimecmp; break;
-    case 0x180U: old = c->satp; break;
-    case 0xc00U: old = cur_cycle; break;
-    case 0xc01U: old = c->timer; break;
+    case 0x100U: reg = &c->sstatus; break;
+    case 0x104U: reg = &c->sie; break;
+    case 0x105U: reg = &c->stvec; break;
+    case 0x106U: reg = &c->scounteren; break;
+    case 0x140U: reg = &c->sscratch; break;
+    case 0x141U: reg = &c->sepc; break;
+    case 0x142U: reg = &c->scause; break;
+    case 0x143U: reg = &c->stval; break;
+    case 0x144U: reg = &c->sip; break;
+    case 0x14dU: reg = &c->stimecmp; break;
+    case 0x180U: reg = &c->satp; break;
+    case 0xc00U:
     case 0xc02U: old = cur_cycle; break;
-    default: old = 0ULL; break;
+    case 0xc01U: old = c->timer; break;
+    case 0xcc0U: old = v->ctrl->bench_wall_us; break;
+    default: break;
     }
+    if (reg)
+        old = *reg;
     uint64_t src = (f3 & 4U) ? (uint64_t)rs1 : x[rs1];
-    uint64_t nv = old;
+    if (rd)
+        x[rd] = old;
     uint32_t op2 = f3 & 3U;
-    int do_wr = (op2 == 1U) || (rs1 != 0U);
+    if (op2 != 1U && rs1 == 0U)
+        return 0;
+    uint64_t nv = old;
     if (op2 == 1U) nv = src;
     else if (op2 == 2U) nv = old | src;
     else if (op2 == 3U) nv = old & ~src;
-    if (rd) x[rd] = old;
-    if (do_wr) {
-        switch (csr) {
-        case 0x001U: c->fcsr = (c->fcsr & ~0x1fU) | ((uint32_t)nv & 0x1fU); break;
-        case 0x002U: c->fcsr = (c->fcsr & ~0xe0U) | (((uint32_t)nv & 7U) << 5); break;
-        case 0x003U: c->fcsr = (uint32_t)nv & 0xffU; break;
-        case 0x100U: {
-            uint64_t prev_s = c->sstatus;
-            c->sstatus = (nv & 0x000de762ULL) | (2ULL << 32) | (3ULL << 13);
-            if ((prev_s ^ c->sstatus) & 0xc0000ULL) {
-                vl_bump_data_pc(v, 1);
-                l0_clear_all(v);
-            }
-            if ((c->sip & c->sie) && (c->sstatus & 2ULL)) {
-                c->pc = next_pc;
-                return 2;
-            }
-            break;
+    switch (csr) {
+    case 0x001U: c->fcsr = (c->fcsr & ~0x1fU) | ((uint32_t)nv & 0x1fU); break;
+    case 0x002U: c->fcsr = (c->fcsr & ~0xe0U) | (((uint32_t)nv & 7U) << 5); break;
+    case 0x003U: c->fcsr = (uint32_t)nv & 0xffU; break;
+    case 0x100U: {
+        uint64_t prev_s = c->sstatus;
+        c->sstatus = (nv & 0x000de762ULL) | (2ULL << 32) | (3ULL << 13);
+        if ((prev_s ^ c->sstatus) & 0xc0000ULL) {
+            vl_bump_data_pc(v, 1);
+            l0_clear_all(v);
         }
-        case 0x104U:
-            c->sie = nv & 0x222ULL;
-            if ((c->sip & c->sie) && (c->sstatus & 2ULL)) {
-                c->pc = next_pc;
-                return 2;
-            }
-            break;
-        case 0x105U: c->stvec = nv; break;
-        case 0x106U: c->scounteren = nv; break;
-        case 0x140U: c->sscratch = nv; break;
-        case 0x141U: c->sepc = nv; break;
-        case 0x142U: c->scause = nv; break;
-        case 0x143U: c->stval = nv; break;
-        case 0x144U: c->sip = (c->sip & ~2ULL) | (nv & 2ULL); break;
-        case 0x14dU: c->stimecmp = nv; c->sip &= ~(1ULL << 5); break;
-        case 0x180U:
-            if ((nv >> 60) == 0ULL || (nv >> 60) == 8ULL) {
-                c->satp = nv;
-                tlb_flush(v);
-            }
-            break;
-        default: break;
+        if ((c->sip & c->sie) && (c->sstatus & 2ULL)) {
+            c->pc = next_pc;
+            return 2;
         }
+        break;
+    }
+    case 0x104U:
+        c->sie = nv & 0x222ULL;
+        if ((c->sip & c->sie) && (c->sstatus & 2ULL)) {
+            c->pc = next_pc;
+            return 2;
+        }
+        break;
+    case 0x144U: c->sip = (c->sip & ~2ULL) | (nv & 2ULL); break;
+    case 0x14dU: c->stimecmp = nv; c->sip &= ~(1ULL << 5); break;
+    case 0x180U:
+        if ((nv >> 60) == 0ULL || (nv >> 60) == 8ULL) {
+            c->satp = nv;
+            tlb_flush(v);
+        }
+        break;
+    default:
+        if (reg) *reg = nv;
+        break;
     }
     return 0;
 }

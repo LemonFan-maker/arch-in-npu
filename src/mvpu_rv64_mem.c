@@ -165,6 +165,19 @@ uint64_t __ashrdi3(uint64_t a, int b)
 }
 #endif
 
+COLD_FN void tlb_flush(struct vm64_ctx *v)
+{
+    v->walk_gen = 0U;
+    v->tlb_gen += 0x100U;
+    if (v->tlb_gen == 0U) {
+        for (uint32_t i = 0; i < TLB_SIZE; i++)
+            v->tlb[i].flags = 0U;
+        v->tlb_gen = 0x100U;
+    }
+    vl_bump_data_pc(v, 1);
+    l0_clear_all(v);
+}
+
 COLD_FN
 
 int sv39_walk_slow(struct vm64_ctx *v, uint64_t va, int access, uint64_t *pa_out)
@@ -177,45 +190,57 @@ int sv39_walk_slow(struct vm64_ctx *v, uint64_t va, int access, uint64_t *pa_out
     struct sv39_tlb_entry *te = &v->tlb[tlb_idx(vpn)];
 
     v->tlb_misses++;
+    uint32_t dir = (uint32_t)(vpn >> 9) & 0x3ffffU;
+    int lvl = 2;
     uint64_t ppn = c->satp & ((1ULL << 44) - 1ULL);
-    for (int lvl = 2; lvl >= 0; lvl--) {
-        uint64_t idx = (va >> (12 + 9 * lvl)) & 0x1ffULL;
-        uint64_t pte_pa = (ppn << 12) + (idx << 3);
-        if (pte_pa < MVPU64_RAM_BASE || pte_pa - MVPU64_RAM_BASE >= (uint64_t)v->ram_size - 7ULL)
+    if (v->walk_gen == v->tlb_gen && v->walk_vpn == dir) {
+        ppn = v->walk_ppn;
+        lvl = 0;
+    }
+    for (; lvl >= 0; lvl--) {
+        uint32_t shift = 9U * (uint32_t)lvl;
+        uint32_t idx = ((uint32_t)vpn >> shift) & 0x1ffU;
+        uint64_t pte_ofs64 = ((ppn - (MVPU64_RAM_BASE >> 12)) << 12) + (idx << 3);
+        if (pte_ofs64 + 7ULL >= v->ram_size)
             return (access == 0) ? 1 : (access == 1 ? 5 : 7);
-        uint32_t pte_ofs = (uint32_t)(pte_pa - MVPU64_RAM_BASE);
+        uint32_t pte_ofs = (uint32_t)pte_ofs64;
         uint64_t pte = ram_ld8(v, pte_ofs);
-        if (!(pte & 1ULL) || (!(pte & 2ULL) && (pte & 4ULL)))
-            return (access == 0) ? 12 : (access == 1 ? 13 : 15);
-        if (pte & 0xeULL) {
-            uint64_t leaf_ppn = (pte >> 10) & ((1ULL << 44) - 1ULL);
-            if (lvl > 0 && (leaf_ppn & ((1ULL << (9 * lvl)) - 1ULL)))
-                return (access == 0) ? 12 : (access == 1 ? 13 : 15);
-            uint32_t fl = (uint32_t)(pte & 0xffULL);
+        uint32_t fl = (uint32_t)pte & 0xffU;
+        if (!(fl & 1U) || (!(fl & 2U) && (fl & 4U)))
+            break;
+        ppn = (pte >> 10) & ((1ULL << 44) - 1ULL);
+        if (fl & 0xeU) {
+            uint32_t page_mask = (1U << shift) - 1U;
+            if ((uint32_t)ppn & page_mask)
+                break;
             if (priv == 0U && !(fl & 0x10U))
-                return (access == 0) ? 12 : (access == 1 ? 13 : 15);
+                break;
             if (priv == 1U && (fl & 0x10U) && (access == 0 || !sum))
-                return (access == 0) ? 12 : (access == 1 ? 13 : 15);
+                break;
             if (access == 0 && !(fl & 0x08U)) return 12;
             if (access == 1 && !((fl & 0x02U) || (mxr && (fl & 0x08U)))) return 13;
             if (access == 2 && !(fl & 0x04U)) return 15;
 
-            uint64_t new_pte = pte | 0x40ULL | ((access == 2) ? 0x80ULL : 0ULL);
-            if (new_pte != pte) {
-                ram_st8(v, pte_ofs, new_pte);
-                fl = (uint32_t)(new_pte & 0xffULL);
+            uint32_t required = access == 2 ? 0xc0U : 0x40U;
+            if ((fl & required) != required) {
+                ram_st8(v, pte_ofs, pte | required);
+                fl |= required;
             }
-            uint64_t mask = (1ULL << (12 + 9 * lvl)) - 1ULL;
-            uint64_t pa = ((leaf_ppn << 12) & ~mask) | (va & mask);
+            uint32_t mask = (page_mask << 12) | 0xfffU;
+            uint64_t pa = (ppn << 12) | ((uint32_t)va & mask);
             *pa_out = pa;
             if ((pa >> 32) == 0ULL) {
                 te->vpn = vpn;
-                te->pa_base = (uint32_t)(pa & ~0xfffULL);
+                te->pa_base = (uint32_t)pa & ~0xfffU;
                 te->flags = fl | v->tlb_gen;
             }
             return 0;
         }
-        ppn = (pte >> 10) & ((1ULL << 44) - 1ULL);
+        if (lvl == 1 && ppn <= UINT32_MAX) {
+            v->walk_vpn = dir;
+            v->walk_ppn = (uint32_t)ppn;
+            v->walk_gen = v->tlb_gen;
+        }
     }
     return (access == 0) ? 12 : (access == 1 ? 13 : 15);
 }
@@ -251,9 +276,7 @@ int vmem_read_slow(struct vm64_ctx *v, uint64_t va, uint32_t size, uint64_t *out
                 v->smp_dc_lru[didx >> 1] = (uint8_t)((didx & 1U) ^ 1U);
                 base = v->smp_dc_data + (didx << CACHE_LINE_SHIFT);
                 v->hits++;
-            } else if (v->pl2_tags &&
-                v->pl2_tags[(line_ofs >> CACHE_LINE_SHIFT) & SMP_PL2_MASK] ==
-                ((line_ofs >> SMP_PL2_TAG_SHIFT) | CACHE_TAG_VALID | CACHE_TAG_DIRTY)) {
+            } else if (pl2_has_dirty(v, line_ofs)) {
                 base = smp_claim_m_line(v, line_ofs, 0);
                 didx = (uint32_t)(base - v->smp_dc_data) >> CACHE_LINE_SHIFT;
             } else {

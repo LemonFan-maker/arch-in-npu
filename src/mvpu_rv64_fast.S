@@ -53,8 +53,8 @@ mvpu_fast_interp:
 fetch_loop:
     beqz s7, exit_done
     sub a0, s2, s1
-    li a1, 0xfe
-    bltu a1, a0, reload_pc
+    sltiu a1, a0, 255
+    beqz a1, reload_pc
     bne s3, s5, reload_pc
 fetch_hit:
     bltz tp, use_prefetch
@@ -63,51 +63,40 @@ fetch_hit:
     bnez a1, fetch_hi16
     lw a2, 0(a0)
     andi a3, a2, 3
-    li a4, 3
-    beq a3, a4, decode_rvi
+    xori a4, a3, 3
+    beqz a4, decode_rvi
     srli tp, a2, 16
-    lui a1, 0x80000
-    or tp, tp, a1
+    not tp, tp
     slli a2, a2, 16
     srli a2, a2, 16
     j decode_rvc
 
 use_prefetch:
-    slli a2, tp, 16
-    srli a2, a2, 16
+    not a2, tp
     li tp, 0
     andi a3, a2, 3
-    li a4, 3
-    bne a3, a4, decode_rvc
-    li t0, 0xfe
-    beq a0, t0, fetch_cross_line
+    xori a4, a3, 3
+    bnez a4, decode_rvc
     add a0, a0, s4
-    lw a1, 2(a0)
-    srli tp, a1, 16
-    lui t0, 0x80000
-    or tp, tp, t0
-    slli a1, a1, 16
-    or a2, a2, a1
-    j decode_rvi
+    j fetch_split
 
 fetch_hi16:
     lhu a2, 0(a0)
     andi a3, a2, 3
-    li a4, 3
-    bne a3, a4, decode_rvc
-    sub t0, a0, s4
-    li a1, 0xfe
-    beq t0, a1, fetch_cross_line
+    xori a4, a3, 3
+    bnez a4, decode_rvc
+fetch_split:
+    addi t0, s2, 2
+    andi a1, t0, 0xff
+    beqz a1, fetch_cross_line
     lw a1, 2(a0)
     srli tp, a1, 16
-    lui t0, 0x80000
-    or tp, tp, t0
+    not tp, tp
     slli a1, a1, 16
     or a2, a2, a1
     j decode_rvi
 
 fetch_cross_line:
-    addi t0, s2, 2
     sltu t1, t0, s2
     add t1, s3, t1
     addi t4, t1, 0x40
@@ -128,8 +117,7 @@ fetch_cross_line:
     lw t2, 8(t2)
     lw a1, 0(t2)
     srli tp, a1, 16
-    lui t3, 0x80000
-    or tp, tp, t3
+    not tp, tp
     slli a1, a1, 16
     or a2, a2, a1
     mv s1, t0
@@ -149,9 +137,14 @@ reload_pc:
     li t1, -1
     bne s3, t1, reload_user_pc
     lw t3, 0(t0)
-    bltu s2, t3, reload_vl_pc_only
+    bltu s2, t3, 1f
     lw t3, 4(t0)
     bgeu t3, s2, exit_done
+1:
+    lw t3, 148(t0)
+    beq t3, s2, exit_done
+    lw t3, 152(t0)
+    beq t3, s2, exit_done
 reload_vl_pc_only:
     slli t1, s2, 15
     srli t1, t1, 23
@@ -208,6 +201,8 @@ vl_pc_refill:
     srli t5, s3, 12
     srli t2, t4, 9
     xor t2, t4, t2
+    srli a1, t4, 18
+    xor t2, t2, a1
     slli t2, t2, 23
     srli t2, t2, 19
     lui a1, 0x19679
@@ -502,10 +497,9 @@ rvc_q0:
     srli a1, a2, 7
     andi a1, a1, 7
     addi a1, a1, 8
-    li a5, 3
-    beq a4, a5, rvc_ld
-    li a5, 7
-    beq a4, a5, rvc_sd
+    andi a5, a4, 3
+    li t0, 3
+    beq a5, t0, rvc_mem64
     li a5, 2
     beq a4, a5, rvc_lw
     li a5, 6
@@ -545,12 +539,11 @@ rvc_q0:
     mv a7, t2
     j next_pc2
 
-rvc_ld:
+rvc_mem64:
     srli t0, a2, 7
     andi t0, t0, 0x38
-    srli t1, a2, 5
-    andi t1, t1, 3
-    slli t1, t1, 6
+    slli t1, a2, 1
+    andi t1, t1, 0xc0
     or t0, t0, t1
     li t3, 10
     beq a1, t3, 1f
@@ -572,36 +565,12 @@ rvc_ld:
     add a3, t1, t0
     sltu t3, a3, t1
     add a5, t2, t3
+    andi a4, a4, 4
+    bnez a4, rvc_sd
     mv t5, a0
     j fast_ld64_rvc
 
 rvc_sd:
-    srli t0, a2, 7
-    andi t0, t0, 0x38
-    srli t1, a2, 5
-    andi t1, t1, 3
-    slli t1, t1, 6
-    or t0, t0, t1
-    li t3, 10
-    beq a1, t3, 1f
-    li t3, 11
-    beq a1, t3, 4f
-    slli a1, a1, 3
-    add a1, s0, a1
-    lw t1, 0(a1)
-    lw t2, 4(a1)
-    j 2f
-1:
-    mv t1, ra
-    mv t2, gp
-    j 2f
-4:
-    mv t1, a6
-    mv t2, a7
-2:
-    add a3, t1, t0
-    sltu t3, a3, t1
-    add a5, t2, t3
     li t3, 10
     beq a0, t3, 3f
     li t3, 11
@@ -748,6 +717,8 @@ rvc_q2_f4:
 
 rvc_jr:
     beqz a0, exit_done
+    addi t2, a0, -1
+    beqz t2, 5f
     li t2, 10
     beq a0, t2, 2f
     li t2, 11
@@ -770,6 +741,10 @@ rvc_jr:
 4:
     mv s2, a6
     mv s3, a7
+    j 3f
+5:
+    lw s2, 8(s0)
+    lw s3, 12(s0)
 3:
     andi s2, s2, -2
     li tp, 0
@@ -1018,6 +993,19 @@ rvc_slli:
 rvc_q1:
     srli a0, a2, 7
     andi a0, a0, 31
+    beqz a4, rvc_addi
+    li a5, 4
+    beq a4, a5, rvc_q1_imm
+    li a5, 6
+    beq a4, a5, rvc_beqz
+    li a5, 2
+    beq a4, a5, rvc_li
+    li a5, 7
+    beq a4, a5, rvc_bnez
+    li a5, 5
+    beq a4, a5, rvc_j
+
+rvc_q1_imm:
     srli a1, a2, 2
     andi a1, a1, 31
     srli t0, a2, 7
@@ -1025,19 +1013,10 @@ rvc_q1:
     or a1, a1, t0
     slli t6, a1, 26
     srai t6, t6, 26
-    beqz a4, rvc_addi
     li a5, 4
     beq a4, a5, rvc_q1_f4
-    li a5, 6
-    beq a4, a5, rvc_beqz
-    li a5, 7
-    beq a4, a5, rvc_bnez
-    li a5, 2
-    beq a4, a5, rvc_li
     li a5, 3
     beq a4, a5, rvc_q1_f3
-    li a5, 5
-    beq a4, a5, rvc_j
     beqz a0, next_pc2
     li t2, 10
     beq a0, t2, 1f
@@ -1068,6 +1047,13 @@ rvc_q1:
 
 rvc_addi:
     beqz a0, next_pc2
+    srli t0, a2, 2
+    andi t0, t0, 31
+    slli t6, a2, 19
+    srai t6, t6, 31
+    andi t6, t6, -32
+    or t6, t6, t0
+    beqz t6, next_pc2
     li t2, 10
     beq a0, t2, rvc_addi_a0
     li t2, 11
@@ -1113,8 +1099,12 @@ rvc_addi_sp:
 
 rvc_li:
     beqz a0, next_pc2
-    mv t0, t6
-    srai t1, t6, 31
+    srli t0, a2, 2
+    andi t0, t0, 31
+    slli t1, a2, 19
+    srai t1, t1, 31
+    andi t3, t1, -32
+    or t0, t0, t3
     j wr_rd_pc2
 
 rvc_q1_f3:
@@ -1129,9 +1119,8 @@ rvc_q1_f3:
 rvc_addi16sp:
     srli t0, a2, 2
     andi t0, t0, 0x10
-    srli t1, a2, 2
-    andi t1, t1, 1
-    slli t1, t1, 5
+    slli t1, a2, 3
+    andi t1, t1, 0x20
     or t0, t0, t1
     srli t1, a2, 5
     andi t1, t1, 1
@@ -1329,23 +1318,18 @@ rvc_cb_take:
     srli t1, a2, 7
     andi t1, t1, 0x18
     or t0, t0, t1
-    srli t1, a2, 2
-    andi t1, t1, 1
-    slli t1, t1, 5
+    slli t1, a2, 3
+    andi t1, t1, 0x20
     or t0, t0, t1
-    srli t1, a2, 5
-    andi t1, t1, 3
-    slli t1, t1, 6
+    slli t1, a2, 1
+    andi t1, t1, 0xc0
     or t0, t0, t1
-    srli t1, a2, 12
-    andi t1, t1, 1
-    slli t1, t1, 8
+    slli t3, a2, 19
+    srai t3, t3, 31
+    slli t1, t3, 8
     or t0, t0, t1
-    slli t0, t0, 23
-    srai t0, t0, 23
     add t1, s2, t0
     sltu t2, t1, s2
-    srai t3, t0, 31
     mv s2, t1
     add s3, s3, t3
     add s3, s3, t2
@@ -1360,35 +1344,24 @@ rvc_j:
     srli t1, a2, 7
     andi t1, t1, 0x10
     or t0, t0, t1
-    srli t1, a2, 2
-    andi t1, t1, 1
-    slli t1, t1, 5
+    slli t1, a2, 3
+    andi t1, t1, 0x20
     or t0, t0, t1
-    srli t1, a2, 7
-    andi t1, t1, 1
-    slli t1, t1, 6
+    srli t1, a2, 1
+    andi t1, t1, 0x340
     or t0, t0, t1
-    srli t1, a2, 6
-    andi t1, t1, 1
-    slli t1, t1, 7
+    slli t1, a2, 1
+    andi t1, t1, 0x80
     or t0, t0, t1
-    srli t1, a2, 9
-    andi t1, t1, 3
-    slli t1, t1, 8
+    slli t1, a2, 2
+    andi t1, t1, 0x400
     or t0, t0, t1
-    srli t1, a2, 8
-    andi t1, t1, 1
-    slli t1, t1, 10
+    slli t3, a2, 19
+    srai t3, t3, 31
+    slli t1, t3, 11
     or t0, t0, t1
-    srli t1, a2, 12
-    andi t1, t1, 1
-    slli t1, t1, 11
-    or t0, t0, t1
-    slli t0, t0, 20
-    srai t0, t0, 20
     add t1, s2, t0
     sltu t2, t1, s2
-    srai t3, t0, 31
     mv s2, t1
     add s3, s3, t3
     add s3, s3, t2
@@ -1397,45 +1370,45 @@ rvc_j:
     j jit_probe_back
 
 vl_dr_refill:
-    sw a6, 88(s0)
-    sw a7, 92(s0)
     lui t0, 0x1964f
     addi t0, t0, -0x400
     lw t3, 0x254(s0)
     srli t3, t3, 28
     li t4, 8
-    bne t3, t4, exit_done_no_a1
+    bne t3, t4, exit_done
     addi t3, a5, 0x40
     li t4, 0x80
-    bgeu t3, t4, exit_done_no_a1
+    bgeu t3, t4, exit_done
     srli t1, a3, 12
     slli t3, a5, 20
     or t1, t1, t3
     srli t3, a5, 12
     srli t4, t1, 9
     xor t4, t1, t4
+    srli a1, t1, 18
+    xor t4, t4, a1
     slli t4, t4, 23
     srli t4, t4, 19
     lui a1, 0x19679
     add t4, t4, a1
     lw a1, 12(t4)
     andi a2, a1, -256
-    lw a6, 60(t0)
-    bne a2, a6, exit_done_no_a1
+    lw s10, 60(t0)
+    bne a2, s10, exit_done
     andi a2, a1, 3
-    li a6, 3
-    bne a2, a6, exit_done_no_a1
+    li s10, 3
+    bne a2, s10, exit_done
     lw a2, 0(t4)
-    bne a2, t1, exit_done_no_a1
+    bne a2, t1, exit_done
     lw a2, 4(t4)
-    bne a2, t3, exit_done_no_a1
+    bne a2, t3, exit_done
     lw a2, 0x27c(s0)
     andi a1, a1, 0x10
     beqz a2, 1f
-    bnez a1, exit_done_no_a1
+    bnez a1, exit_done
     j 2f
 1:
-    beqz a1, exit_done_no_a1
+    beqz a1, exit_done
 2:
     lw t1, 8(t4)
     srli t3, a3, 8
@@ -1445,123 +1418,112 @@ vl_dr_refill:
     lui t3, 0x80000
     sub t1, t1, t3
     lw t3, 64(t0)
-    bgeu t1, t3, exit_done_no_a1
+    bgeu t1, t3, exit_done
     lw t3, 40(t0)
     bnez t3, vl_dr_refill_smp
     srli t3, t1, 8
     lw a1, 68(t0)
     and a1, t3, a1
     slli a2, a1, 3
-    lui a6, 0x19646
-    add a2, a2, a6
-    lui a6, 0x80000
-    or a6, t3, a6
-    lui a7, 0xc0000
-    addi a7, a7, -1
+    lui s10, 0x19646
+    add a2, a2, s10
+    lui s10, 0x80000
+    or s10, t3, s10
+    lui s11, 0xc0000
+    addi s11, s11, -1
     lw t4, 0(a2)
-    and t4, t4, a7
-    beq t4, a6, 3f
+    and t4, t4, s11
+    beq t4, s10, 3f
     lw t4, 4(a2)
-    and t4, t4, a7
-    bne t4, a6, exit_done_no_a1
+    and t4, t4, s11
+    bne t4, s10, exit_done
     slli a2, a1, 1
     ori a2, a2, 1
-    li a6, 0
+    li s10, 0
     j 4f
 3:
     slli a2, a1, 1
-    li a6, 1
+    li s10, 1
 4:
-    lui a7, 0x19647
-    add a1, a1, a7
-    sb a6, 0(a1)
+    lui s11, 0x19647
+    add a1, a1, s11
+    sb s10, 0(a1)
     slli a1, a2, 8
-    lui a6, 0x19650
-    add a1, a1, a6
+    lui s10, 0x19650
+    add a1, a1, s10
     slli a2, a2, 1
-    lui a6, 0x1964e
-    add a2, a2, a6
-    lhu a6, 0(a2)
-    slli a7, a3, 15
-    srli a7, a7, 23
+    lui s10, 0x1964e
+    add a2, a2, s10
+    lhu s10, 0(a2)
+    slli s11, a3, 15
+    srli s11, s11, 23
     li t4, 512
-    bgeu a6, t4, 5f
-    beq a6, a7, 5f
-    slli a6, a6, 4
+    bgeu s10, t4, 5f
+    beq s10, s11, 5f
+    slli s10, s10, 4
     lui t4, 0x19648
-    add a6, a6, t4
-    lw t4, 8(a6)
+    add s10, s10, t4
+    lw t4, 8(s10)
     bne t4, a1, 5f
-    sw zero, 0(a6)
+    sw zero, 0(s10)
 5:
-    sh a7, 0(a2)
-    srli t4, a3, 17
-    slli t4, t4, 17
-    addi t3, a5, 0x40
-    slli t3, t3, 10
-    or t4, t4, t3
-    or t4, t4, s6
-    sw t4, 0(t2)
-    sw a1, 8(t2)
-    lw t4, 76(t0)
-    addi t4, t4, 1
-    sw t4, 76(t0)
-    andi t3, a3, 0xff
-    add t2, a1, t3
-    lw a6, 88(s0)
-    lw a7, 92(s0)
-    jr t6
+    sh s11, 0(a2)
+    j .Ldr_install
 
 vl_dr_refill_smp:
     srli a1, t1, 8
     andi a1, a1, 127
     slli a2, a1, 3
-    lui a6, 0x19678
-    add a2, a2, a6
-    lw a6, 72(t0)
-    or a6, t1, a6
+    lui s10, 0x19678
+    add a2, a2, s10
+    lw s10, 72(t0)
+    or s10, t1, s10
     lw t4, 0(a2)
     andi t4, t4, -2
-    beq t4, a6, 1f
+    beq t4, s10, 1f
     lw t4, 4(a2)
     andi t4, t4, -2
-    bne t4, a6, exit_done_no_a1
+    bne t4, s10, exit_done
     slli a2, a1, 1
     ori a2, a2, 1
-    li a6, 0
+    li s10, 0
     j 2f
 1:
     slli a2, a1, 1
-    li a6, 1
+    li s10, 1
 2:
-    lui a7, 0x19679
-    addi a7, a7, -0x800
-    add a1, a1, a7
-    sb a6, 0(a1)
+    lui s11, 0x19679
+    addi s11, s11, -0x800
+    add a1, a1, s11
+    sb s10, 0(a1)
     slli a1, a2, 8
-    lui a6, 0x19660
-    add a1, a1, a6
+    lui s10, 0x19660
+    add a1, a1, s10
     slli a2, a2, 1
-    lui a6, 0x19678
-    addi a6, a6, 0x400
-    add a2, a2, a6
-    lhu a6, 0(a2)
-    slli a7, a3, 15
-    srli a7, a7, 23
+    lui s10, 0x19678
+    addi s10, s10, 0x400
+    add a2, a2, s10
+    lhu s10, 0(a2)
+    slli s11, a3, 15
+    srli s11, s11, 23
     li t4, 512
-    bgeu a6, t4, 3f
-    beq a6, a7, 3f
-    slli a6, a6, 4
+    bgeu s10, t4, 3f
+    beq s10, s11, 3f
+    slli s10, s10, 4
     lui t4, 0x19648
-    add a6, a6, t4
-    lw t4, 8(a6)
+    add s10, s10, t4
+    lw t4, 8(s10)
     bne t4, a1, 3f
-    sw zero, 0(a6)
+    sw zero, 0(s10)
 3:
-    sh a7, 0(a2)
+    sh s11, 0(a2)
+.Ldr_install:
     srli t4, a3, 17
     slli t4, t4, 17
     addi t3, a5, 0x40
+    andi s10, a3, -256
+    or s10, s10, t3
+    ori s11, a1, 1
     slli t3, t3, 10
     or t4, t4, t3
     or t4, t4, s6
@@ -1572,8 +1534,6 @@ vl_dr_refill_smp:
     sw t4, 76(t0)
     andi t3, a3, 0xff
     add t2, a1, t3
-    lw a6, 88(s0)
-    lw a7, 92(s0)
     jr t6
 
 fast_ld64_rvc:
@@ -1747,45 +1707,45 @@ fast_sw_rvc:
     j vl_dw_refill
 
 vl_dw_refill:
-    sw a6, 88(s0)
-    sw a7, 92(s0)
     lui a0, 0x1964f
     addi a0, a0, -0x400
     lw t3, 0x254(s0)
     srli t3, t3, 28
     li t4, 8
-    bne t3, t4, exit_done_no_a1
+    bne t3, t4, exit_done
     addi t3, a5, 0x40
     li t4, 0x80
-    bgeu t3, t4, exit_done_no_a1
+    bgeu t3, t4, exit_done
     srli t5, a3, 12
     slli t3, a5, 20
     or t5, t5, t3
     srli t3, a5, 12
     srli t4, t5, 9
     xor t4, t5, t4
+    srli a1, t5, 18
+    xor t4, t4, a1
     slli t4, t4, 23
     srli t4, t4, 19
     lui a1, 0x19679
     add t4, t4, a1
     lw a1, 12(t4)
-    andi a6, a1, -256
-    lw a7, 60(a0)
-    bne a6, a7, exit_done_no_a1
-    andi a6, a1, 0x85
-    li a7, 0x85
-    bne a6, a7, exit_done_no_a1
-    lw a6, 0(t4)
-    bne a6, t5, exit_done_no_a1
-    lw a6, 4(t4)
-    bne a6, t3, exit_done_no_a1
-    lw a6, 0x27c(s0)
+    andi s10, a1, -256
+    lw s11, 60(a0)
+    bne s10, s11, exit_done
+    andi s10, a1, 0x85
+    li s11, 0x85
+    bne s10, s11, exit_done
+    lw s10, 0(t4)
+    bne s10, t5, exit_done
+    lw s10, 4(t4)
+    bne s10, t3, exit_done
+    lw s10, 0x27c(s0)
     andi a1, a1, 0x10
-    beqz a6, 1f
-    bnez a1, exit_done_no_a1
+    beqz s10, 1f
+    bnez a1, exit_done
     j 2f
 1:
-    beqz a1, exit_done_no_a1
+    beqz a1, exit_done
 2:
     lw t5, 8(t4)
     srli t3, a3, 8
@@ -1795,125 +1755,112 @@ vl_dw_refill:
     lui t3, 0x80000
     sub t5, t5, t3
     lw t3, 64(a0)
-    bgeu t5, t3, exit_done_no_a1
+    bgeu t5, t3, exit_done
     lw t3, 40(a0)
     bnez t3, vl_dw_refill_smp
     srli t3, t5, 8
     lw a1, 68(a0)
     and a1, t3, a1
-    slli a6, a1, 3
-    lui a7, 0x19646
-    add a6, a6, a7
-    lui a7, 0x80000
-    or a7, t3, a7
+    slli s10, a1, 3
+    lui s11, 0x19646
+    add s10, s10, s11
+    lui s11, 0x80000
+    or s11, t3, s11
     lui t5, 0xc0000
     addi t5, t5, -1
-    lw t4, 0(a6)
+    lw t4, 0(s10)
     and t3, t4, t5
-    beq t3, a7, 3f
-    lw t4, 4(a6)
+    beq t3, s11, 3f
+    lw t4, 4(s10)
     and t3, t4, t5
-    bne t3, a7, exit_done_no_a1
+    bne t3, s11, exit_done
     lui t5, 0x40000
     or t4, t4, t5
-    sw t4, 4(a6)
-    slli a6, a1, 1
-    ori a6, a6, 1
-    li a7, 0
+    sw t4, 4(s10)
+    slli s10, a1, 1
+    ori s10, s10, 1
+    li s11, 0
     j 4f
 3:
     lui t5, 0x40000
     or t4, t4, t5
-    sw t4, 0(a6)
-    slli a6, a1, 1
-    li a7, 1
+    sw t4, 0(s10)
+    slli s10, a1, 1
+    li s11, 1
 4:
     lui t5, 0x19647
     add a1, a1, t5
-    sb a7, 0(a1)
-    slli a1, a6, 8
-    lui a7, 0x19650
-    add a1, a1, a7
-    slli a6, a6, 1
-    lui a7, 0x1964e
-    addi a7, a7, 0x400
-    add a6, a6, a7
-    lhu a7, 0(a6)
+    sb s11, 0(a1)
+    slli a1, s10, 8
+    lui s11, 0x19650
+    add a1, a1, s11
+    slli s10, s10, 1
+    lui s11, 0x1964e
+    addi s11, s11, 0x400
+    add s10, s10, s11
+    lhu s11, 0(s10)
     slli t5, a3, 15
     srli t5, t5, 23
     li t4, 512
-    bgeu a7, t4, 5f
-    beq a7, t5, 5f
-    slli a7, a7, 4
+    bgeu s11, t4, 5f
+    beq s11, t5, 5f
+    slli s11, s11, 4
     lui t4, 0x1964a
-    add a7, a7, t4
-    lw t4, 8(a7)
+    add s11, s11, t4
+    lw t4, 8(s11)
     bne t4, a1, 5f
-    sw zero, 0(a7)
+    sw zero, 0(s11)
 5:
-    sh t5, 0(a6)
-    srli t4, a3, 17
-    slli t4, t4, 17
-    addi t3, a5, 0x40
-    slli t3, t3, 10
-    or t4, t4, t3
-    or t4, t4, s6
-    sw t4, 0(t2)
-    sw a1, 8(t2)
-    lw t4, 76(a0)
-    addi t4, t4, 1
-    sw t4, 76(a0)
-    mv t2, a1
-    lw a6, 88(s0)
-    lw a7, 92(s0)
-    jr t6
+    sh t5, 0(s10)
+    j .Ldw_install
 
 vl_dw_refill_smp:
     srli a1, t5, 8
     andi a1, a1, 127
-    slli a6, a1, 3
-    lui a7, 0x19678
-    add a6, a6, a7
-    lw a7, 72(a0)
-    or a7, t5, a7
-    ori a7, a7, 1
-    lw t4, 0(a6)
-    beq t4, a7, 1f
-    lw t4, 4(a6)
-    bne t4, a7, exit_done_no_a1
-    slli a6, a1, 1
-    ori a6, a6, 1
-    li a7, 0
+    slli s10, a1, 3
+    lui s11, 0x19678
+    add s10, s10, s11
+    lw s11, 72(a0)
+    or s11, t5, s11
+    ori s11, s11, 1
+    lw t4, 0(s10)
+    beq t4, s11, 1f
+    lw t4, 4(s10)
+    bne t4, s11, exit_done
+    slli s10, a1, 1
+    ori s10, s10, 1
+    li s11, 0
     j 2f
 1:
-    slli a6, a1, 1
-    li a7, 1
+    slli s10, a1, 1
+    li s11, 1
 2:
     lui t5, 0x19679
     addi t5, t5, -0x800
     add a1, a1, t5
-    sb a7, 0(a1)
-    slli a1, a6, 8
-    lui a7, 0x19660
-    add a1, a1, a7
-    slli a6, a6, 1
-    lui a7, 0x19678
-    addi a7, a7, 0x600
-    add a6, a6, a7
-    lhu a7, 0(a6)
+    sb s11, 0(a1)
+    slli a1, s10, 8
+    lui s11, 0x19660
+    add a1, a1, s11
+    slli s10, s10, 1
+    lui s11, 0x19678
+    addi s11, s11, 0x600
+    add s10, s10, s11
+    lhu s11, 0(s10)
     slli t5, a3, 15
     srli t5, t5, 23
     li t4, 512
-    bgeu a7, t4, 3f
-    beq a7, t5, 3f
-    slli a7, a7, 4
+    bgeu s11, t4, 3f
+    beq s11, t5, 3f
+    slli s11, s11, 4
     lui t4, 0x1964a
-    add a7, a7, t4
-    lw t4, 8(a7)
+    add s11, s11, t4
+    lw t4, 8(s11)
     bne t4, a1, 3f
-    sw zero, 0(a7)
+    sw zero, 0(s11)
 3:
-    sh t5, 0(a6)
+    sh t5, 0(s10)
+.Ldw_install:
     srli t4, a3, 17
     slli t4, t4, 17
     addi t3, a5, 0x40
@@ -1926,45 +1873,42 @@ vl_dw_refill_smp:
     addi t4, t4, 1
     sw t4, 76(a0)
     mv t2, a1
-    lw a6, 88(s0)
-    lw a7, 92(s0)
     jr t6
 
 decode_rvi:
-    andi a3, a2, 0x7f
+    andi a3, a2, 0x7c
     srli a0, a2, 7
     andi a0, a0, 31
     srli a4, a2, 12
     andi a4, a4, 7
     srli a1, a2, 15
     andi a1, a1, 31
-    li a5, 0x03
-    beq a3, a5, rvi_load
-    li a5, 0x13
+    beqz a3, rvi_load
+    li a5, 0x10
     beq a3, a5, rvi_opimm
-    li a5, 0x63
+    li a5, 0x60
     beq a3, a5, rvi_branch
-    li a5, 0x23
-    beq a3, a5, rvi_store
-    li a5, 0x33
+    li a5, 0x30
     beq a3, a5, rvi_op
-    li a5, 0x17
-    beq a3, a5, rvi_auipc
-    li a5, 0x37
-    beq a3, a5, rvi_lui
-    li a5, 0x1b
-    beq a3, a5, rvi_opimm32
-    li a5, 0x3b
+    li a5, 0x20
+    beq a3, a5, rvi_store
+    li a5, 0x38
     beq a3, a5, rvi_op32
-    li a5, 0x6f
+    li a5, 0x18
+    beq a3, a5, rvi_opimm32
+    li a5, 0x14
+    beq a3, a5, rvi_auipc
+    li a5, 0x6c
     beq a3, a5, rvi_jal
-    li a5, 0x67
-    beq a3, a5, rvi_jalr
-    li a5, 0x0f
-    beq a3, a5, rvi_fence
-    li a5, 0x2f
+    li a5, 0x34
+    beq a3, a5, rvi_lui
+    li a5, 0x2c
     beq a3, a5, rvi_amo
-    li a5, 0x73
+    li a5, 0x0c
+    beq a3, a5, rvi_fence
+    li a5, 0x64
+    beq a3, a5, rvi_jalr
+    li a5, 0x70
     beq a3, a5, rvi_sys
     j exit_done
 
@@ -2503,9 +2447,12 @@ br_r2_sp:
     mv t2, s8
     li t5, 2
 2:
-    beqz a4, br_eq
-    li a5, 1
-    beq a4, a5, br_ne
+    sltiu a5, a4, 2
+    beqz a5, br_high
+    beq t0, t2, br_high
+    bnez a4, br_take
+    j next_pc4
+br_high:
     li t1, 0
     beqz a1, 3f
     li t4, 1
@@ -2544,119 +2491,31 @@ br_r2_sp:
 16:
     mv t3, a7
 4:
+    sltiu a5, a4, 2
+    bnez a5, br_eq_hi
     li a5, 4
-    beq a4, a5, br_lt
-    li a5, 5
-    beq a4, a5, br_ge
+    bltu a4, a5, exit_done
+    beq t1, t3, br_low
     li a5, 6
-    beq a4, a5, br_ltu
-    li a5, 7
-    beq a4, a5, br_geu
-    j exit_done
-br_eq:
-    bne t0, t2, next_pc4
-    li t1, 0
-    beqz a1, 1f
-    li t4, 1
-    beq a1, t4, 11f
-    li t4, 2
-    beq a1, t4, 12f
-    li t4, 3
-    beq a1, t4, 15f
-    lw t1, 4(a1)
-    j 1f
-11:
-    mv t1, gp
-    j 1f
-12:
-    mv t1, s9
-    j 1f
-15:
-    mv t1, a7
-1:
-    li t3, 0
-    beqz t5, 2f
-    li t4, 1
-    beq t5, t4, 13f
-    li t4, 2
-    beq t5, t4, 14f
-    li t4, 3
-    beq t5, t4, 16f
-    lw t3, 4(t5)
-    j 2f
-13:
-    mv t3, gp
-    j 2f
-14:
-    mv t3, s9
-    j 2f
-16:
-    mv t3, a7
-2:
-    bne t1, t3, next_pc4
-    j br_take
-br_ne:
-    bne t0, t2, br_take
-    li t1, 0
-    beqz a1, 1f
-    li t4, 1
-    beq a1, t4, 11f
-    li t4, 2
-    beq a1, t4, 12f
-    li t4, 3
-    beq a1, t4, 15f
-    lw t1, 4(a1)
-    j 1f
-11:
-    mv t1, gp
-    j 1f
-12:
-    mv t1, s9
-    j 1f
-15:
-    mv t1, a7
-1:
-    li t3, 0
-    beqz t5, 2f
-    li t4, 1
-    beq t5, t4, 13f
-    li t4, 2
-    beq t5, t4, 14f
-    li t4, 3
-    beq t5, t4, 16f
-    lw t3, 4(t5)
-    j 2f
-13:
-    mv t3, gp
-    j 2f
-14:
-    mv t3, s9
-    j 2f
-16:
-    mv t3, a7
-2:
-    bne t1, t3, br_take
+    bgeu a4, a5, br_unsigned
+    slt t4, t1, t3
+    j br_cmp
+br_unsigned:
+    sltu t4, t1, t3
+    j br_cmp
+br_low:
+    sltu t4, t0, t2
+br_cmp:
+    andi a4, a4, 1
+    xor t4, t4, a4
+    bnez t4, br_take
     j next_pc4
-br_lt:
-    blt t1, t3, br_take
-    bne t1, t3, next_pc4
-    bltu t0, t2, br_take
+br_eq_hi:
+    xor t4, t1, t3
+    snez t4, t4
+    beq t4, a4, br_take
     j next_pc4
-br_ge:
-    bgt t1, t3, br_take
-    bne t1, t3, next_pc4
-    bgeu t0, t2, br_take
-    j next_pc4
-br_ltu:
-    bltu t1, t3, br_take
-    bne t1, t3, next_pc4
-    bltu t0, t2, br_take
-    j next_pc4
-br_geu:
-    bgtu t1, t3, br_take
-    bne t1, t3, next_pc4
-    bgeu t0, t2, br_take
-    j next_pc4
+
 br_take:
     srli t0, a2, 7
     andi t0, t0, 0x1e
@@ -2667,13 +2526,11 @@ br_take:
     andi t1, t1, 1
     slli t1, t1, 11
     or t0, t0, t1
-    srli t1, a2, 31
-    neg t1, t1
-    slli t1, t1, 12
+    srai t3, a2, 31
+    slli t1, t3, 12
     or t0, t0, t1
     add t1, s2, t0
     sltu t2, t1, s2
-    srai t3, t0, 31
     mv s2, t1
     add s3, s3, t3
     add s3, s3, t2
@@ -2686,13 +2543,13 @@ rvi_load:
     li t2, 7
     beq a4, t2, exit_done
     srai t6, a2, 20
+    beqz a1, 4f
     li t2, 10
     beq a1, t2, 3f
     li t2, 11
     beq a1, t2, 5f
     li t2, 2
     beq a1, t2, 1f
-    beqz a1, 4f
     slli a1, a1, 3
     add a1, s0, a1
     lw t0, 0(a1)
@@ -2711,14 +2568,16 @@ rvi_load:
     mv t1, a7
     j 2f
 4:
-    li t0, 0
-    li t1, 0
+    mv a3, t6
+    srai a5, t6, 31
+    j 7f
 2:
     add a3, t0, t6
     sltu t2, a3, t0
     srai t3, t6, 31
     add a5, t1, t3
     add a5, a5, t2
+7:
     andi t2, a4, 3
     li t3, 1
     sll t3, t3, t2
@@ -2804,13 +2663,13 @@ rvi_store:
     srai t6, a2, 20
     andi t6, t6, -32
     or t6, t6, a0
+    beqz a1, 4f
     li t2, 10
     beq a1, t2, 3f
     li t2, 11
     beq a1, t2, 5f
     li t2, 2
     beq a1, t2, 1f
-    beqz a1, 4f
     slli a1, a1, 3
     add a1, s0, a1
     lw t0, 0(a1)
@@ -2829,14 +2688,16 @@ rvi_store:
     mv t1, a7
     j 2f
 4:
-    li t0, 0
-    li t1, 0
+    mv a3, t6
+    srai a5, t6, 31
+    j 7f
 2:
     add a3, t0, t6
     sltu t2, a3, t0
     srai t3, t6, 31
     add a5, t1, t3
     add a5, a5, t2
+7:
     li t3, 1
     sll t3, t3, a4
     addi t3, t3, -1
@@ -2969,11 +2830,16 @@ rvi_opimm:
     lw t1, 4(a1)
     j oi_dispatch
 oi_rs1_zero:
-    li t0, 0
-    li t1, 0
+    beqz a4, oi_li
     li a5, 7
     beq a4, a5, oi_andi_z
+    li t0, 0
+    li t1, 0
     j oi_dispatch
+oi_li:
+    mv t0, t6
+    srai t1, t6, 31
+    j wr_rd_pc4
 oi_rs1_a0:
     mv t0, ra
     mv t1, gp
@@ -3494,7 +3360,6 @@ next_pc4:
 exit_done:
     sw a6, 88(s0)
     sw a7, 92(s0)
-exit_done_no_a1:
     sw s2, 0x200(s0)
     sw s3, 0x204(s0)
     sw s8, 16(s0)

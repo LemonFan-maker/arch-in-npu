@@ -299,10 +299,11 @@ void handle_sbi(struct vm64_ctx *v)
     uint64_t fid = c->x[16];
     uint64_t a0 = c->x[10];
 
-    if (eid == 0x00ULL) {
+    if (eid == 0ULL || eid == 0x54494d45ULL) {
         c->stimecmp = a0;
         c->sip &= ~(1ULL << 5);
         c->x[10] = 0ULL;
+        if (eid) c->x[11] = 0ULL;
         return;
     }
     if (eid == 0x01ULL) {
@@ -342,13 +343,6 @@ void handle_sbi(struct vm64_ctx *v)
         } else {
             c->x[11] = 0ULL;
         }
-        return;
-    }
-    if (eid == 0x54494d45ULL) {
-        c->stimecmp = a0;
-        c->sip &= ~(1ULL << 5);
-        c->x[10] = 0ULL;
-        c->x[11] = 0ULL;
         return;
     }
     if (eid == 0x53525354ULL) {
@@ -401,7 +395,6 @@ void handle_sbi(struct vm64_ctx *v)
                 }
                 v->peer_inv_tail = v->vlm_locks->inv_head[other];
             } else {
-                tlb_flush(v);
                 uint32_t ng = v->vlm_locks->rfence_gen + 1U;
                 v->vlm_locks->rfence_gen = ng;
                 v->ctrl->rfence_gen = ng;

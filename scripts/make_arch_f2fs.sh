@@ -211,6 +211,8 @@ ld.lld -m elf64lriscv --sysroot="$ROOTFS" -pie --dynamic-linker=/lib/ld-linux-ri
   -o "$ROOTFS/root/mdla_test"
 chmod 755 "$ROOTFS/root/mdla_test"
 cp "$REPO_DIR/guest/mdla_guest_test.c" "$ROOTFS/root/mdla_guest_test.c"
+make -C "$REPO_DIR" build/bench_mips
+install -m 755 "$REPO_DIR/build/bench_mips" "$ROOTFS/root/bench_mips"
 
 # ensure enough room in image
 USED_MB="$(du -sm "$ROOTFS" | awk '{print $1}')"

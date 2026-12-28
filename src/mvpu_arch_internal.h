@@ -120,6 +120,7 @@ void host_handle_cold_insn(struct mvpu_rv64_ctrl *ch);
 void patch_dtb_ram_size(uint8_t *dtb, size_t dtb_len, uint32_t ram_size);
 void patch_dtb_rng_seed(uint8_t *dtb, size_t dtb_len);
 uint32_t find_kernel_sig(const uint8_t *img, size_t img_len, const uint8_t *sig, size_t sig_len);
+void find_mem_search_pcs(const uint8_t *img, size_t len, uint32_t *memcmp_pc, uint32_t *memchr_pc);
 uint32_t find_copy_user_sig(const uint8_t *img, size_t img_len);
 
 #endif

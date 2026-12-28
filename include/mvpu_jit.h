@@ -58,7 +58,7 @@ struct mvpu_jit_state {
     uint32_t blocks;
     uint32_t text_lo;
     uint32_t text_hi;
-    uint32_t fmem_pcs[9];
+    uint32_t fmem_pcs[11];
     uint32_t last_ret_pc;
     uint32_t dirty;
     uint32_t no_stores;

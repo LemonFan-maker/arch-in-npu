@@ -826,6 +826,8 @@ void jit_build_trampoline(struct emit_buf *e, uint32_t text_lo, uint32_t text_hi
     jit_e_srli(e, R_A1, R_T1, 12);
     jit_e_srli(e, R_A5, R_A0, 9);
     jit_e_xor(e, R_A5, R_A0, R_A5);
+    jit_e_srli(e, R_A7, R_A0, 18);
+    jit_e_xor(e, R_A5, R_A5, R_A7);
     jit_e_slli(e, R_A5, R_A5, 23);
     jit_e_srli(e, R_A5, R_A5, 19);
     jit_e_lui(e, R_A7, 0x19679U);

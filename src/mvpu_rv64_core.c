@@ -166,6 +166,8 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
     fctx[16] = v->ram_size;
     fctx[17] = v->cache_set_mask;
     fctx[26] = (v->ctrl->vlm_l2_base) ? VLM_JIT_POOL_BASE : v->ctrl->jit_pool_iova;
+    fctx[37] = v->memcmp_pc;
+    fctx[38] = v->memchr_pc;
 #endif
     for (; rem > 0U; rem--) {
         if ((rem & 1023U) == 0U && v->smp_mode) {
@@ -332,7 +334,8 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
         } else {
             if ((uint32_t)(pc >> 32) == 0xffffffffU && v->smode_fast) {
                 uint32_t plo = (uint32_t)pc;
-                if (plo >= v->fmem_min && plo <= v->fmem_max && try_fast_mem(v, plo)) {
+                if (((plo >= v->fmem_min && plo <= v->fmem_max) ||
+                    plo == v->memcmp_pc || plo == v->memchr_pc) && try_fast_mem(v, plo)) {
                     pc = c->pc;
                     l0_pc_lo = (uint32_t)v->l0_pc_base;
                     l0_pc_hi = (uint32_t)(v->l0_pc_base >> 32);
@@ -1357,6 +1360,8 @@ void mvpu_vm_main(uint32_t ctrl_iova)
     v.strcmp_pc = ctrl->strcmp_pc;
     v.strncmp_pc = ctrl->strncmp_pc;
     v.strnlen_pc = ctrl->strnlen_pc;
+    v.memcmp_pc = ctrl->memcmp_pc;
+    v.memchr_pc = ctrl->memchr_pc;
     {
         uint32_t fmin = 0xffffffffU, fmax = 0U;
         uint32_t fpcs[9] = {
@@ -1538,6 +1543,8 @@ void mvpu_vm_main(uint32_t ctrl_iova)
         }
     }
 
+    if (v.smp_guest)
+        v.s->cpu.lr_valid = 0U;
     uint32_t budget = ctrl->step_budget;
     uint32_t batch = ctrl->batch_size ? ctrl->batch_size : 4096U;
     uint32_t total_elapsed = ctrl->elapsed_us;

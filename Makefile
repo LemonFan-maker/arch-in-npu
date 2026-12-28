@@ -12,10 +12,13 @@ BUILD = build
 
 all: $(BUILD)/mvpu25.dtb $(BUILD)/mvpu_linux $(BUILD)/mvpu_linux_host $(BUILD)/mvpu_rv_probe arch
 
-arch: $(BUILD)/mvpu25_rv64.dtb $(BUILD)/mvpu25_rv64_systemd.dtb $(BUILD)/mvpu-init $(BUILD)/mvpu_arch $(BUILD)/mvpu_arch_host
+arch: $(BUILD)/mvpu25_rv64.dtb $(BUILD)/mvpu25_rv64_systemd.dtb $(BUILD)/mvpu-init $(BUILD)/bench_mips $(BUILD)/mvpu_arch $(BUILD)/mvpu_arch_host
 
 $(BUILD)/mvpu-init: guest/mvpu_init.c | $(BUILD)
 	$(RV_CC) --target=riscv64 -march=rv64imac -mabi=lp64 -Os -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -nostdlib -fuse-ld=lld -Wl,--build-id=none -static $< -o $@
+
+$(BUILD)/bench_mips: guest/bench_mips.c | $(BUILD)
+	$(RV_CC) --target=riscv64 -march=rv64imac -mabi=lp64 -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -nostdlib -fuse-ld=lld -Wl,--build-id=none,--strip-all -static $< -o $@
 
 $(BUILD):
 	mkdir -p $(BUILD)

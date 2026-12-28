@@ -266,6 +266,9 @@ struct mvpu_rv64_ctrl {
     uint32_t strcmp_pc;
     uint32_t strncmp_pc;
     uint32_t strnlen_pc;
+    uint32_t memcmp_pc;
+    uint32_t memchr_pc;
+    uint64_t bench_wall_us; // Host wall time
     uint32_t fast_mem_calls;
     uint32_t hart_id;
     uint32_t smp_mode;
