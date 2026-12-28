@@ -2,20 +2,9 @@
 .globl mvpu_fast_interp
 .type mvpu_fast_interp, @function
 
-// uint32_t mvpu_fast_interp(uint32_t vl_gen, uint32_t rem,
-//     const uint8_t *l0_pc_ptr, uint32_t l0_pc_lo, uint32_t l0_pc_hi,
-//     uint32_t jit_en)
-// SRAM_JIT_CTX (0x1964ec00):
-//   +0 fmem_min, +4 fmem_max, +8 jit_text_hi, +12 smode_fast,
-//   +16 l0_pc_lo(out), +20 l0_pc_hi(out), +24 l0_pc_ptr(out),
-//   +28 jit_hot_idx(io), +32 jit_hits(out), +36 jit_instrs(out),
-//   +40 smp_mode(in), +44 jit_base(in), +48 saved_jkey(tmp),
-//   +52 orig_rem(tmp), +56 jit_en(tmp), +60 tlb_gen(in),
-//   +64 ram_size(in), +68 cache_set_mask(in), +72 dc_gen(in),
-//   +76 l1_hits_add(out)
-// s0=0x19645400(x) s1=l0_pc_lo s2,s3=pc s4=l0_pc_ptr s5=l0_pc_hi
-// s6=vl_gen s7=rem s8,s9=x[2](sp,WB) ra,gp=x[10](a0,WB)
-// s10=l0_sp_tag s11=l0_sp_ptr tp=prefetch_hi16|(valid<<31)
+// s0=x s2,s3=pc s6=vl s7=rem
+// s8,s9=sp ra,gp=a0 a6,a7=a1
+// s1,s4,s5=l0_pc s10,s11=l0_sp tp=pref
 mvpu_fast_interp:
     addi sp, sp, -64
     sw ra, 60(sp)
@@ -36,9 +25,9 @@ mvpu_fast_interp:
 
     lui t0, 0x1964f
     addi t0, t0, -0x400
-    sw a1, 52(t0) // orig_rem
-    sw a5, 56(t0) // jit_en
-    sw zero, 76(t0) // l1_hits_add
+    sw a1, 52(t0)
+    sw a5, 56(t0)
+    sw zero, 76(t0)
 
     lui s0, 0x19645
     addi s0, s0, 0x400
@@ -146,7 +135,6 @@ fetch_cross_line:
     mv s4, t2
     j decode_rvi
 
-// inline VL_PC reload + TLB/L1 refill + fmem check
 reload_pc:
     li tp, 0
     andi a0, s2, 0xff
@@ -158,9 +146,9 @@ reload_pc:
     addi t0, t0, -0x400
     li t1, -1
     bne s3, t1, reload_user_pc
-    lw t3, 0(t0) // fmem_min (0xffffffff if !smode_fast)
+    lw t3, 0(t0)
     bltu s2, t3, reload_vl_pc_only
-    lw t3, 4(t0) // fmem_max
+    lw t3, 4(t0)
     bgeu t3, s2, exit_done
 reload_vl_pc_only:
     slli t1, s2, 15
@@ -204,9 +192,8 @@ reload_user_pc:
     mv s5, s3
     j fetch_hit
 
-// inline TLB + L1 I-cache refill for VL_PC miss (t0=ctx, t1=VL_PC ent, t3=s2&-256, a0=s2&0xff)
 vl_pc_refill:
-    lw t2, 0x254(s0) // satp_hi
+    lw t2, 0x254(s0)
     srli t2, t2, 28
     li t5, 8
     bne t2, t5, exit_done
@@ -215,83 +202,79 @@ vl_pc_refill:
     bgeu t2, t5, exit_done
     srli t4, s2, 12
     slli t5, s3, 20
-    or t4, t4, t5 // vpn_lo
-    srli t5, s3, 12 // vpn_hi
+    or t4, t4, t5
+    srli t5, s3, 12
     srli t2, t4, 9
     xor t2, t4, t2
     slli t2, t2, 23
-    srli t2, t2, 19 // idx * 16
+    srli t2, t2, 19
     lui a1, 0x19679
     add t2, t2, a1
-    lw a2, 12(t2) // flags
+    lw a2, 12(t2)
     andi a3, a2, -256
-    lw a4, 60(t0) // tlb_gen
+    lw a4, 60(t0)
     bne a3, a4, exit_done
-    andi a3, a2, 9 // V|X
+    andi a3, a2, 9
     li a4, 9
     bne a3, a4, exit_done
     lw a3, 0(t2)
     bne a3, t4, exit_done
     lw a3, 4(t2)
     bne a3, t5, exit_done
-    lw a3, 0x27c(s0) // priv
-    andi a2, a2, 0x10 // U bit
+    lw a3, 0x27c(s0)
+    andi a2, a2, 0x10
     beqz a3, 1f
-    bnez a2, exit_done // S-mode exec of U page
+    bnez a2, exit_done
     j 2f
 1:
-    beqz a2, exit_done // U-mode exec of S page
+    beqz a2, exit_done
 2:
-    lw t4, 8(t2) // pa_base
+    lw t4, 8(t2)
     srli t5, s2, 8
     andi t5, t5, 15
     slli t5, t5, 8
-    or t4, t4, t5 // pa_line
+    or t4, t4, t5
     lui t5, 0x80000
-    sub t4, t4, t5 // ofs = pa_line - 0x80000000
-    lw t5, 64(t0) // ram_size
+    sub t4, t4, t5
+    lw t5, 64(t0)
     bgeu t4, t5, exit_done
-    // L1 2-way lookup at 0x19646000
-    srli t5, t4, 8 // line_tag
-    lw a2, 68(t0) // cache_set_mask
-    and a2, t5, a2 // set
-    slli a3, a2, 3 // set * 8 (2 ways * 4B)
+    srli t5, t4, 8
+    lw a2, 68(t0)
+    and a2, t5, a2
+    slli a3, a2, 3
     lui a4, 0x19646
     add a3, a3, a4
     lui a4, 0x80000
-    or a4, t5, a4 // want = VALID | tag
+    or a4, t5, a4
     lui a5, 0xc0000
-    addi a5, a5, -1 // 0xbfffffff (clear DIRTY)
+    addi a5, a5, -1
     lw t2, 0(a3)
     and t2, t2, a5
     beq t2, a4, 3f
     lw t2, 4(a3)
     and t2, t2, a5
     bne t2, a4, exit_done
-    // way 1 hit
     slli a3, a2, 1
-    ori a3, a3, 1 // slot
+    ori a3, a3, 1
     li a4, 0
     j 4f
 3:
-    // way 0 hit
-    slli a3, a2, 1 // slot
+    slli a3, a2, 1
     li a4, 1
 4:
     lui a5, 0x19647
     add a2, a2, a5
-    sb a4, 0(a2) // lru[set] = way^1
+    sb a4, 0(a2)
     slli a2, a3, 8
     lui a4, 0x19650
-    add a2, a2, a4 // line_ptr
-    // update rev_pc[slot] at 0x1964e800
+    add a2, a2, a4
     slli a3, a3, 1
     lui a4, 0x1964f
     addi a4, a4, -0x800
-    add a3, a3, a4 // &rev_pc[slot]
+    add a3, a3, a4
     lhu a4, 0(a3)
     slli a5, s2, 15
-    srli a5, a5, 23 // vidx
+    srli a5, a5, 23
     li t2, 512
     bgeu a4, t2, 5f
     beq a4, a5, 5f
@@ -320,7 +303,6 @@ vl_pc_refill:
     mv s5, s3
     j fetch_hit
 
-// inline JIT probe on backward branch / c.j / JAL / c.jalr
 jit_probe_back:
     beqz s7, exit_done
     li t3, 48
@@ -329,7 +311,7 @@ jit_probe_back:
     addi t0, t0, -0x400
     li t1, -1
     bne s3, t1, jit_probe_back_user
-    lw t3, 8(t0) // (jit_en && smode_fast) ? jit_text_hi : 0
+    lw t3, 8(t0)
     bgeu s2, t3, fetch_loop
     lui t3, 0x80001
     bltu s2, t3, fetch_loop
@@ -362,7 +344,7 @@ jit_probe_tbl:
     sw t2, 28(t0)
     j fetch_loop
 jit_probe_back_user:
-    lw t2, 12(t0) // jit_en && priv == 0
+    lw t2, 12(t0)
     beqz t2, fetch_loop
     andi t3, s2, 1
     bnez t3, fetch_loop
@@ -387,38 +369,67 @@ jit_probe_back_user:
     beqz t4, fetch_loop
     j jit_probe_tbl
 
+jit_lookup_only:
+    beqz s7, exit_done
+    li t3, 48
+    bltu s7, t3, fetch_loop
+    li t1, -1
+    bne s3, t1, fetch_loop
+    lui t0, 0x1964f
+    addi t0, t0, -0x400
+    lw t3, 8(t0)
+    bgeu s2, t3, fetch_loop
+    lui t3, 0x80001
+    bltu s2, t3, fetch_loop
+    mv t4, s2
+    srli t1, t4, 1
+    srli t2, t4, 13
+    xor t1, t1, t2
+    slli t1, t1, 20
+    srli t1, t1, 17
+    lui t2, 0x19670
+    add t1, t1, t2
+    lw t2, 0(t1)
+    bne t2, t4, fetch_loop
+    lw a2, 4(t1)
+    beqz a2, fetch_loop
+    j hit_jit_call
+
 hit_jit_call:
-    sw ra, 80(s0)
-    sw gp, 84(s0)
-    sw a6, 88(s0)
-    sw a7, 92(s0)
     bltz t4, 1f
     sw s2, 0x200(s0)
     sw s3, 0x204(s0)
 1:
+    sw s7, 0(sp)
     mv s10, s1
     mv s11, s4
     mv tp, s5
-    mv gp, t4
     mv s1, s8
     mv s2, s9
     mv s3, s6
     mv s4, s7
+    mv s6, ra
+    mv s7, gp
+    mv s8, a6
+    mv s9, a7
+    mv gp, t4
     li s5, 0
     jalr ra, a2
     mv t5, s5
     slli a0, s5, 1
     srli a0, a0, 1
+    mv t4, gp
+    mv ra, s6
+    mv gp, s7
+    mv a6, s8
+    mv a7, s9
     mv s8, s1
     mv s9, s2
+    mv s6, s3
+    lw s7, 0(sp)
     mv s1, s10
     mv s4, s11
     mv s5, tp
-    mv t4, gp
-    lw ra, 80(s0)
-    lw gp, 84(s0)
-    lw a6, 88(s0)
-    lw a7, 92(s0)
     lw s2, 0x200(s0)
     lw s3, 0x204(s0)
     beqz a0, exit_done
@@ -432,7 +443,8 @@ hit_jit_call:
     sw t2, 36(t0)
     andi t2, t1, 31
     beqz t2, 4f
-    li t3, 16
+    andi t2, t1, 7
+    li t3, 4
     bne t2, t3, 2f
     bltz t5, 2f
     bgeu a0, s7, 2f
@@ -478,21 +490,19 @@ hit_jit_call:
     li s7, 0
     j exit_done
 
-// a2 = 16-bit RVC, a3 = q (0,1,2)
 decode_rvc:
     srli a4, a2, 13
     li a5, 2
     beq a3, a5, rvc_q2
     bnez a3, rvc_q1
 
-// RVC q == 0
 rvc_q0:
     srli a0, a2, 2
     andi a0, a0, 7
-    addi a0, a0, 8 // rd_p (8..15)
+    addi a0, a0, 8
     srli a1, a2, 7
     andi a1, a1, 7
-    addi a1, a1, 8 // rs1_p (8..15)
+    addi a1, a1, 8
     li a5, 3
     beq a4, a5, rvc_ld
     li a5, 7
@@ -503,7 +513,6 @@ rvc_q0:
     beq a4, a5, rvc_sw
     bnez a4, exit_done
 
-// c.addi4spn
     srli t0, a2, 4
     andi t0, t0, 4
     srli t1, a2, 2
@@ -690,12 +699,11 @@ rvc_sw:
     mv t0, a6
     j fast_sw_rvc
 
-// RVC q == 2
 rvc_q2:
     srli a0, a2, 7
-    andi a0, a0, 31 // rd
+    andi a0, a0, 31
     srli a1, a2, 2
-    andi a1, a1, 31 // rs2
+    andi a1, a1, 31
     li a5, 4
     beq a4, a5, rvc_q2_f4
     li a5, 7
@@ -715,7 +723,6 @@ rvc_q2_f4:
     bnez t0, rvc_q2_f4_hi
     beqz a1, rvc_jr
     beqz a0, next_pc2
-    // c.mv
     li t2, 10
     beq a1, t2, 2f
     li t2, 11
@@ -768,12 +775,11 @@ rvc_jr:
     andi s2, s2, -2
     li tp, 0
     addi s7, s7, -1
-    j fetch_loop
+    j jit_lookup_only
 
 rvc_q2_f4_hi:
     beqz a1, rvc_jalr
     beqz a0, next_pc2
-    // c.add
     li t5, 10
     beq a0, t5, 1f
     li t5, 11
@@ -828,7 +834,7 @@ rvc_q2_f4_hi:
     j wr_rd_pc2
 
 rvc_jalr:
-    beqz a0, exit_done // c.ebreak
+    beqz a0, exit_done
     li t2, 10
     beq a0, t2, 2f
     li t2, 11
@@ -970,7 +976,7 @@ rvc_slli:
     beqz a0, next_pc2
     srli t2, a2, 7
     andi t2, t2, 0x20
-    or t2, t2, a1 // sh = 0..63
+    or t2, t2, a1
     beqz t2, next_pc2
     li t4, 10
     beq a0, t4, 2f
@@ -1010,17 +1016,16 @@ rvc_slli:
     li t0, 0
     j wr_rd_pc2
 
-// RVC q == 1
 rvc_q1:
     srli a0, a2, 7
-    andi a0, a0, 31 // rd
+    andi a0, a0, 31
     srli a1, a2, 2
-    andi a1, a1, 31 // imm5
+    andi a1, a1, 31
     srli t0, a2, 7
     andi t0, t0, 0x20
-    or a1, a1, t0 // imm6
+    or a1, a1, t0
     slli t6, a1, 26
-    srai t6, t6, 26 // simm6
+    srai t6, t6, 26
     beqz a4, rvc_addi
     li a5, 4
     beq a4, a5, rvc_q1_f4
@@ -1034,7 +1039,6 @@ rvc_q1:
     beq a4, a5, rvc_q1_f3
     li a5, 5
     beq a4, a5, rvc_j
-    // c.addiw (f3==1)
     beqz a0, next_pc2
     li t2, 10
     beq a0, t2, 1f
@@ -1155,7 +1159,7 @@ rvc_addi16sp:
 
 rvc_q1_f4:
     andi a0, a0, 7
-    addi a0, a0, 8 // rs1_p (8..15)
+    addi a0, a0, 8
     li t4, 10
     beq a0, t4, 1f
     li t4, 11
@@ -1182,7 +1186,7 @@ rvc_q1_f4:
     beq t3, a5, rvc_andi
     srli a3, a2, 2
     andi a3, a3, 7
-    addi a3, a3, 8 // rs2_p (8..15)
+    addi a3, a3, 8
     li t4, 10
     beq a3, t4, 3f
     li t4, 11
@@ -1394,15 +1398,12 @@ rvc_j:
     bgez t0, fetch_loop
     j jit_probe_back
 
-// inline TLB + L1 refill for VL_DR miss
-// inputs: a3=va_lo, a5=va_hi, t2=&VL_DR[vidx]
-// on hit: returns t2=line_ptr+(a3&0xff) via t6 (return addr), preserves a0, a4, t5
 vl_dr_refill:
     sw a6, 88(s0)
     sw a7, 92(s0)
     lui t0, 0x1964f
     addi t0, t0, -0x400
-    lw t3, 0x254(s0) // satp_hi
+    lw t3, 0x254(s0)
     srli t3, t3, 28
     li t4, 8
     bne t3, t4, exit_done_no_a1
@@ -1411,55 +1412,54 @@ vl_dr_refill:
     bgeu t3, t4, exit_done_no_a1
     srli t1, a3, 12
     slli t3, a5, 20
-    or t1, t1, t3 // vpn_lo
-    srli t3, a5, 12 // vpn_hi
+    or t1, t1, t3
+    srli t3, a5, 12
     srli t4, t1, 9
     xor t4, t1, t4
     slli t4, t4, 23
     srli t4, t4, 19
     lui a1, 0x19679
     add t4, t4, a1
-    lw a1, 12(t4) // flags
+    lw a1, 12(t4)
     andi a2, a1, -256
-    lw a6, 60(t0) // tlb_gen
+    lw a6, 60(t0)
     bne a2, a6, exit_done_no_a1
-    andi a2, a1, 3 // V|R
+    andi a2, a1, 3
     li a6, 3
     bne a2, a6, exit_done_no_a1
     lw a2, 0(t4)
     bne a2, t1, exit_done_no_a1
     lw a2, 4(t4)
     bne a2, t3, exit_done_no_a1
-    lw a2, 0x27c(s0) // priv
-    andi a1, a1, 0x10 // U bit
+    lw a2, 0x27c(s0)
+    andi a1, a1, 0x10
     beqz a2, 1f
-    bnez a1, exit_done_no_a1 // S-mode load of U page (let C check SUM)
+    bnez a1, exit_done_no_a1
     j 2f
 1:
     beqz a1, exit_done_no_a1
 2:
-    lw t1, 8(t4) // pa_base
+    lw t1, 8(t4)
     srli t3, a3, 8
     andi t3, t3, 15
     slli t3, t3, 8
-    or t1, t1, t3 // pa_line
+    or t1, t1, t3
     lui t3, 0x80000
-    sub t1, t1, t3 // ofs
-    lw t3, 64(t0) // ram_size
+    sub t1, t1, t3
+    lw t3, 64(t0)
     bgeu t1, t3, exit_done_no_a1
-    lw t3, 40(t0) // smp_mode
+    lw t3, 40(t0)
     bnez t3, vl_dr_refill_smp
-    // UP / solo_fast L1 2-way lookup at 0x19646000
-    srli t3, t1, 8 // line_tag
-    lw a1, 68(t0) // cache_set_mask
-    and a1, t3, a1 // set
+    srli t3, t1, 8
+    lw a1, 68(t0)
+    and a1, t3, a1
     slli a2, a1, 3
     lui a6, 0x19646
     add a2, a2, a6
     lui a6, 0x80000
-    or a6, t3, a6 // want
+    or a6, t3, a6
     lui a7, 0xc0000
-    addi a7, a7, -1 // 0xbfffffff
+    addi a7, a7, -1
     lw t4, 0(a2)
     and t4, t4, a7
     beq t4, a6, 3f
@@ -1467,11 +1467,11 @@ vl_dr_refill:
     and t4, t4, a7
     bne t4, a6, exit_done_no_a1
     slli a2, a1, 1
-    ori a2, a2, 1 // slot
+    ori a2, a2, 1
     li a6, 0
     j 4f
 3:
-    slli a2, a1, 1 // slot
+    slli a2, a1, 1
     li a6, 1
 4:
     lui a7, 0x19647
@@ -1479,14 +1479,13 @@ vl_dr_refill:
     sb a6, 0(a1)
     slli a1, a2, 8
     lui a6, 0x19650
-    add a1, a1, a6 // line_ptr
-    // rev_dr[slot] at 0x1964e000
+    add a1, a1, a6
     slli a2, a2, 1
     lui a6, 0x1964e
     add a2, a2, a6
     lhu a6, 0(a2)
     slli a7, a3, 15
-    srli a7, a7, 23 // vidx
+    srli a7, a7, 23
     li t4, 512
     bgeu a6, t4, 5f
     beq a6, a7, 5f
@@ -1516,43 +1515,41 @@ vl_dr_refill:
     jr t6
 
 vl_dr_refill_smp:
-    // SMP 64KB 2-way D-cache lookup at 0x19678000 (128 sets)
     srli a1, t1, 8
-    andi a1, a1, 127 // set
+    andi a1, a1, 127
     slli a2, a1, 3
     lui a6, 0x19678
     add a2, a2, a6
-    lw a6, 72(t0) // dc_gen
-    or a6, t1, a6 // want = line_ofs | dc_gen
+    lw a6, 72(t0)
+    or a6, t1, a6
     lw t4, 0(a2)
-    andi t4, t4, -2 // ignore SMP_DC_DIRTY bit 0
+    andi t4, t4, -2
     beq t4, a6, 1f
     lw t4, 4(a2)
     andi t4, t4, -2
     bne t4, a6, exit_done_no_a1
     slli a2, a1, 1
-    ori a2, a2, 1 // didx
+    ori a2, a2, 1
     li a6, 0
     j 2f
 1:
-    slli a2, a1, 1 // didx
+    slli a2, a1, 1
     li a6, 1
 2:
     lui a7, 0x19679
-    addi a7, a7, -0x800 // 0x19678800 (smp_dc_lru)
+    addi a7, a7, -0x800
     add a1, a1, a7
     sb a6, 0(a1)
     slli a1, a2, 8
     lui a6, 0x19660
-    add a1, a1, a6 // line_ptr
-    // smp_dc_rev[didx] at 0x19678400
+    add a1, a1, a6
     slli a2, a2, 1
     lui a6, 0x19678
     addi a6, a6, 0x400
     add a2, a2, a6
     lhu a6, 0(a2)
     slli a7, a3, 15
-    srli a7, a7, 23 // vidx
+    srli a7, a7, 23
     li t4, 512
     bgeu a6, t4, 3f
     beq a6, a7, 3f
@@ -1581,7 +1578,6 @@ vl_dr_refill_smp:
     lw a7, 92(s0)
     jr t6
 
-// shared RVC VL helpers (a3=va_lo, a5=va_hi, t5=rd, t0,t1=val)
 fast_ld64_rvc:
     andi t2, a3, 7
     bnez t2, exit_done
@@ -1752,8 +1748,6 @@ fast_sw_rvc:
     la t6, 2b
     j vl_dw_refill
 
-// inputs: a3=va_lo, a5=va_hi, t2=&VL_DW[vidx], t6=ret
-// preserves: t0, t1, a2, a3, a4, a5; returns t2=line_ptr via jr t6
 vl_dw_refill:
     sw a6, 88(s0)
     sw a7, 92(s0)
@@ -1938,15 +1932,14 @@ vl_dw_refill_smp:
     lw a7, 92(s0)
     jr t6
 
-// a2 = 32-bit RVI instruction
 decode_rvi:
     andi a3, a2, 0x7f
     srli a0, a2, 7
-    andi a0, a0, 31 // rd
+    andi a0, a0, 31
     srli a4, a2, 12
-    andi a4, a4, 7 // f3
+    andi a4, a4, 7
     srli a1, a2, 15
-    andi a1, a1, 31 // rs1
+    andi a1, a1, 31
     li a5, 0x03
     beq a3, a5, rvi_load
     li a5, 0x13
@@ -1978,12 +1971,12 @@ decode_rvi:
     j exit_done
 
 rvi_fence:
-    bnez a4, exit_done // FENCE.I -> C
+    bnez a4, exit_done
     lui t0, 0x1964f
     addi t0, t0, -0x400
-    lw t1, 40(t0) // smp_mode
+    lw t1, 40(t0)
     beqz t1, next_pc4
-    lui t1, 0xa00 // succ.R | succ.I
+    lui t1, 0xa00
     and t1, a2, t1
     bnez t1, exit_done
     fence rw, rw
@@ -1991,9 +1984,9 @@ rvi_fence:
 
 rvi_sys:
     srli t0, a2, 20
-    li t1, 0x100 // sstatus
+    li t1, 0x100
     bne t0, t1, exit_done
-    lw t2, 0x27c(s0) // priv
+    lw t2, 0x27c(s0)
     beqz t2, exit_done
     li t1, 7
     beq a4, t1, sys_csrrci
@@ -2001,14 +1994,13 @@ rvi_sys:
     beq a4, t1, sys_csrrs
     li t1, 6
     bne a4, t1, exit_done
-    // csrsi sstatus, 2 (rd==0, rs1==2)
     bnez a0, exit_done
     li t1, 2
     bne a1, t1, exit_done
-    lw t2, 0x210(s0) // sie
-    lw t3, 0x218(s0) // sip
+    lw t2, 0x210(s0)
+    lw t3, 0x218(s0)
     and t2, t2, t3
-    bnez t2, exit_done // irq pending -> C
+    bnez t2, exit_done
     lw t0, 0x208(s0)
     ori t0, t0, 2
     sw t0, 0x208(s0)
@@ -2052,8 +2044,8 @@ sys_csrrs:
     andi t3, t4, -3
     bnez t3, exit_done
     beqz t4, wr_rd_pc4
-    lw t2, 0x210(s0) // sie
-    lw t3, 0x218(s0) // sip
+    lw t2, 0x210(s0)
+    lw t3, 0x218(s0)
     and t2, t2, t3
     bnez t2, exit_done
     ori t2, t0, 2
@@ -2066,12 +2058,12 @@ rvi_amo:
     li t1, 3
     bne a4, t1, exit_done
 1:
-    srli t6, a2, 27 // amo5
+    srli t6, a2, 27
     lui t0, 0x1964f
     addi t0, t0, -0x400
-    lw t1, 40(t0) // smp_mode
+    lw t1, 40(t0)
     beqz t1, 0f
-    slli t1, a2, 5 // aq bit -> sign
+    slli t1, a2, 5
     bltz t1, exit_done
     li t1, 2
     beq t6, t1, exit_done
@@ -2092,7 +2084,6 @@ rvi_amo:
     li t1, 12
     bne t6, t1, exit_done
 2:
-    // va = x[rs1]
     li t1, 10
     beq a1, t1, 3f
     li t1, 11
@@ -2150,8 +2141,7 @@ amo_vl_dw:
     bne t3, t4, exit_done
     lw t2, 8(t2)
     andi t3, a3, 0xff
-    add t2, t2, t3 // ptr
-    // load rs2 -> t3, t4
+    add t2, t2, t3
     srli t5, a2, 20
     andi t5, t5, 31
     beqz t5, amo_rs2_z
@@ -2186,7 +2176,6 @@ amo_exec:
     beq t6, t1, amo_sc_do
     li t1, 2
     beq a4, t1, amo_w
-    // AMO.D
     lw t0, 0(t2)
     lw t1, 4(t2)
     beqz t6, amo_d_add
@@ -2196,7 +2185,6 @@ amo_exec:
     beq t6, a5, amo_d_xor
     li a5, 8
     beq t6, a5, amo_d_or
-    // and
     and t3, t0, t3
     and t4, t1, t4
     sw t3, 0(t2)
@@ -2444,7 +2432,6 @@ rvi_jalr:
 rvi_branch:
     srli t5, a2, 20
     andi t5, t5, 31
-    // rs1 -> t0 (lo), a1 keeps tag/ptr (0=zero, 1=a0, 2=sp, 3=a1, else ptr)
     li t0, 0
     beqz a1, 1f
     li t1, 10
@@ -2496,7 +2483,6 @@ br_r2_sp:
     beqz a4, br_eq
     li a5, 1
     beq a4, a5, br_ne
-    // load high words t1, t3
     li t1, 0
     beqz a1, 3f
     li t4, 1
@@ -2758,7 +2744,6 @@ rvi_load_do:
     beqz a4, rvi_lb
     li t3, 5
     beq a4, t3, rvi_lhu
-    // lh (f3==1)
     lh t0, 0(t2)
     srai t1, t0, 31
     j wr_rd_pc4
@@ -2995,7 +2980,6 @@ oi_dispatch:
     beq a4, a5, oi_xori
     li a5, 3
     beq a4, a5, oi_sltiu
-    // slti (f3==2)
     srai t3, t6, 31
     blt t1, t3, oi_set1
     bne t1, t3, oi_set0
@@ -3157,13 +3141,13 @@ oiw_addiw:
     j wr_rd_pc4
 
 rvi_op:
-    srli t6, a2, 25 // f7
+    srli t6, a2, 25
     beqz t6, 1f
     li t3, 0x20
     beq t6, t3, 1f
     li t3, 1
     bne t6, t3, exit_done
-    bnez a4, exit_done // only MUL (f7==1, f3==0)
+    bnez a4, exit_done
 1:
     beqz a0, next_pc4
     srli t5, a2, 20
@@ -3235,7 +3219,6 @@ rvi_op:
     beq a4, a5, op_slt
     li a5, 1
     beq a4, a5, op_sll
-    // srl/sra (f3==5)
     andi t2, t2, 63
     beqz t2, wr_rd_pc4
     li t4, 32
@@ -3338,7 +3321,7 @@ rvi_op32:
     beq t6, t3, 1f
     li t3, 1
     bne t6, t3, exit_done
-    bnez a4, exit_done // only MULW
+    bnez a4, exit_done
 1:
     beqz a0, next_pc4
     srli t5, a2, 20
@@ -3485,26 +3468,6 @@ next_pc4:
     add s3, s3, t1
     j fetch_loop
 
-exit_jit:
-    sw a6, 88(s0)
-    sw a7, 92(s0)
-    sw s2, 0x200(s0)
-    sw s3, 0x204(s0)
-    sw s8, 16(s0)
-    sw s9, 20(s0)
-    sw ra, 80(s0)
-    sw gp, 84(s0)
-    lui t0, 0x1964f
-    addi t0, t0, -0x400
-    sw s1, 16(t0)
-    sw s5, 20(t0)
-    sw s4, 24(t0)
-    lw a0, 52(t0) // orig_rem
-    sub a0, a0, s7
-    lui a1, 0x80000
-    or a0, a0, a1
-    j exit_epilogue
-
 exit_done:
     sw a6, 88(s0)
     sw a7, 92(s0)
@@ -3520,7 +3483,7 @@ exit_done_no_a1:
     sw s1, 16(t0)
     sw s5, 20(t0)
     sw s4, 24(t0)
-    lw a0, 52(t0) // orig_rem
+    lw a0, 52(t0)
     sub a0, a0, s7
 exit_epilogue:
     lw ra, 60(sp)
@@ -3541,3 +3504,86 @@ exit_epilogue:
     addi sp, sp, 64
     ret
 .size mvpu_fast_interp, .-mvpu_fast_interp
+
+.globl __riscv_save_12, __riscv_save_11, __riscv_save_10, __riscv_save_9, __riscv_save_8
+.globl __riscv_save_7, __riscv_save_6, __riscv_save_5, __riscv_save_4
+.globl __riscv_save_3, __riscv_save_2, __riscv_save_1, __riscv_save_0
+.globl __riscv_restore_12, __riscv_restore_11, __riscv_restore_10, __riscv_restore_9, __riscv_restore_8
+.globl __riscv_restore_7, __riscv_restore_6, __riscv_restore_5, __riscv_restore_4
+.globl __riscv_restore_3, __riscv_restore_2, __riscv_restore_1, __riscv_restore_0
+
+__riscv_save_12:
+    addi sp, sp, -64
+    sw s11, 12(sp)
+    addi t1, sp, 16
+    j .Lrv_sv10
+__riscv_save_11:
+__riscv_save_10:
+__riscv_save_9:
+__riscv_save_8:
+    addi sp, sp, -48
+    mv t1, sp
+.Lrv_sv10:
+    sw s10, 0(t1)
+    sw s9, 4(t1)
+    sw s8, 8(t1)
+    sw s7, 12(t1)
+    addi t1, t1, 16
+    j .Lrv_sv6
+__riscv_save_7:
+__riscv_save_6:
+__riscv_save_5:
+__riscv_save_4:
+    addi sp, sp, -32
+    mv t1, sp
+.Lrv_sv6:
+    sw s6, 0(t1)
+    sw s5, 4(t1)
+    sw s4, 8(t1)
+    sw s3, 12(t1)
+    addi t1, t1, 16
+    j .Lrv_sv2
+__riscv_save_3:
+__riscv_save_2:
+__riscv_save_1:
+__riscv_save_0:
+    addi sp, sp, -16
+    mv t1, sp
+.Lrv_sv2:
+    sw s2, 0(t1)
+    sw s1, 4(t1)
+    sw s0, 8(t1)
+    sw ra, 12(t1)
+    jr t0
+
+__riscv_restore_12:
+    lw s11, 12(sp)
+    addi sp, sp, 16
+__riscv_restore_11:
+__riscv_restore_10:
+__riscv_restore_9:
+__riscv_restore_8:
+    lw s10, 0(sp)
+    lw s9, 4(sp)
+    lw s8, 8(sp)
+    lw s7, 12(sp)
+    addi sp, sp, 16
+__riscv_restore_7:
+__riscv_restore_6:
+__riscv_restore_5:
+__riscv_restore_4:
+    lw s6, 0(sp)
+    lw s5, 4(sp)
+    lw s4, 8(sp)
+    lw s3, 12(sp)
+    addi sp, sp, 16
+__riscv_restore_3:
+__riscv_restore_2:
+__riscv_restore_1:
+__riscv_restore_0:
+    lw s2, 0(sp)
+    lw s1, 4(sp)
+    lw s0, 8(sp)
+    lw ra, 12(sp)
+    addi sp, sp, 16
+    ret
