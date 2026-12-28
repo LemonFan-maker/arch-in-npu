@@ -37,6 +37,7 @@ struct mvpu_jit_prof {
     uint32_t pc;
     uint32_t score;
     uint8_t bad;
+    uint8_t smc_cnt;
 };
 
 struct mvpu_jit_state {

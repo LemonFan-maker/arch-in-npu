@@ -546,6 +546,7 @@ void jit_e_exit_const(struct emit_buf *e, const struct rcache *rc, int use_any,
     if (add_done)
         jit_e_addi(e, R_S5, R_S5, (int32_t)add_done);
     if (is_user) {
+        jit_e_mv(e, R_S4, R_ZERO);
         jit_e_li32(e, R_T0, pc_lo - (start_pc & ~0xfffU));
         jit_emit_jal_off(e, R_ZERO, MVPU64_JIT_UEXIT_OFF);
     } else {
@@ -710,14 +711,14 @@ void jit_build_trampoline(struct emit_buf *e, uint32_t text_lo, uint32_t text_hi
     jit_e_srli(e, R_T2, R_T2, 12);
     jit_e_slli(e, R_T2, R_T2, 12);
     jit_e_add(e, R_T3, R_T2, R_T0);
-    jit_e_sw(e, R_S0, R_T3, 0x200);
     jit_e_sltu(e, R_A0, R_T3, R_T2);
     jit_e_srai(e, R_A1, R_T0, 31);
     jit_e_add(e, R_A0, R_A0, R_A1);
     jit_e_lw(e, R_T1, R_S0, 0x204);
     jit_e_add(e, R_T1, R_T1, R_A0);
-    jit_e_sw(e, R_S0, R_T1, 0x204);
-    jit_e_ret(e);
+    jit_e_mv(e, R_T0, R_T3);
+    jit_e_mv(e, R_A0, R_ZERO);
+    jit_emit_j_imem(e, MVPU64_JIT_BASE + MVPU64_JIT_CHAIN_OFF);
 
     e->off = MVPU64_JIT_VL_DR_OFF;
     jit_e_lui(e, R_A7, MVPU64_JIT_VL_DR_ADDR >> 12);

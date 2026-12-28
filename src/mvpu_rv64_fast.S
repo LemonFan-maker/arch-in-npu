@@ -435,28 +435,55 @@ hit_jit_call:
     sw t2, 36(t0)
     andi t2, t1, 31
     beqz t2, 4f
-    andi t2, t1, 3
-    li t3, 2
-    bne t2, t3, 2f
+    andi t2, t1, 1
+    beqz t2, 2f
     bltz t5, 2f
     bgeu a0, s7, 2f
     sub t3, s7, a0
     li t2, 48
     bltu t3, t2, 2f
     li t2, -1
-    bne s3, t2, 2f
+    bne s3, t2, 5f
     lw t3, 8(t0)
     bgeu s2, t3, 2f
     lui t3, 0x80001
     bltu s2, t3, 2f
+    mv t4, s2
+    j 6f
+5:
+    lw t2, 12(t0)
+    beqz t2, 2f
+    addi t3, s3, 0x40
+    srli t1, t3, 7
+    bnez t1, 2f
+    srli t1, s2, 8
+    andi t1, t1, 0x1ff
+    slli t1, t1, 4
+    lui t5, 0x1964c
+    add t1, t1, t5
+    srli t5, s2, 17
+    slli t5, t5, 17
+    slli t3, t3, 10
+    or t3, t3, t5
+    or t3, t3, s6
+    lw t5, 0(t1)
+    bne t5, t3, 2f
+    lw t4, 12(t1)
+    andi t3, s2, 0xff
+    or t4, t4, t3
+    beqz t4, 2f
+6:
+    lw t2, 80(t0)
+    beq t2, t4, 2f
+    sw t4, 80(t0)
     lw t2, 28(t0)
-    li t3, 192
+    li t3, 224
     bgeu t2, t3, 2f
     slli t3, t2, 2
     lui t5, 0x1964f
     addi t5, t5, -0x300
     add t5, t5, t3
-    sw s2, 0(t5)
+    sw t4, 0(t5)
     addi t2, t2, 1
     sw t2, 28(t0)
     j 2f

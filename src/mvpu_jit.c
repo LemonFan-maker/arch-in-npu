@@ -78,10 +78,13 @@ uint32_t jit_hash_ram_bytes(const uint8_t *ram, uint32_t ofs, uint32_t len)
     return h;
 }
 
+static struct mvpu_jit_prof *prof_find(struct mvpu_jit_state *js, uint32_t pc);
+
 void mvpu_jit_check_smc(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t ram_size)
 {
     if (!js->blocks)
         return;
+    int kern_smc = 0;
     for (uint32_t s = 0; s < MVPU64_JIT_SLOTS; s++) {
         uint32_t len = js->user_len[s];
         if (!len || !js->table[s].entry)
@@ -90,8 +93,14 @@ void mvpu_jit_check_smc(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t 
         uint32_t ofs = (pc >= 0x80000000U) ? ((pc - 0x80000000U) + 0x200000U) : pc;
         if (ofs + len > ram_size || jit_hash_ram_bytes(ram, ofs, len) != js->user_fp[s]) {
             if (pc >= 0x80000000U) {
-                mvpu_jit_repack(js, ram, ram_size);
-                return;
+                struct mvpu_jit_prof *pe = prof_find(js, pc);
+                if (pe->smc_cnt < 255U) pe->smc_cnt++;
+                if (pe->smc_cnt >= 2U) {
+                    pe->bad = 1U;
+                    pe->score = 0U;
+                }
+                kern_smc = 1;
+                continue;
             }
             uint32_t page = pc & ~0xfffU;
             for (uint32_t k = 0; k < MVPU64_JIT_SLOTS; k++) {
@@ -111,6 +120,8 @@ void mvpu_jit_check_smc(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t 
             js->dirty = 1U;
         }
     }
+    if (kern_smc)
+        mvpu_jit_repack(js, ram, ram_size);
 }
 
 
@@ -139,6 +150,7 @@ static struct mvpu_jit_prof *prof_find(struct mvpu_jit_state *js, uint32_t pc)
             e->pc = pc;
             e->score = 0U;
             e->bad = 0U;
+            e->smc_cnt = 0U;
             return e;
         }
         if (e->score < victim->score)
@@ -147,6 +159,7 @@ static struct mvpu_jit_prof *prof_find(struct mvpu_jit_state *js, uint32_t pc)
     victim->pc = pc;
     victim->score = 0U;
     victim->bad = 0U;
+    victim->smc_cnt = 0U;
     return victim;
 }
 
@@ -220,7 +233,7 @@ void mvpu_jit_repack(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t ram
     }
     mvpu_jit_sort_misses(js);
     for (uint32_t i = 0; i < 8192U; i++)
-        js->prof[i].score >>= 1;
+        js->prof[i].score = (js->prof[i].score * 3U) >> 2;
 }
 
 int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,

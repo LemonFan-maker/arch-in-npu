@@ -187,9 +187,8 @@ static int op_supported(const struct mvpu_jit_state *js, int is_user, uint32_t i
         if (f3 != 2U && f3 != 3U)
             return 0;
         uint32_t f5 = ir >> 27;
-        if (!js->no_fence_nop && (f5 == 0x02U || f5 == 0x03U))
-            return 1;
-        return (f5 == 0x00U || f5 == 0x01U || f5 == 0x04U || f5 == 0x08U || f5 == 0x0cU);
+        return (f5 == 0x00U || f5 == 0x01U || f5 == 0x02U || f5 == 0x03U ||
+            f5 == 0x04U || f5 == 0x08U || f5 == 0x0cU);
     }
     case 0x73U: {
         if (is_user)
@@ -373,7 +372,7 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
     case 0x2fU: {
         uint32_t sz = (f3 == 3U) ? 8U : 4U;
         uint32_t f5 = ir >> 27;
-        if (js->no_fence_nop && (ir & (1U << 26))) {
+        if (js->no_fence_nop && ((ir & (1U << 26)) || f5 == 0x02U || f5 == 0x03U)) {
             jit_emit_jal_off(e, R_A2, MVPU64_JIT_SMP_CHK_OFF);
             jit_record_miss(js, e, rc, cur_pc, done_so_far);
         }
@@ -1514,7 +1513,7 @@ static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
         js->nmisses = saved_nmisses;
         return -1;
     }
-    js->last_cont_pc = (!ended_term && !is_user) ? cur_pc : 0U;
+    js->last_cont_pc = (!ended_term && (!is_user || ((cur_pc ^ pc_lo) & ~0xfffU) == 0U)) ? cur_pc : 0U;
 
     uint32_t imem_entry, packed;
     if (use_hot) {
