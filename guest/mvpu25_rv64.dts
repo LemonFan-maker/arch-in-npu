@@ -7,7 +7,7 @@
 	model = "MediaTek MT6989 MVPU 2.5 NPU";
 
 	chosen {
-		bootargs = "root=/dev/vda rootfstype=f2fs rw earlycon=sbi console=ttyS0 init=/sbin/mvpu-init";
+		bootargs = "root=/dev/vda rootfstype=f2fs rw console=ttyS0 loglevel=4 init=/sbin/mvpu-init";
 		stdout-path = "/soc/serial@10000000";
 		rng-seed = <0x524e4753 0x45454430 0x4d565055 0x36393839 0x11223344 0x55667788 0x99aabbcc 0xddeeff00>;
 	};
