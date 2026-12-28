@@ -29,6 +29,16 @@ static inline void jit_mark_page_dirty(struct mvpu_jit_state *js, uint32_t page)
     }
 }
 
+static inline void jit_mark_hot_range_dirty(struct mvpu_jit_state *js, uint32_t off_lo, uint32_t off_hi)
+{
+    if (off_hi <= off_lo)
+        return;
+    uint32_t p0 = 1U + (off_lo >> MVPU64_JIT_PAGE_SHIFT);
+    uint32_t p1 = 1U + ((off_hi - 1U) >> MVPU64_JIT_PAGE_SHIFT);
+    if (p0 < js->hot_dirty_lo) js->hot_dirty_lo = p0;
+    if (p1 + 1U > js->hot_dirty_hi) js->hot_dirty_hi = p1 + 1U;
+}
+
 #define R_ZERO 0
 #define R_RA 1
 #define R_SP 2

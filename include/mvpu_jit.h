@@ -42,7 +42,6 @@ struct mvpu_jit_state {
     uint8_t resident[MVPU64_JIT_RESIDENT_SIZE];
     uint8_t pool[MVPU64_JIT_POOL_SIZE];
     uint32_t code_len;
-    uint32_t cur_hot_page;
     uint32_t cur_hot_off;
     uint32_t hot_pages;
     uint32_t cur_warm_page;
@@ -54,6 +53,7 @@ struct mvpu_jit_state {
     uint32_t gen;
     uint32_t misses_dirty;
     uint32_t warm_hot_cnt;
+    uint16_t warm_off[MVPU64_JIT_MAX_PAGES];
     struct mvpu_jit_slot table[MVPU64_JIT_SLOTS];
     uint32_t blocks;
     uint32_t text_lo;

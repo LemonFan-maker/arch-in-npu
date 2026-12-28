@@ -44,9 +44,14 @@ static uint32_t jit_recover_miss(struct vm64_ctx *v, uint32_t miss_ra, const uin
     uint32_t n = g_host_jit.nmisses;
     const uint32_t *itags = g_host_imem_tags[v->hart_id];
 #endif
-    uint32_t slot = (miss_ra - MVPU64_JIT_PAGE_BASE) >> MVPU64_JIT_PAGE_SHIFT;
-    uint32_t page_id = (slot < MVPU64_JIT_IMEM_SLOTS) ? itags[slot] : 0U;
-    uint32_t key = (page_id << MVPU64_JIT_PAGE_SHIFT) | (miss_ra & (MVPU64_JIT_PAGE_SIZE - 1U));
+    uint32_t key;
+    if (miss_ra < MVPU64_JIT_WARM_BASE) {
+        key = (miss_ra - MVPU64_JIT_PAGE_BASE) + MVPU64_JIT_PAGE_SIZE;
+    } else {
+        uint32_t slot = (miss_ra - MVPU64_JIT_PAGE_BASE) >> MVPU64_JIT_PAGE_SHIFT;
+        uint32_t page_id = (slot < MVPU64_JIT_IMEM_SLOTS) ? itags[slot] : 0U;
+        key = (page_id << MVPU64_JIT_PAGE_SHIFT) | (miss_ra & (MVPU64_JIT_PAGE_SIZE - 1U));
+    }
     uint32_t lo = 0U, hi = n;
     while (lo < hi) {
         uint32_t mid = (lo + hi) >> 1;
@@ -399,18 +404,33 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                             if (jrem > 1024U) jrem = 1024U;
                         }
 #ifndef HOST_SIM
+                        fctx[15] = v->tlb_gen;
+                        fctx[18] = v->dc_gen;
+                        fctx[19] = 0U;
                         fctx[36] = 0U;
                         uint32_t ran = mvpu_jit_tramp(v->vl_cur_gen, jrem, js->entry);
+                        if (fctx[19]) {
+                            v->hits += fctx[19];
+                            v->tlb_hits += fctx[19];
+                        }
                         uint32_t j_miss_ra = fctx[36];
                         uint32_t j_miss_rc[4] = { fctx[32], fctx[33], fctx[34], fctx[35] };
 #else
                         uint32_t j_miss[5] = { 0U, 0U, 0U, 0U, 0U };
+                        uint32_t jl1_hits = 0U;
                         uint32_t ran = mvpu_jit_sim_exec(&g_host_jit, c, v->vl_dr, v->vl_dw, v->vl_pc,
                             (uint32_t)sizeof(struct vl_entry), (uint32_t)offsetof(struct vl_entry, ptr),
                             v->cdata, CACHE_NUM_SETS * 2U * CACHE_LINE_SIZE,
                             v->smp_dc_data, SMP_DC_LINES * CACHE_LINE_SIZE,
                             v->smp_mode, v->vl_cur_gen, jrem, js->entry, j_miss,
-                            g_host_imem_tags[v->hart_id], v->ctrl->vlm_l2_base ? 1U : 0U);
+                            g_host_imem_tags[v->hart_id], v->ctrl->vlm_l2_base ? 1U : 0U,
+                            v->tlb, v->tags, v->lru, v->rev_dr, v->rev_dw,
+                            v->smp_dc_tags, v->smp_dc_rev, v->smp_dc_rev_dw, v->smp_dc_lru,
+                            v->tlb_gen, v->ram_size, v->cache_set_mask, v->dc_gen, &jl1_hits);
+                        if (jl1_hits) {
+                            v->hits += jl1_hits;
+                            v->tlb_hits += jl1_hits;
+                        }
                         uint32_t j_miss_ra = j_miss[4];
                         uint32_t *j_miss_rc = j_miss;
 #endif

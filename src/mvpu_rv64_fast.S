@@ -380,38 +380,6 @@ jit_probe_back_user:
     beqz t4, fetch_loop
     j jit_probe_tbl
 
-jit_lookup_only:
-    beqz s7, exit_done
-    li t3, 48
-    bltu s7, t3, fetch_loop
-    li t1, -1
-    bne s3, t1, fetch_loop
-    lui t0, 0x1964f
-    addi t0, t0, -0x400
-    lw t3, 8(t0)
-    bgeu s2, t3, fetch_loop
-    lui t3, 0x80001
-    bltu s2, t3, fetch_loop
-    mv t4, s2
-    srli t1, t4, 1
-    srli t2, t4, 12
-    xor t1, t1, t2
-    slli t1, t1, 21
-    srli t1, t1, 17
-    lui t2, 0x19670
-    add t1, t1, t2
-    lw t2, 0(t1)
-    bne t2, t4, 1f
-    lw a2, 4(t1)
-    bnez a2, hit_jit_call
-    j fetch_loop
-1:
-    lw t2, 8(t1)
-    bne t2, t4, fetch_loop
-    lw a2, 12(t1)
-    beqz a2, fetch_loop
-    j hit_jit_call
-
 hit_jit_call:
     bltz t4, 1f
     sw s2, 0x200(s0)
@@ -463,8 +431,8 @@ hit_jit_call:
     sw t2, 36(t0)
     andi t2, t1, 31
     beqz t2, 4f
-    andi t2, t1, 7
-    li t3, 4
+    andi t2, t1, 3
+    li t3, 2
     bne t2, t3, 2f
     bltz t5, 2f
     bgeu a0, s7, 2f
@@ -806,7 +774,7 @@ rvc_jr:
     andi s2, s2, -2
     li tp, 0
     addi s7, s7, -1
-    j jit_lookup_only
+    j jit_probe_back
 
 rvc_q2_f4_hi:
     beqz a1, rvc_jalr
@@ -1426,7 +1394,6 @@ rvc_j:
     add s3, s3, t2
     li tp, 0
     addi s7, s7, -1
-    bgez t0, fetch_loop
     j jit_probe_back
 
 vl_dr_refill:
@@ -2483,8 +2450,7 @@ rvi_jalr:
     mv s3, t1
     li tp, 0
     addi s7, s7, -1
-    bnez a0, jit_probe_back
-    j jit_lookup_only
+    j jit_probe_back
 
 rvi_branch:
     srli t5, a2, 20

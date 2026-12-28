@@ -155,7 +155,11 @@ uint32_t mvpu_jit_sim_exec(struct mvpu_jit_state *js, struct mvpu_rv64_cpu *cpu,
     void *vl_dr, void *vl_dw, void *vl_pc, uint32_t vl_stride, uint32_t vl_ptr_off,
     uint8_t *cdata, uint32_t cdata_size, uint8_t *smp_dc_data, uint32_t smp_dc_size,
     uint32_t smp_mode, uint32_t cur_gen, uint32_t rem, uint32_t entry, uint32_t *miss_out,
-    uint32_t *imem_tags, uint32_t has_vlm);
+    uint32_t *imem_tags, uint32_t has_vlm,
+    void *tlb, uint32_t *tags, uint8_t *lru, uint16_t *rev_dr, uint16_t *rev_dw,
+    uint32_t *smp_dc_tags, uint16_t *smp_dc_rev, uint16_t *smp_dc_rev_dw, uint8_t *smp_dc_lru,
+    uint32_t tlb_gen, uint32_t ram_size, uint32_t cache_set_mask, uint32_t dc_gen,
+    uint32_t *l1_hits_out);
 uint32_t mvpu_fast_sim_exec(struct mvpu_jit_state *js, struct mvpu_rv64_cpu *cpu,
     void *vl_dr, void *vl_dw, void *vl_pc, uint32_t vl_stride, uint32_t vl_ptr_off,
     uint8_t *cdata, uint32_t cdata_size, uint8_t *smp_dc_data, uint32_t smp_dc_size,

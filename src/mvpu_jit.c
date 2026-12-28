@@ -5,7 +5,6 @@
 
 static void jit_reset_alloc(struct mvpu_jit_state *js)
 {
-    js->cur_hot_page = 1U;
     js->cur_hot_off = 0U;
     js->hot_pages = 0U;
     js->cur_warm_page = MVPU64_JIT_HOT_SLOTS + 1U;
@@ -16,6 +15,7 @@ static void jit_reset_alloc(struct mvpu_jit_state *js)
     js->warm_dirty_hi = 0U;
     js->misses_dirty = 0U;
     js->warm_hot_cnt = 0U;
+    memset(js->warm_off, 0, sizeof(js->warm_off));
 }
 
 static int miss_cmp_asc(const void *a, const void *b)
@@ -219,7 +219,7 @@ void mvpu_jit_repack(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t ram
     }
     mvpu_jit_sort_misses(js);
     for (uint32_t i = 0; i < 8192U; i++)
-        js->prof[i].score >>= 1;
+        js->prof[i].score >>= 3;
 }
 
 int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
@@ -246,7 +246,7 @@ int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
         if (hit >= 0) {
             uint32_t pg = js->table[hit].entry >> 17;
             if (pg > MVPU64_JIT_HOT_SLOTS && e->score >= 24U) {
-                if (js->cur_hot_page <= MVPU64_JIT_HOT_SLOTS) {
+                if (js->cur_hot_off + 96U <= MVPU64_JIT_HOT_SIZE) {
                     if (mvpu_jit_compile_zone(js, ram, ram_size, pc, 1, hit) > 0)
                         compiled++;
                 } else {
@@ -278,14 +278,14 @@ int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
         }
         if (free_slot < 0)
             continue;
-        if (e->score >= 4U) {
+        if (e->score >= 8U) {
             uint32_t p0 = js->npatches;
             int want_hot = (e->score >= 16U) ? 1 : 0;
             int rc = mvpu_jit_compile_zone(js, ram, ram_size, pc, want_hot, free_slot);
             if (rc > 0) {
                 uint32_t rpc = js->last_ret_pc;
                 compiled++;
-                if (e->score >= 8U && js->code_len < follow_limit) {
+                if (e->score >= 12U && js->code_len < follow_limit) {
                     if (rpc && js->cur_warm_page < MVPU64_JIT_MAX_PAGES - 1U) {
                         if (mvpu_jit_compile_zone(js, ram, ram_size, rpc, 0, -1) > 0)
                             compiled++;
