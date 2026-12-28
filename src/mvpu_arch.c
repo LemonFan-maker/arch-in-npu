@@ -38,7 +38,15 @@
 #define MVPU_UNSEC_MAGIC 0x02aaaaaaU
 #include "mvpu_jit.h"
 #else
+#ifdef HOST_JIT_SIM
+#include "mvpu_jit.h"
+struct mvpu_jit_state g_host_jit;
+void mvpu_jit_sim_end_slice(uint32_t num_harts, struct mvpu_rv64_ctrl **ctrls);
+void mvpu_jit_sim_print_stats(uint64_t tot_instrs, uint64_t jit_instrs, uint64_t misses, uint64_t wbs, uint64_t l2_hits);
+#endif
 void mvpu_rv64_run_slice_host_smp(struct mvpu_rv64_ctrl *ctrl, uint8_t *ram_ptr, struct mvpu_smp_shared *smp);
+void mvpu_rv64_host_dev_lock(void);
+void mvpu_rv64_host_dev_unlock(void);
 #endif
 
 static volatile sig_atomic_t g_stop = 0;
@@ -380,8 +388,9 @@ static int build_imem_image(uint8_t *out, size_t cap, size_t *out_len)
         "rv.u2x t1, u14\n"
         "rv.ret\n";
 
-    if (0x140U + g_mvpu_rv64_bin_len > cap) {
-        fprintf(stderr, "imem overflow: %zu\n", 0x140U + g_mvpu_rv64_bin_len);
+    if (0x140U + g_mvpu_rv64_bin_len > cap || 0x4140U + g_mvpu_rv64_bin_len + 64U > MVPU64_JIT_BASE) {
+        fprintf(stderr, "imem overflow: %zu (end 0x%zx > jit 0x%x)\n",
+            0x140U + g_mvpu_rv64_bin_len, 0x4140U + g_mvpu_rv64_bin_len, MVPU64_JIT_BASE);
         return -1;
     }
 
@@ -470,8 +479,9 @@ static int mvpu_runner_init(struct mvpu_arch_runner *mr, uint32_t ram_size,
     memset(mr->m_smp.vaddr, 0, sizeof(struct mvpu_smp_shared));
     memset(mr->m_code.vaddr, 0, align_up(code_aligned, 4096));
     memcpy(mr->m_code.vaddr, imem, imem_len);
-    mvpu_jit_init(&mr->jit, 0x80001000U, 0x80403000U);
-    mr->jit.no_stores = (num_harts > 1U) ? 1U : 0U;
+    mvpu_jit_init(&mr->jit, 0x80001000U, 0x80600000U);
+    mr->jit.no_stores = 0U;
+    mr->jit.no_fence_nop = (num_harts > 1U) ? 1U : 0U;
     memcpy(mr->m_jit.vaddr, mr->jit.code, MVPU64_JIT_SIZE);
     memset(mr->m_jtbl.vaddr, 0, align_up(jtbl_bytes, 4096));
     mr->jit.dirty = 0U;
@@ -535,7 +545,7 @@ static int mvpu_runner_init(struct mvpu_arch_runner *mr, uint32_t ram_size,
         uint8_t *e4 = e0 + 0x100;
         wr32(e4 + 0x00, 0x30404208U);
         wr32(e4 + 0x04, (uint32_t)mr->m_jtbl.iova);
-        wr32(e4 + 0x08, 0x19679000U);
+        wr32(e4 + 0x08, MVPU64_JIT_TBL_ADDR);
         wr32(e4 + 0x0c, (1U << 16) | jtbl_bytes);
         wr32(e4 + 0x10, 0x00010001U);
         wr32(e4 + 0x1c, jtbl_bytes); wr32(e4 + 0x20, jtbl_bytes); wr32(e4 + 0x24, jtbl_bytes);
@@ -590,6 +600,8 @@ static int mvpu_runner_init(struct mvpu_arch_runner *mr, uint32_t ram_size,
 
         mr->sc[h].type = MVPU_DEV_TYPE;
         mr->sc[h].boost = 100;
+        mr->sc[h].turbo_boost = 1;
+        mr->sc[h].min_boost = 100;
         mr->sc[h].max_boost = 100;
         if (mr->use_vlm_l2) {
             mr->sc[h].vlm_usage = 7U * 1024U * 1024U;
@@ -636,6 +648,9 @@ static int mvpu_runner_step(struct mvpu_arch_runner *mr, uint32_t *out_ip_us, ui
         cmd.in.op = MDW_CMD_IOCTL_RUN;
         cmd.in.usr_id = (uint64_t)(uintptr_t)&mr->sc[0];
         cmd.in.priority = 20;
+        cmd.in.fastmem_ms = 5000;
+        cmd.in.power_plcy = 2;
+        cmd.in.power_dtime = 5000;
         cmd.in.num_subcmds = mr->num_harts;
         cmd.in.subcmd_infos = (uint64_t)(uintptr_t)&mr->sc[0];
         cmd.in.adj_matrix = (uint64_t)(uintptr_t)mr->adj;
@@ -663,7 +678,7 @@ static int mvpu_runner_step(struct mvpu_arch_runner *mr, uint32_t *out_ip_us, ui
         pfd.fd = (int)cmd.out.fence;
         pfd.events = POLLIN;
         pfd.revents = 0;
-        int pr = poll(&pfd, 1, 5000);
+        int pr = poll(&pfd, 1, 15000);
         close((int)cmd.out.fence);
         if (pr <= 0) {
             ret = (pr == 0) ? -ETIMEDOUT : -errno;
@@ -765,9 +780,37 @@ static uint8_t *gpa_ptr(uint8_t *ram, uint32_t ram_size, uint64_t gpa, uint64_t 
     return ram + off;
 }
 
+static void dma_inv_add(struct mvpu_rv64_ctrl **ctrls, uint32_t num_harts,
+    uint64_t gpa, uint32_t len, uint32_t ram_size)
+{
+    if (!ctrls || !num_harts || !len || gpa < MVPU64_RAM_BASE)
+        return;
+    uint64_t rel = gpa - MVPU64_RAM_BASE;
+    if (rel >= ram_size)
+        return;
+    uint32_t base = (uint32_t)rel & ~255U;
+    uint64_t end64 = (rel + len + 255ULL) & ~255ULL;
+    uint32_t end = (end64 > ram_size) ? ram_size : (uint32_t)end64;
+    for (uint32_t h = 0; h < num_harts; h++) {
+        struct mvpu_rv64_ctrl *ch = ctrls[h];
+        uint32_t n = ch->dma_inv_n;
+        if (n > 0U && base <= ch->dma_inv_end[n - 1U] && end >= ch->dma_inv_base[n - 1U]) {
+            if (base < ch->dma_inv_base[n - 1U]) ch->dma_inv_base[n - 1U] = base;
+            if (end > ch->dma_inv_end[n - 1U]) ch->dma_inv_end[n - 1U] = end;
+        } else if (n < MVPU64_DMA_INV_MAX) {
+            ch->dma_inv_base[n] = base;
+            ch->dma_inv_end[n] = end;
+            ch->dma_inv_n = n + 1U;
+        } else {
+            ch->vlm_l2_flags |= 64U | 2U;
+        }
+    }
+}
+
 static void handle_virtio_blk(struct mvpu_virtio_blk_state *b, struct mvpu_plic_state *plic,
     uint8_t *ram, uint32_t ram_size, int disk_fd,
-    uint64_t *io_reads, uint64_t *io_writes)
+    uint64_t *io_reads, uint64_t *io_writes,
+    struct mvpu_rv64_ctrl **ctrls, uint32_t num_harts)
 {
     b->notify_pending = 0U;
     if (!b->queue_ready || b->queue_num == 0U || b->queue_num > 128U)
@@ -828,6 +871,7 @@ static void handle_virtio_blk(struct mvpu_virtio_blk_state *b, struct mvpu_plic_
             if (!has_next) {
                 buf[0] = status;
                 ram_cache_sync(buf, 1);
+                dma_inv_add(ctrls, num_harts, d.addr, 1U, ram_size);
                 written += 1U;
                 break;
             }
@@ -841,10 +885,12 @@ static void handle_virtio_blk(struct mvpu_virtio_blk_state *b, struct mvpu_plic_
                         memset(buf + r, 0, d.len - (size_t)r);
                     }
                     ram_cache_sync(buf, d.len);
+                    dma_inv_add(ctrls, num_harts, d.addr, d.len, ram_size);
                     (*io_reads)++;
                 } else {
                     memset(buf, 0, d.len);
                     ram_cache_sync(buf, d.len);
+                    dma_inv_add(ctrls, num_harts, d.addr, d.len, ram_size);
                 }
                 byte_off += d.len;
                 written += d.len;
@@ -867,6 +913,7 @@ static void handle_virtio_blk(struct mvpu_virtio_blk_state *b, struct mvpu_plic_
                 memset(buf, 0, d.len);
                 memcpy(buf, id, cp);
                 ram_cache_sync(buf, d.len);
+                dma_inv_add(ctrls, num_harts, d.addr, d.len, ram_size);
                 written += d.len;
             } else {
                 status = 2U;
@@ -885,7 +932,9 @@ static void handle_virtio_blk(struct mvpu_virtio_blk_state *b, struct mvpu_plic_
 
     if (processed) {
         memcpy(used_p + 2, &used_idx, 2);
-        ram_cache_sync(used_p, 6U + (size_t)qnum * sizeof(struct virtq_used_elem));
+        uint32_t used_sz = 6U + qnum * (uint32_t)sizeof(struct virtq_used_elem);
+        ram_cache_sync(used_p, used_sz);
+        dma_inv_add(ctrls, num_harts, used_gpa, used_sz, ram_size);
         b->interrupt_status |= 1U;
         plic->pending |= (1U << 1);
     }
@@ -1396,12 +1445,48 @@ static void patch_dtb_rng_seed(uint8_t *dtb, size_t dtb_len)
     }
 }
 
+#ifdef HOST_JIT_SIM
+struct jit_smp_step_arg {
+    struct mvpu_rv64_ctrl *ctrl;
+    uint8_t *ram;
+    struct mvpu_smp_shared *smp;
+};
+static void *jit_smp_step_fn(void *p)
+{
+    struct jit_smp_step_arg *a = (struct jit_smp_step_arg *)p;
+    mvpu_rv64_run_slice_host_smp(a->ctrl, a->ram, a->smp);
+    return NULL;
+}
+#endif
+
 static uint32_t find_kernel_sig(const uint8_t *img, size_t img_len,
     const uint8_t *sig, size_t sig_len)
 {
-    size_t max_off = img_len < 0x420000U ? img_len : 0x420000U;
+    size_t max_off = img_len < 0x800000U ? img_len : 0x800000U;
     for (size_t i = 0x2000U; i + sig_len <= max_off; i += 2) {
         if (memcmp(img + i, sig, sig_len) == 0)
+            return 0x80000000U + (uint32_t)i;
+    }
+    return 0U;
+}
+
+static uint32_t find_copy_user_sig(const uint8_t *img, size_t img_len)
+{
+    static const uint8_t head[4] = { 0x6f, 0x00, 0x80, 0x01 };
+    static const uint8_t tail[4] = { 0x63, 0x74, 0x56, 0x00 };
+    static const uint8_t novec_head[10] = {
+        0xb7, 0x0f, 0x04, 0x00, 0x73, 0xa0, 0x0f, 0x10, 0x86, 0x8f
+    };
+    static const uint8_t novec_tail[12] = {
+        0xfe, 0x80, 0xb7, 0x0f, 0x04, 0x00, 0x73, 0xb0, 0x0f, 0x10, 0x82, 0x80
+    };
+    size_t max_off = img_len < 0x800000U ? img_len : 0x800000U;
+    for (size_t i = 0x2000U; i + 26U <= max_off; i += 2) {
+        if (memcmp(img + i, head, 4) == 0 && img[i + 4] == 0x97 &&
+            img[i + 8] == 0x83 && memcmp(img + i + 12, tail, 4) == 0)
+            return 0x80000000U + (uint32_t)i;
+        if (memcmp(img + i, novec_head, 10) == 0 && img[i + 10] == 0xef &&
+            memcmp(img + i + 14, novec_tail, 12) == 0)
             return 0x80000000U + (uint32_t)i;
     }
     return 0U;
@@ -1423,7 +1508,7 @@ static int hart_is_parked(uint32_t h, struct mvpu_rv64_ctrl *ch,
     if (h == 0U && (smp->plic.pending & smp->plic.enable))
         return 0;
     if ((ch->cpu.sie & (1ULL << 5)) && ch->cpu.stimecmp != 0ULL &&
-        ch->cpu.stimecmp <= now_timer_us + 2000ULL)
+        ch->cpu.stimecmp <= now_timer_us)
         return 0;
     return 1;
 }
@@ -1455,7 +1540,7 @@ static void handle_sbi_hsm(struct mvpu_rv64_ctrl *src_ctrl, struct mvpu_rv64_ctr
     }
 }
 
-#ifdef HOST_SIM
+#if defined(HOST_SIM) && !defined(HOST_JIT_SIM)
 struct host_smp_ctx {
     struct mvpu_rv64_ctrl *ctrl[MVPU64_MAX_HARTS];
     struct mvpu_smp_shared *smp;
@@ -1527,7 +1612,9 @@ static void *host_smp_worker(void *argp)
         sc->smp->timer_us = t_now - sc->t_boot;
         if (h == 0U) {
             sc->t_prev = t_now;
+            mvpu_rv64_host_dev_lock();
             handle_virtio_net_rx(&sc->smp->vnet, &sc->smp->plic, sc->ram, sc->ram_size, sc->tap_fd, &sc->net_rx);
+            mvpu_rv64_host_dev_unlock();
             if (sc->cmd_armed)
                 feed_rx(c, sc->auto_cmd, &sc->auto_pos);
             else if (!sc->auto_cmd && !sc->demo_mode)
@@ -1567,13 +1654,28 @@ static void *host_smp_worker(void *argp)
                 break;
             }
         }
-        if (c->exit_code == MVPU64_EXIT_VIRTIO_BLK)
-            handle_virtio_blk(&sc->smp->vblk, &sc->smp->plic, sc->ram, sc->ram_size, sc->disk_fd, &sc->io_reads, &sc->io_writes);
-        else if (c->exit_code == MVPU64_EXIT_VIRTIO_NET) {
+        if (c->exit_code == MVPU64_EXIT_VIRTIO_BLK) {
+            mvpu_rv64_host_dev_lock();
+            handle_virtio_blk(&sc->smp->vblk, &sc->smp->plic, sc->ram, sc->ram_size, sc->disk_fd, &sc->io_reads, &sc->io_writes, sc->ctrl, MVPU64_MAX_HARTS);
+            __sync_synchronize();
+            sc->smp->rfence_gen++;
+            mvpu_rv64_host_dev_unlock();
+        } else if (c->exit_code == MVPU64_EXIT_VIRTIO_NET) {
+            mvpu_rv64_host_dev_lock();
             handle_virtio_net_tx(&sc->smp->vnet, &sc->smp->plic, sc->ram, sc->ram_size, sc->tap_fd, &sc->net_tx);
             handle_virtio_net_rx(&sc->smp->vnet, &sc->smp->plic, sc->ram, sc->ram_size, sc->tap_fd, &sc->net_rx);
-        } else if (c->exit_code == MVPU64_EXIT_MDLA)
+            for (uint32_t h = 0; h < MVPU64_MAX_HARTS; h++) sc->ctrl[h]->vlm_l2_flags |= 64U;
+            __sync_synchronize();
+            sc->smp->rfence_gen++;
+            mvpu_rv64_host_dev_unlock();
+        } else if (c->exit_code == MVPU64_EXIT_MDLA) {
+            mvpu_rv64_host_dev_lock();
             handle_mdla(&sc->smp->mdla, sc->ram, sc->ram_size, &sc->mdla_calls);
+            for (uint32_t h = 0; h < MVPU64_MAX_HARTS; h++) sc->ctrl[h]->vlm_l2_flags |= 64U;
+            __sync_synchronize();
+            sc->smp->rfence_gen++;
+            mvpu_rv64_host_dev_unlock();
+        }
         else if (c->exit_code == MVPU64_EXIT_SBI_HSM) {
             handle_sbi_hsm(c, sc->ctrl, sc->smp, MVPU64_MAX_HARTS, h);
             pthread_cond_broadcast(&sc->cv);
@@ -1826,11 +1928,27 @@ int main(int argc, char **argv)
         0x13, 0x00, 0x00, 0x00, 0x13, 0x03, 0xf5, 0xff,
         0x05, 0x03, 0x83, 0x42, 0x03, 0x00
     };
+    static const uint8_t sig_memmove[] = {
+        0x63, 0x0f, 0xb5, 0x16, 0x63, 0x0d, 0x06, 0x16,
+        0x2a, 0x8e, 0xb3, 0x0e, 0xc5, 0x00
+    };
+    static const uint8_t sig_clear_user[] = {
+        0xb7, 0x0f, 0x04, 0x00, 0x73, 0xa0, 0x0f, 0x10,
+        0xb3, 0x06, 0xb5, 0x00, 0x93, 0x02, 0x75, 0x00
+    };
+    static const uint8_t sig_strcmp[] = {
+        0x13, 0x00, 0x00, 0x00, 0x83, 0x42, 0x05, 0x00,
+        0x03, 0xc3, 0x05, 0x00, 0x05, 0x05, 0x85, 0x05
+    };
     uint32_t memset_pc = find_kernel_sig(img, img_len, sig_memset, sizeof(sig_memset));
     uint32_t memcpy_pc = find_kernel_sig(img, img_len, sig_memcpy, sizeof(sig_memcpy));
     uint32_t strlen_pc = find_kernel_sig(img, img_len, sig_strlen, sizeof(sig_strlen));
-    fprintf(stderr, "fast_mem: memset=0x%08x memcpy=0x%08x strlen=0x%08x\n",
-        memset_pc, memcpy_pc, strlen_pc);
+    uint32_t memmove_pc = find_kernel_sig(img, img_len, sig_memmove, sizeof(sig_memmove));
+    uint32_t copy_user_pc = find_copy_user_sig(img, img_len);
+    uint32_t clear_user_pc = find_kernel_sig(img, img_len, sig_clear_user, sizeof(sig_clear_user));
+    uint32_t strcmp_pc = find_kernel_sig(img, img_len, sig_strcmp, sizeof(sig_strcmp));
+    fprintf(stderr, "fast_mem: memset=0x%08x memcpy=0x%08x memmove=0x%08x strlen=0x%08x strcmp=0x%08x copy_u=0x%08x clear_u=0x%08x\n",
+        memset_pc, memcpy_pc, memmove_pc, strlen_pc, strcmp_pc, copy_user_pc, clear_user_pc);
     free(img);
     free(dtb);
 
@@ -1850,6 +1968,10 @@ int main(int argc, char **argv)
     smp->vnet.mac[5] = 0x02U;
     smp->vnet.link_status = 1U;
 
+    uint32_t ktext_hi = 0x80000000U + (uint32_t)((img_len < 0x700000U) ? img_len : 0x700000U);
+#ifndef HOST_SIM
+    mr.jit.text_hi = ktext_hi;
+#endif
     for (uint32_t h = 0; h < num_harts; h++) {
         struct mvpu_rv64_ctrl *ch = ctrls[h];
         ch->ram_iova = ram_iova;
@@ -1859,16 +1981,20 @@ int main(int argc, char **argv)
         ch->use_cache = use_cache;
         ch->jit_enable = use_jit;
         ch->jit_text_lo = 0x80001000U;
-        ch->jit_text_hi = 0x80403000U;
+        ch->jit_text_hi = ktext_hi;
         ch->memset_pc = memset_pc;
         ch->memcpy_pc = memcpy_pc;
         ch->strlen_pc = strlen_pc;
+        ch->memmove_pc = memmove_pc;
+        ch->copy_user_pc = copy_user_pc;
+        ch->clear_user_pc = clear_user_pc;
+        ch->strcmp_pc = strcmp_pc;
         ch->hart_id = h;
         ch->smp_mode = smp_mode;
         ch->amo_lock_iova = smp_iova;
         if (smp_mode) {
             ch->vlm_l2_base = 0x02000000U;
-            ch->vlm_l2_flags = ((h == 0U) ? 1U : 0U) | (use_vlm_l2 ? 4U : 0U);
+            ch->vlm_l2_flags = ((h == 0U) ? 1U : 0U) | 64U | (use_vlm_l2 ? 4U : 0U);
         } else if (use_vlm_l2 && h == 0U) {
             ch->vlm_l2_base = 0x02000000U;
             ch->vlm_l2_flags = 1U;
@@ -1892,9 +2018,14 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sigint);
     signal(SIGTERM, on_sigint);
     signal(SIGPIPE, SIG_IGN);
-    if (g_listen_fd < 0)
+    if (g_listen_fd < 0 && !demo_mode && !auto_cmd)
         setup_term_raw();
 
+#ifdef HOST_JIT_SIM
+    mvpu_jit_init(&g_host_jit, 0x80001000U, ktext_hi);
+    g_host_jit.no_stores = 0U;
+    g_host_jit.no_fence_nop = (num_harts > 1U) ? 1U : 0U;
+#endif
     uint64_t t_boot = now_us();
     uint64_t t_prev = t_boot;
     uint64_t smp_vtime_us = 0;
@@ -1903,6 +2034,9 @@ int main(int argc, char **argv)
     uint64_t tot_tlb_hits = 0, tot_tlb_misses = 0;
     uint64_t tot_l2_hits = 0, tot_l2_misses = 0;
     uint64_t tot_jit_hits = 0, tot_jit_instrs = 0, tot_fmem = 0;
+#if !defined(HOST_SIM) || defined(HOST_JIT_SIM)
+    uint64_t jit_win_instrs = 0;
+#endif
     uint64_t io_reads = 0, io_writes = 0, mdla_calls = 0;
     uint64_t net_tx = 0, net_rx = 0;
     uint32_t slices = 0, core_mask = 0, solo_slices = 0;
@@ -1916,7 +2050,7 @@ int main(int argc, char **argv)
     }
     int cmd_armed = (auto_cmd != NULL && stop_str == NULL);
 
-#ifdef HOST_SIM
+#if defined(HOST_SIM) && !defined(HOST_JIT_SIM)
     if (num_harts > 1U) {
         struct host_smp_ctx sc;
         memset(&sc, 0, sizeof(sc));
@@ -1985,16 +2119,24 @@ int main(int argc, char **argv)
             smp->timer_us = smp_vtime_us;
             int p0 = hart_is_parked(0U, ctrls[0], smp, smp->timer_us);
             int p1 = hart_is_parked(1U, ctrls[1], smp, smp->timer_us);
+            uint32_t solo_budget = (budget < 2000000U) ? 2000000U : budget;
             if (!p0 && p1) {
                 ctrls[0]->vlm_l2_flags |= 8U;
+                ctrls[0]->step_budget = solo_budget;
                 ctrls[1]->vlm_l2_flags |= 16U;
                 ctrls[1]->step_budget = 0U;
                 solo_slices++;
             } else if (p0 && !p1) {
                 ctrls[1]->vlm_l2_flags |= 8U;
+                ctrls[1]->step_budget = solo_budget;
                 ctrls[0]->vlm_l2_flags |= 16U;
                 ctrls[0]->step_budget = 0U;
                 solo_slices++;
+            } else if (!p0 && !p1 &&
+                ((ctrls[0]->exit_code == MVPU64_EXIT_WFI) != (ctrls[1]->exit_code == MVPU64_EXIT_WFI))) {
+                uint32_t probe = (budget > 32768U) ? 32768U : budget;
+                ctrls[0]->step_budget = probe;
+                ctrls[1]->step_budget = probe;
             }
         }
         struct mvpu_virtio_net_state *vnet_p = smp_mode ? &smp->vnet : &ctrl->vnet;
@@ -2014,9 +2156,36 @@ int main(int argc, char **argv)
             break;
 #else
         uint64_t s0 = now_us();
+#ifdef HOST_JIT_SIM
+        if (smp_mode) {
+            if (ctrls[1]->vlm_l2_flags & 16U) {
+                mvpu_rv64_run_slice_host_smp(ctrls[0], ram, smp);
+                mvpu_rv64_run_slice_host_smp(ctrls[1], ram, smp);
+                cores = 0x1;
+            } else if (ctrls[0]->vlm_l2_flags & 16U) {
+                mvpu_rv64_run_slice_host_smp(ctrls[1], ram, smp);
+                mvpu_rv64_run_slice_host_smp(ctrls[0], ram, smp);
+                cores = 0x2;
+            } else {
+                pthread_t th1;
+                struct jit_smp_step_arg a1 = { ctrls[1], ram, smp };
+                pthread_create(&th1, NULL, jit_smp_step_fn, &a1);
+                mvpu_rv64_run_slice_host_smp(ctrls[0], ram, smp);
+                pthread_join(th1, NULL);
+                cores = 0x3;
+            }
+        } else {
+            mvpu_rv64_run_slice_host_smp(ctrl, ram, NULL);
+            cores = 0x1;
+        }
+#else
         mvpu_rv64_run_slice_host_smp(ctrl, ram, NULL);
-        ip_us = (uint32_t)(now_us() - s0);
         cores = 0x1;
+#endif
+        ip_us = (uint32_t)(now_us() - s0);
+#ifdef HOST_JIT_SIM
+        mvpu_jit_sim_end_slice(num_harts, ctrls);
+#endif
 #endif
         slices++;
         tot_ip_us += ip_us;
@@ -2038,6 +2207,9 @@ int main(int argc, char **argv)
             tot_l2_misses += ch->vlm_l2_misses;
             tot_jit_hits += ch->jit_hits;
             tot_jit_instrs += ch->jit_instrs;
+#if !defined(HOST_SIM) || defined(HOST_JIT_SIM)
+            jit_win_instrs += ch->instrs_done;
+#endif
             tot_fmem += ch->fast_mem_calls;
             drain_tx(ch, stop_str, &hit_stop);
             if (ch->exit_code == MVPU64_EXIT_VIRTIO_BLK) do_blk = 1;
@@ -2067,8 +2239,31 @@ int main(int argc, char **argv)
 #ifndef HOST_SIM
         if (use_jit) {
             for (uint32_t h = 0; h < num_harts; h++) {
+                if (ctrls[h]->vlm_l2_flags & 32U) {
+                    ctrls[h]->vlm_l2_flags &= ~32U;
+                    mvpu_jit_check_smc(&mr.jit, ram, ram_size);
+                }
                 if (ctrls[h]->jit_enable)
                     mvpu_jit_record_hot(&mr.jit, ram, ram_size, ctrls[h]->jit_hot_pc, MVPU64_JIT_HOT_N);
+            }
+            if (mr.jit.full_rejects >= 64U && jit_win_instrs >= 4000000ULL) {
+                mvpu_jit_repack(&mr.jit, ram, ram_size);
+                jit_win_instrs = 0ULL;
+            }
+        }
+#elif defined(HOST_JIT_SIM)
+        if (use_jit) {
+            for (uint32_t h = 0; h < num_harts; h++) {
+                if (ctrls[h]->vlm_l2_flags & 32U) {
+                    ctrls[h]->vlm_l2_flags &= ~32U;
+                    mvpu_jit_check_smc(&g_host_jit, ram, ram_size);
+                }
+                if (ctrls[h]->jit_enable)
+                    mvpu_jit_record_hot(&g_host_jit, ram, ram_size, ctrls[h]->jit_hot_pc, MVPU64_JIT_HOT_N);
+            }
+            if (g_host_jit.full_rejects >= 64U && jit_win_instrs >= 4000000ULL) {
+                mvpu_jit_repack(&g_host_jit, ram, ram_size);
+                jit_win_instrs = 0ULL;
             }
         }
 #endif
@@ -2081,8 +2276,14 @@ int main(int argc, char **argv)
                 break;
             }
         }
+        if (do_net || do_mdla) {
+            if (smp_mode) {
+                for (uint32_t h = 0; h < num_harts; h++)
+                    ctrls[h]->vlm_l2_flags |= 64U;
+            }
+        }
         if (do_blk)
-            handle_virtio_blk(vblk_p, plic_p, ram, ram_size, disk_fd, &io_reads, &io_writes);
+            handle_virtio_blk(vblk_p, plic_p, ram, ram_size, disk_fd, &io_reads, &io_writes, ctrls, num_harts);
         if (do_net) {
             handle_virtio_net_tx(vnet_p, plic_p, ram, ram_size, tap_fd, &net_tx);
             handle_virtio_net_rx(vnet_p, plic_p, ram, ram_size, tap_fd, &net_rx);
@@ -2097,8 +2298,8 @@ int main(int argc, char **argv)
         if (do_stop)
             break;
         if (smp_mode) {
-            uint64_t vdt = all_wfi ? dt : ((max_done / 100U) ? (uint64_t)(max_done / 100U) : 100ULL);
-            if (!all_wfi && vdt > 5000ULL) vdt = 5000ULL;
+            uint64_t vdt = all_wfi ? dt : ((max_done / 200U) ? (uint64_t)(max_done / 200U) : 50ULL);
+            if (!all_wfi && vdt > 2500ULL) vdt = 2500ULL;
             smp_vtime_us += vdt;
         }
         if (do_blk || do_net || do_mdla)
@@ -2164,6 +2365,10 @@ int main(int argc, char **argv)
 #ifndef HOST_SIM
     jit_blocks = mr.jit.blocks;
     jit_bytes = mr.jit.code_len;
+#elif defined(HOST_JIT_SIM)
+    jit_blocks = g_host_jit.blocks;
+    jit_bytes = g_host_jit.code_len;
+    mvpu_jit_sim_print_stats(tot_instrs, tot_jit_instrs, tot_misses, tot_wbs, tot_l2_hits);
 #endif
     fprintf(stderr, "\n[stats] smp=%u wall=%.2fs npu_ip=%.2fs host_cpu=%.2fs (%.1f%%) slices=%u solo=%u cores=0x%x instrs=%" PRIu64 " guest=%.2f MIPS cache=%.2f%% (wb=%" PRIu64 ") l2=%" PRIu64 "/%" PRIu64 " (%.1f%%) tlb=%.2f%% jit=%u/%uB/%" PRIu64 "/%" PRIu64 " fmem=%" PRIu64 " blk_r=%" PRIu64 " blk_w=%" PRIu64 " net_tx=%" PRIu64 " net_rx=%" PRIu64 " mdla=%" PRIu64 " pc=0x%016" PRIx64 "\n",
         num_harts, wall_s, npu_s, host_cpu_s, host_pct, slices, solo_slices, core_mask, tot_instrs, guest_mips, hit_rate, tot_wbs,
