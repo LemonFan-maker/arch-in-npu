@@ -5,18 +5,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MVPU64_JIT_MAX_BLOCKS 3600U
-#define MVPU64_JIT_MAX_PATCHES 8192U
+#define MVPU64_JIT_MAX_BLOCKS 4096U
+#define MVPU64_JIT_MAX_PATCHES 16384U
 #define MVPU64_JIT_ENTRY_PC MVPU64_JIT_BASE
 #define MVPU64_JIT_CHAIN_OFF 0x100U
-#define MVPU64_JIT_EXIT_OFF 0x1e0U
-#define MVPU64_JIT_UEXIT_OFF 0x1f0U
-#define MVPU64_JIT_VL_DR_OFF 0x220U
-#define MVPU64_JIT_VL_DW_OFF 0x228U
-#define MVPU64_JIT_VL_DR8_OFF 0x230U
-#define MVPU64_JIT_VL_DW8_OFF 0x238U
-#define MVPU64_JIT_MISS_OFF 0x290U
-#define MVPU64_JIT_CODE_OFF 0x2c0U
+#define MVPU64_JIT_EXIT_OFF 0x220U
+#define MVPU64_JIT_UEXIT_OFF 0x240U
+#define MVPU64_JIT_VL_DR_OFF 0x280U
+#define MVPU64_JIT_VL_DW_OFF 0x288U
+#define MVPU64_JIT_VL_DR8_OFF 0x290U
+#define MVPU64_JIT_VL_DW8_OFF 0x298U
+#define MVPU64_JIT_MISS_OFF 0x300U
+#define MVPU64_JIT_CODE_OFF MVPU64_JIT_RESIDENT_SIZE
 #define MVPU64_JIT_MAX_OPS 40U
 #define MVPU64_VL_MASK_JIT 0x1ff
 #define MVPU64_JIT_TBL_ADDR 0x19670000U
@@ -27,7 +27,8 @@
 #define MVPU64_JIT_VL_PC_ADDR 0x1964c000U
 
 struct mvpu_jit_patch {
-    uint32_t site_off;
+    uint16_t page_id;
+    uint16_t site_off;
     uint32_t tgt_pc;
 };
 
@@ -38,8 +39,21 @@ struct mvpu_jit_prof {
 };
 
 struct mvpu_jit_state {
-    uint8_t code[MVPU64_JIT_SIZE];
+    uint8_t resident[MVPU64_JIT_RESIDENT_SIZE];
+    uint8_t pool[MVPU64_JIT_POOL_SIZE];
     uint32_t code_len;
+    uint32_t cur_hot_page;
+    uint32_t cur_hot_off;
+    uint32_t hot_pages;
+    uint32_t cur_warm_page;
+    uint32_t cur_warm_off;
+    uint32_t hot_dirty_lo;
+    uint32_t hot_dirty_hi;
+    uint32_t warm_dirty_lo;
+    uint32_t warm_dirty_hi;
+    uint32_t gen;
+    uint32_t misses_dirty;
+    uint32_t warm_hot_cnt;
     struct mvpu_jit_slot table[MVPU64_JIT_SLOTS];
     uint32_t blocks;
     uint32_t text_lo;
@@ -65,8 +79,11 @@ void mvpu_jit_init(struct mvpu_jit_state *js, uint32_t text_lo, uint32_t text_hi
 void mvpu_jit_reset(struct mvpu_jit_state *js);
 void mvpu_jit_repack(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t ram_size);
 void mvpu_jit_check_smc(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t ram_size);
+void mvpu_jit_sort_misses(struct mvpu_jit_state *js);
 int mvpu_jit_compile_block(struct mvpu_jit_state *js, const uint8_t *ram,
     uint32_t ram_size, uint32_t pc_lo);
+int mvpu_jit_compile_zone(struct mvpu_jit_state *js, const uint8_t *ram,
+    uint32_t ram_size, uint32_t pc_lo, int want_hot, int force_slot);
 int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
     uint32_t ram_size, const uint32_t *pcs, uint32_t n);
 

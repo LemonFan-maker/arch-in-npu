@@ -320,19 +320,25 @@ jit_probe_back:
     mv t4, s2
 jit_probe_tbl:
     srli t1, t4, 1
-    srli t2, t4, 13
+    srli t2, t4, 12
     xor t1, t1, t2
-    slli t1, t1, 20
+    slli t1, t1, 21
     srli t1, t1, 17
     lui t2, 0x19670
     add t1, t1, t2
     lw t2, 0(t1)
-    bne t2, t4, 2f
+    bne t2, t4, 1f
     lw a2, 4(t1)
-    beqz a2, fetch_loop
-    j hit_jit_call
+    bnez a2, hit_jit_call
+    j fetch_loop
+1:
+    lw t2, 8(t1)
+    bne t2, t4, 2f
+    lw a2, 12(t1)
+    bnez a2, hit_jit_call
+    j fetch_loop
 2:
-    andi t2, s7, 15
+    andi t2, s7, 7
     bnez t2, fetch_loop
     lw t2, 80(t0)
     beq t2, t4, fetch_loop
@@ -388,15 +394,21 @@ jit_lookup_only:
     bltu s2, t3, fetch_loop
     mv t4, s2
     srli t1, t4, 1
-    srli t2, t4, 13
+    srli t2, t4, 12
     xor t1, t1, t2
-    slli t1, t1, 20
+    slli t1, t1, 21
     srli t1, t1, 17
     lui t2, 0x19670
     add t1, t1, t2
     lw t2, 0(t1)
-    bne t2, t4, fetch_loop
+    bne t2, t4, 1f
     lw a2, 4(t1)
+    bnez a2, hit_jit_call
+    j fetch_loop
+1:
+    lw t2, 8(t1)
+    bne t2, t4, fetch_loop
+    lw a2, 12(t1)
     beqz a2, fetch_loop
     j hit_jit_call
 
@@ -419,7 +431,8 @@ hit_jit_call:
     mv s9, a7
     mv gp, t4
     li s5, 0
-    jalr ra, a2
+    lw t2, 44(t0)
+    jalr ra, t2
     mv t5, s5
     slli a0, s5, 1
     srli a0, a0, 1
@@ -2471,7 +2484,7 @@ rvi_jalr:
     li tp, 0
     addi s7, s7, -1
     bnez a0, jit_probe_back
-    j fetch_loop
+    j jit_lookup_only
 
 rvi_branch:
     srli t5, a2, 20

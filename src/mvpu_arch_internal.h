@@ -34,6 +34,7 @@ struct mvpu_arch_runner {
     struct apu_buf m_jit;
     struct apu_buf m_jtbl;
     struct apu_buf m_jmiss;
+    struct apu_buf m_jpool;
     struct apu_buf m_ram;
     struct apu_buf m_exec;
     struct apu_buf mdla_hdr;

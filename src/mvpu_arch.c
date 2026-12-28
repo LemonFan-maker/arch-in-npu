@@ -411,6 +411,7 @@ int main(int argc, char **argv)
         ch->jit_text_hi = ktext_hi;
 #ifndef HOST_SIM
         ch->jit_miss_iova = (uint32_t)mr.m_jmiss.iova;
+        ch->jit_pool_iova = (uint32_t)mr.m_jpool.iova;
 #endif
         ch->memset_pc = memset_pc;
         ch->memcpy_pc = memcpy_pc;
@@ -649,15 +650,24 @@ int main(int argc, char **argv)
         }
 #ifndef HOST_SIM
         if (use_jit) {
+            int smc_hit = 0;
             for (uint32_t h = 0; h < num_harts; h++) {
                 if (ctrls[h]->vlm_l2_flags & 32U) {
                     ctrls[h]->vlm_l2_flags &= ~32U;
-                    mvpu_jit_check_smc(&mr.jit, ram, ram_size);
+                    smc_hit = 1;
                 }
+            }
+            if (smc_hit) {
+                apu_buf_sync(&mr.m_ram, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+                mvpu_jit_check_smc(&mr.jit, ram, ram_size);
+                apu_buf_sync(&mr.m_ram, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+            }
+            for (uint32_t h = 0; h < num_harts; h++) {
                 if (ctrls[h]->jit_enable)
                     mvpu_jit_record_hot(&mr.jit, ram, ram_size, ctrls[h]->jit_hot_pc, MVPU64_JIT_HOT_N);
             }
-            if (mr.jit.full_rejects >= 32U && jit_win_instrs >= 2000000ULL) {
+            if ((mr.jit.full_rejects >= 16U && jit_win_instrs >= 2000000ULL) ||
+                (mr.jit.warm_hot_cnt >= 32U && jit_win_instrs >= 4000000ULL)) {
                 mvpu_jit_repack(&mr.jit, ram, ram_size);
                 jit_win_instrs = 0ULL;
             }
@@ -672,10 +682,13 @@ int main(int argc, char **argv)
                 if (ctrls[h]->jit_enable)
                     mvpu_jit_record_hot(&g_host_jit, ram, ram_size, ctrls[h]->jit_hot_pc, MVPU64_JIT_HOT_N);
             }
-            if (g_host_jit.full_rejects >= 32U && jit_win_instrs >= 2000000ULL) {
+            if ((g_host_jit.full_rejects >= 16U && jit_win_instrs >= 2000000ULL) ||
+                (g_host_jit.warm_hot_cnt >= 32U && jit_win_instrs >= 4000000ULL)) {
                 mvpu_jit_repack(&g_host_jit, ram, ram_size);
                 jit_win_instrs = 0ULL;
             }
+            for (uint32_t h = 0; h < num_harts; h++)
+                ctrls[h]->jit_hot_pages = g_host_jit.hot_pages;
         }
 #endif
         if (hit_stop) {

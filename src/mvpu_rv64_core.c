@@ -3,6 +3,7 @@
 #ifdef HOST_SIM
 #ifdef HOST_JIT_SIM
 static uint32_t g_host_jit_hot[MVPU64_MAX_HARTS][MVPU64_JIT_HOT_N];
+static uint32_t g_host_imem_tags[MVPU64_MAX_HARTS][MVPU64_JIT_IMEM_SLOTS];
 #endif
 static uint32_t g_host_tags[MVPU64_MAX_HARTS][CACHE_NUM_SETS * 2U];
 static uint8_t g_host_lru[MVPU64_MAX_HARTS][CACHE_NUM_SETS];
@@ -37,15 +38,19 @@ static uint32_t jit_recover_miss(struct vm64_ctx *v, uint32_t miss_ra, const uin
 #ifndef HOST_SIM
     const struct mvpu_jit_miss_ent *tbl = (const struct mvpu_jit_miss_ent *)(uintptr_t)v->ctrl->jit_miss_iova;
     uint32_t n = v->ctrl->jit_miss_n;
+    const uint32_t *itags = (const uint32_t *)(uintptr_t)SRAM_JIT_IMEM_TAGS;
 #else
     const struct mvpu_jit_miss_ent *tbl = g_host_jit.misses;
     uint32_t n = g_host_jit.nmisses;
+    const uint32_t *itags = g_host_imem_tags[v->hart_id];
 #endif
-    uint16_t key = (uint16_t)((miss_ra - MVPU64_JIT_BASE) >> 1);
+    uint32_t slot = (miss_ra - MVPU64_JIT_PAGE_BASE) >> MVPU64_JIT_PAGE_SHIFT;
+    uint32_t page_id = (slot < MVPU64_JIT_IMEM_SLOTS) ? itags[slot] : 0U;
+    uint32_t key = (page_id << MVPU64_JIT_PAGE_SHIFT) | (miss_ra & (MVPU64_JIT_PAGE_SIZE - 1U));
     uint32_t lo = 0U, hi = n;
     while (lo < hi) {
         uint32_t mid = (lo + hi) >> 1;
-        uint16_t mo = tbl[mid].imem_off;
+        uint32_t mo = tbl[mid].pool_off;
         if (mo < key) lo = mid + 1U;
         else if (mo > key) hi = mid;
         else {
@@ -152,9 +157,10 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
     fctx[1] = v->fmem_max;
     fctx[2] = v->jit_text_hi;
     fctx[10] = v->smp_mode;
-    fctx[11] = MVPU64_JIT_BASE;
+    fctx[11] = MVPU64_JIT_BASE + MVPU64_JIT_DISPATCH_OFF;
     fctx[16] = v->ram_size;
     fctx[17] = v->cache_set_mask;
+    fctx[26] = (v->ctrl->vlm_l2_base) ? VLM_JIT_POOL_BASE : v->ctrl->jit_pool_iova;
 #endif
     for (; rem > 0U; rem--) {
         if ((rem & 1023U) == 0U && v->smp_mode) {
@@ -237,7 +243,8 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                     v->tlb, v->tags, v->lru, v->rev_dr, v->rev_dw, v->rev_pc,
                     v->smp_dc_tags, v->smp_dc_rev, v->smp_dc_rev_dw, v->smp_dc_lru,
                     v->tlb_gen, v->ram_size, v->cache_set_mask, v->dc_gen, &fl1_hits, f_miss,
-                    v->smp_mode ? (void *)v->vlm_locks : NULL, v->hart_id, v->peer_inv_tail, v->ctrl->rfence_gen);
+                    v->smp_mode ? (void *)v->vlm_locks : NULL, v->hart_id, v->peer_inv_tail, v->ctrl->rfence_gen,
+                    g_host_imem_tags[v->hart_id], v->ctrl->vlm_l2_base ? 1U : 0U);
                 uint32_t f_jhits = dj_hits;
                 if (dj_hits) {
                     v->jit_hits += dj_hits;
@@ -328,14 +335,24 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
 #if !defined(HOST_SIM) || defined(HOST_JIT_SIM)
                     if (v->jit_enable && (uint32_t)(pc >> 32) == 0xffffffffU) {
                         uint32_t rlo = (uint32_t)pc;
-                        uint32_t ridx = ((rlo >> 1) ^ (rlo >> 13)) & MVPU64_JIT_SLOT_MASK;
+                        uint32_t ridx = (((rlo >> 1) ^ (rlo >> 12)) & MVPU64_JIT_SET_MASK) << 1;
 #ifndef HOST_SIM
                         struct mvpu_jit_slot *jtbl = (struct mvpu_jit_slot *)(uintptr_t)SRAM_JIT_TABLE;
 #else
                         struct mvpu_jit_slot *jtbl = g_host_jit.table;
 #endif
-                        if (jtbl[ridx].pc_lo == rlo && jtbl[ridx].entry)
+                        if ((jtbl[ridx].pc_lo == rlo && jtbl[ridx].entry) ||
+                            (jtbl[ridx + 1U].pc_lo == rlo && jtbl[ridx + 1U].entry)) {
                             l0_pc_hi = 0x0000deadU;
+                        } else if (rlo >= 0x80001000U && rlo < v->jit_text_hi &&
+                            (v->jit_sample_cnt++ & 7U) == 0U && v->jit_hot_idx < MVPU64_JIT_HOT_N) {
+#ifndef HOST_SIM
+                            uint32_t *hbuf = (uint32_t *)(uintptr_t)SRAM_JIT_HOT_CNT;
+#else
+                            uint32_t *hbuf = g_host_jit_hot[v->hart_id];
+#endif
+                            hbuf[v->jit_hot_idx++] = rlo;
+                        }
                     }
 #endif
                     vl_gen = v->vl_cur_gen;
@@ -360,7 +377,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                         jkey = pe->pad | ((uint32_t)pc & 0xffU);
                 }
                 if (jkey) {
-                    uint32_t jidx = ((jkey >> 1) ^ (jkey >> 13)) & MVPU64_JIT_SLOT_MASK;
+                    uint32_t jidx = (((jkey >> 1) ^ (jkey >> 12)) & MVPU64_JIT_SET_MASK) << 1;
 #ifndef HOST_SIM
                     __asm__("" : "+r"(jidx));
                     struct mvpu_jit_slot *jtbl = (struct mvpu_jit_slot *)(uintptr_t)SRAM_JIT_TABLE;
@@ -368,6 +385,8 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                     struct mvpu_jit_slot *jtbl = g_host_jit.table;
 #endif
                     struct mvpu_jit_slot *js = &jtbl[jidx];
+                    if (js->pc_lo != jkey || !js->entry)
+                        js = &jtbl[jidx + 1U];
                     if (js->pc_lo == jkey && js->entry) {
                         uint32_t jrem = rem;
                         if (jkey < 0x80000000U)
@@ -390,7 +409,8 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                             (uint32_t)sizeof(struct vl_entry), (uint32_t)offsetof(struct vl_entry, ptr),
                             v->cdata, CACHE_NUM_SETS * 2U * CACHE_LINE_SIZE,
                             v->smp_dc_data, SMP_DC_LINES * CACHE_LINE_SIZE,
-                            v->smp_mode, v->vl_cur_gen, jrem, js->entry, j_miss);
+                            v->smp_mode, v->vl_cur_gen, jrem, js->entry, j_miss,
+                            g_host_imem_tags[v->hart_id], v->ctrl->vlm_l2_base ? 1U : 0U);
                         uint32_t j_miss_ra = j_miss[4];
                         uint32_t *j_miss_rc = j_miss;
 #endif
@@ -1344,6 +1364,50 @@ void mvpu_vm_main(uint32_t ctrl_iova)
     volatile uint32_t *sargs = (volatile uint32_t *)(uintptr_t)SRAM_SIMD_ARGS;
     for (uint32_t i = 0; i < 128U; i++)
         sargs[i] = 0U;
+    uint32_t *itags = (uint32_t *)(uintptr_t)SRAM_JIT_IMEM_TAGS;
+    for (uint32_t i = 0; i < MVPU64_JIT_IMEM_SLOTS; i++)
+        itags[i] = 0U;
+    if (ctrl->vlm_l2_base && ctrl->jit_pool_iova) {
+        if (!v.smp_mode || hid == 0U) {
+            uint32_t ranges[2] = { ctrl->jit_sync_lo, ctrl->jit_sync_hi };
+            for (uint32_t r = 0; r < 2U; r++) {
+                uint32_t slo = ranges[r] & 0xffffU;
+                uint32_t shi = ranges[r] >> 16;
+                if (shi > MVPU64_JIT_MAX_PAGES) shi = MVPU64_JIT_MAX_PAGES;
+                for (uint32_t p = slo; p < shi; p++) {
+                    uint32_t d = VLM_JIT_POOL_BASE + (p << MVPU64_JIT_PAGE_SHIFT);
+                    uint32_t s = ctrl->jit_pool_iova + (p << MVPU64_JIT_PAGE_SHIFT);
+                    mvpu_simd_copy256(d, s);
+                    mvpu_simd_copy256(d + 256U, s + 256U);
+                }
+            }
+            if (v.vlm_locks) {
+                __asm__ volatile("fence rw,rw" ::: "memory");
+                v.vlm_locks->jit_vlm_gen = ctrl->jit_gen;
+            }
+        } else if (v.vlm_locks && ctrl->jit_gen) {
+            while (v.vlm_locks->jit_vlm_gen != ctrl->jit_gen)
+                ;
+        }
+    }
+    if (v.jit_enable && ctrl->jit_hot_pages) {
+        uint32_t hp = ctrl->jit_hot_pages;
+        if (hp > MVPU64_JIT_HOT_SLOTS) hp = MVPU64_JIT_HOT_SLOTS;
+        uint32_t pbase = ctrl->vlm_l2_base ? VLM_JIT_POOL_BASE : ctrl->jit_pool_iova;
+        if (pbase) {
+            for (uint32_t p = 1U; p <= hp; p++) {
+                uint32_t d = 0x19600000U + MVPU64_JIT_PAGE_BASE + ((p - 1U) << MVPU64_JIT_PAGE_SHIFT);
+                uint32_t s = pbase + (p << MVPU64_JIT_PAGE_SHIFT);
+                mvpu_simd_copy256(d, s);
+                mvpu_simd_copy256(d + 256U, s + 256U);
+                itags[p - 1U] = p;
+            }
+            __asm__ volatile("fence.i" ::: "memory");
+        }
+    }
+#elif defined(HOST_JIT_SIM)
+    mvpu_jit_sim_preload_hot(hid, &g_host_jit, g_host_imem_tags[hid],
+        v.jit_enable ? ctrl->jit_hot_pages : 0U);
 #endif
 
     uint32_t copy_words = v.smp_guest ? (uint32_t)(sizeof(struct mvpu_rv64_cpu) / 4U) :
@@ -1491,6 +1555,7 @@ void mvpu_vm_main(uint32_t ctrl_iova)
         v.exit_code == MVPU64_EXIT_POWEROFF ||
         v.exit_code == MVPU64_EXIT_REBOOT ||
         v.exit_code == MVPU64_EXIT_WFI ||
+        (ctrl->vlm_l2_flags & 32U) ||
         !ctrl->pad0 ||
         (v.vlm_locks && v.vlm_locks->dma_flush_req == ctrl->pad0));
 
@@ -1576,7 +1641,7 @@ void mvpu_vm_main(uint32_t ctrl_iova)
             v.exit_code == MVPU64_EXIT_REBOOT) {
             l2_flush_all(&v);
             ctrl->vlm_l2_flags &= ~2U;
-        } else if (v.exit_code == MVPU64_EXIT_VIRTIO_BLK) {
+        } else if (v.exit_code == MVPU64_EXIT_VIRTIO_BLK || (ctrl->vlm_l2_flags & 32U)) {
             l2_writeback_dirty(&v);
         }
     }

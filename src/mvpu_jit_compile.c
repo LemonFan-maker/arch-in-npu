@@ -123,9 +123,10 @@ static void jit_record_miss(struct mvpu_jit_state *js, struct emit_buf *e,
     uint32_t rc0 = (rc->n > 0 && (rc->self_loop ? rc->any_dirty[0] : rc->dirty[0])) ? (uint32_t)rc->guest[0] : 0U;
     uint32_t rc1 = (rc->n > 1 && (rc->self_loop ? rc->any_dirty[1] : rc->dirty[1])) ? (uint32_t)rc->guest[1] : 0U;
     struct mvpu_jit_miss_ent *me = &js->misses[js->nmisses++];
-    me->imem_off = (uint16_t)(e->off >> 1);
-    me->info = (uint16_t)((done & 0x3fU) | ((rc0 & 31U) << 6) | ((rc1 & 31U) << 11));
+    me->pool_off = (e->page_id << MVPU64_JIT_PAGE_SHIFT) | e->off;
     me->pc_lo = pc_lo;
+    me->info = (uint16_t)((done & 0x3fU) | ((rc0 & 31U) << 6) | ((rc1 & 31U) << 11));
+    me->pad = 0U;
 }
 
 static void emit_vl_check(struct mvpu_jit_state *js, struct emit_buf *e,
@@ -186,6 +187,8 @@ static int op_supported(const struct mvpu_jit_state *js, int is_user, uint32_t i
         if (f3 != 2U && f3 != 3U)
             return 0;
         uint32_t f5 = ir >> 27;
+        if (!js->no_fence_nop && (f5 == 0x02U || f5 == 0x03U))
+            return 1;
         return (f5 == 0x00U || f5 == 0x01U || f5 == 0x04U || f5 == 0x08U || f5 == 0x0cU);
     }
     case 0x73U: {
@@ -329,6 +332,55 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
         uint32_t sz = (f3 == 3U) ? 8U : 4U;
         uint32_t f5 = ir >> 27;
         jit_e_load_x64(e, rc, (int)rs1, R_T0, R_T1);
+        if (f5 == 0x02U) { // lr
+            emit_vl_check(js, e, rc, MVPU64_JIT_VL_DR_ADDR, sz, cur_pc, done_so_far);
+            vm->mode = 1;
+            vm->base_reg = (int)rs1;
+            vm->base_imm = 0;
+            vm->aligned_sz = sz;
+            jit_e_sw(e, R_S0, R_T0, 0x270);
+            jit_e_sw(e, R_S0, R_T1, 0x274);
+            jit_e_addi(e, R_A0, R_ZERO, 1);
+            jit_e_sw(e, R_S0, R_A0, 0x284);
+            if (rd) {
+                jit_e_lw(e, R_A0, R_A5, 0);
+                if (sz == 4U) jit_e_srai(e, R_A1, R_A0, 31U);
+                else jit_e_lw(e, R_A1, R_A5, 4);
+                jit_e_store_x64(e, rc, (int)rd, R_A0, R_A1);
+                hi_k[rd] = (sz == 4U) ? HI_S : 0U;
+                if ((int)rd == vm->base_reg) vm->mode = 0;
+            }
+            return 0;
+        }
+        if (f5 == 0x03U) { // sc
+            jit_e_lw(e, R_A0, R_S0, 0x284);
+            uint32_t b_f1 = jit_e_br_ph(e);
+            jit_e_lw(e, R_A0, R_S0, 0x270);
+            uint32_t b_f2 = jit_e_br_ph(e);
+            jit_e_lw(e, R_A0, R_S0, 0x274);
+            uint32_t b_f3 = jit_e_br_ph(e);
+            emit_vl_check(js, e, rc, MVPU64_JIT_VL_DW_ADDR, sz, cur_pc, done_so_far);
+            vm->mode = 0;
+            jit_e_load_x64(e, rc, (int)rs2, R_A0, R_A1);
+            jit_e_sw(e, R_A5, R_A0, 0);
+            if (sz == 8U) jit_e_sw(e, R_A5, R_A1, 4);
+            jit_e_sw(e, R_S0, R_ZERO, 0x284);
+            jit_e_mv(e, R_A0, R_ZERO);
+            uint32_t j_done = jit_e_br_ph(e);
+            uint32_t sc_fail = e->off;
+            jit_patch_b(e, b_f1, 0, R_A0, R_ZERO, sc_fail);
+            jit_patch_b(e, b_f2, 1, R_A0, R_T0, sc_fail);
+            jit_patch_b(e, b_f3, 1, R_A0, R_T1, sc_fail);
+            jit_e_sw(e, R_S0, R_ZERO, 0x284);
+            jit_e_addi(e, R_A0, R_ZERO, 1);
+            jit_patch_j(e, j_done, e->off);
+            if (rd) {
+                jit_e_store_x64(e, rc, (int)rd, R_A0, R_ZERO);
+                hi_k[rd] = HI_Z | HI_S;
+                if ((int)rd == vm->base_reg) vm->mode = 0;
+            }
+            return 0;
+        }
         emit_vl_check(js, e, rc, MVPU64_JIT_VL_DW_ADDR, sz, cur_pc, done_so_far);
         vm->mode = 2;
         vm->base_reg = (int)rs1;
@@ -980,7 +1032,7 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
 }
 
 static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
-    uint32_t ram_size, uint32_t pc_lo, int depth)
+    uint32_t ram_size, uint32_t pc_lo, int want_hot, int force_slot)
 {
     int is_user = (pc_lo < 0x80000000U);
     if (pc_lo & 1U)
@@ -996,12 +1048,21 @@ static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
                 return -1;
         }
     }
-    if (js->blocks >= MVPU64_JIT_MAX_BLOCKS)
-        return -1;
-    uint32_t slot = jit_slot_idx(pc_lo);
-    if (js->table[slot].pc_lo == pc_lo && js->table[slot].entry)
-        return 0;
-    if (js->table[slot].entry)
+    int promoting = 0;
+    uint32_t slot;
+    if (force_slot >= 0) {
+        slot = (uint32_t)force_slot;
+        if (js->table[slot].pc_lo == pc_lo && js->table[slot].entry)
+            promoting = 1;
+    } else {
+        if (jit_table_find(js, pc_lo) >= 0)
+            return 0;
+        uint32_t base = jit_set_base(pc_lo);
+        if (!js->table[base].entry) slot = base;
+        else if (!js->table[base + 1U].entry) slot = base + 1U;
+        else return -1;
+    }
+    if (!promoting && !js->table[slot].entry && js->blocks >= MVPU64_JIT_MAX_BLOCKS)
         return -1;
 
     uint32_t irs[MVPU64_JIT_MAX_OPS], ilens[MVPU64_JIT_MAX_OPS], pcs[MVPU64_JIT_MAX_OPS];
@@ -1072,7 +1133,7 @@ static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
                 rc.self_loop = 1;
         }
     }
-    if (depth == 0 && !rc.self_loop && nops < 2U)
+    if (!rc.self_loop && nops < 2U)
         return -1;
     uint32_t min_use = rc.self_loop ? 1U : 2U;
     for (int k = 0; k < MAX_RCACHE; k++) {
@@ -1095,84 +1156,187 @@ static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
         uses[best] = 0U;
     }
 
-    uint32_t start_off = (js->code_len + 3U) & ~3U;
-    if (start_off + 128U > MVPU64_JIT_SIZE)
-        return -2;
-    uint32_t cap = start_off + 3600U;
-    if (cap > MVPU64_JIT_SIZE)
-        cap = MVPU64_JIT_SIZE;
-    struct emit_buf eb = { js->code, start_off, cap, 0 };
+    int use_hot = want_hot && (js->cur_hot_page <= MVPU64_JIT_HOT_SLOTS);
+    uint32_t page, start_off;
+    if (use_hot) {
+        page = js->cur_hot_page;
+        start_off = (js->cur_hot_off + 3U) & ~3U;
+        if (start_off + 96U > MVPU64_JIT_PAGE_SIZE) {
+            page++;
+            start_off = 0U;
+        }
+        if (page > MVPU64_JIT_HOT_SLOTS) {
+            use_hot = 0;
+            if (promoting)
+                return 0;
+        }
+    }
+    if (!use_hot) {
+        page = js->cur_warm_page;
+        start_off = (js->cur_warm_off + 3U) & ~3U;
+        if (start_off + 96U > MVPU64_JIT_PAGE_SIZE) {
+            page++;
+            start_off = 0U;
+        }
+        if (page >= MVPU64_JIT_MAX_PAGES)
+            return -2;
+    }
+
     uint32_t saved_npatches = js->npatches;
     uint32_t saved_nmisses = js->nmisses;
-    js->last_ret_pc = 0U;
+    struct emit_buf eb;
+    int attempt;
+    for (attempt = 0; attempt < 5; attempt++) {
+        if (page >= MVPU64_JIT_MAX_PAGES)
+            return -2;
+        uint32_t imem_base = jit_page_imem_base(page);
+        eb.base = js->pool + (page << MVPU64_JIT_PAGE_SHIFT);
+        eb.off = start_off;
+        eb.cap = MVPU64_JIT_PAGE_SIZE;
+        eb.imem_base = imem_base;
+        eb.page_id = page;
+        eb.overflow = 0;
+        js->npatches = saved_npatches;
+        js->nmisses = saved_nmisses;
+        js->last_ret_pc = 0U;
 
-    for (int i = 0; i < rc.n; i++) {
-        int g = rc.guest[i];
-        if (rc.self_loop || rbw[g]) {
-            jit_e_lw(&eb, g_rc_lo[i], R_S0, g * 8);
-            jit_e_lw(&eb, g_rc_hi[i], R_S0, g * 8 + 4);
+        struct rcache rc_try = rc;
+        for (int i = 0; i < rc_try.n; i++) {
+            int g = rc_try.guest[i];
+            if (rc_try.self_loop || rbw[g]) {
+                jit_e_lw(&eb, g_rc_lo[i], R_S0, g * 8);
+                jit_e_lw(&eb, g_rc_hi[i], R_S0, g * 8 + 4);
+            }
         }
-    }
-    uint32_t loop_off = eb.off;
+        uint32_t loop_off = eb.off;
 
-    struct vl_memo vm = { 0, -1, 0, 0U };
-    uint8_t hi_k[32];
-    memset(hi_k, 0, sizeof(hi_k));
-    hi_k[0] = HI_Z | HI_S;
-    struct side_exit sides[4];
-    int nsides = 0;
+        struct vl_memo vm = { 0, -1, 0, 0U };
+        uint8_t hi_k[32];
+        memset(hi_k, 0, sizeof(hi_k));
+        hi_k[0] = HI_Z | HI_S;
+        struct side_exit sides[4];
+        int nsides = 0;
+        int bad_op = 0;
 
-    for (uint32_t i = 0; i < nops; i++) {
-        int is_term = 0;
-        if (emit_one_op(js, &eb, &rc, &vm, hi_k, sides, &nsides, (int)is_side[i],
-            pc_lo, loop_off, pcs[i], irs[i], ilens[i], i, &is_term) < 0 || eb.overflow) {
+        for (uint32_t i = 0; i < nops; i++) {
+            int is_term = 0;
+            if (emit_one_op(js, &eb, &rc_try, &vm, hi_k, sides, &nsides, (int)is_side[i],
+                pc_lo, loop_off, pcs[i], irs[i], ilens[i], i, &is_term) < 0) {
+                bad_op = 1;
+                break;
+            }
+            if (eb.overflow)
+                break;
+        }
+        if (bad_op) {
             js->npatches = saved_npatches;
             js->nmisses = saved_nmisses;
-            return (eb.overflow && (cap == MVPU64_JIT_SIZE || js->nmisses >= MVPU64_JIT_MAX_MISSES)) ? -2 : -1;
+            return -1;
         }
-    }
-    if (!ended_term)
-        jit_e_chain_const(js, &eb, &rc, 0, is_user, pc_lo, cur_pc, nops);
-
-    for (int i = 0; i < nsides; i++) {
-        jit_patch_b(&eb, sides[i].br_at, sides[i].f3, R_T0, R_ZERO, eb.off);
-        jit_e_flush_rc_mask(&eb, &rc, sides[i].dirty_mask);
-        jit_e_addi(&eb, R_S5, R_S5, (int32_t)sides[i].done);
-        jit_e_addi(&eb, R_S4, R_S4, -(int32_t)sides[i].done);
-        jit_e_chain_edge(js, &eb, is_user, pc_lo, sides[i].tgt_pc);
+        if (!eb.overflow && !ended_term)
+            jit_e_chain_const(js, &eb, &rc_try, 0, is_user, pc_lo, cur_pc, nops);
+        for (int i = 0; !eb.overflow && i < nsides; i++) {
+            jit_patch_b(&eb, sides[i].br_at, sides[i].f3, R_T0, R_ZERO, eb.off);
+            jit_e_flush_rc_mask(&eb, &rc_try, sides[i].dirty_mask);
+            jit_e_addi(&eb, R_S5, R_S5, (int32_t)sides[i].done);
+            jit_e_addi(&eb, R_S4, R_S4, -(int32_t)sides[i].done);
+            jit_e_chain_edge(js, &eb, is_user, pc_lo, sides[i].tgt_pc);
+        }
+        if (!eb.overflow)
+            break;
+        js->npatches = saved_npatches;
+        js->nmisses = saved_nmisses;
+        if (js->nmisses >= MVPU64_JIT_MAX_MISSES)
+            return -2;
+        if (start_off > 0U) {
+            page++;
+            start_off = 0U;
+            if (use_hot && page > MVPU64_JIT_HOT_SLOTS) {
+                if (promoting)
+                    return 0;
+                use_hot = 0;
+                page = js->cur_warm_page;
+                start_off = (js->cur_warm_off + 3U) & ~3U;
+                if (start_off + 96U > MVPU64_JIT_PAGE_SIZE) {
+                    page++;
+                    start_off = 0U;
+                }
+            }
+            continue;
+        }
+        if (nops > 6U) {
+            nops >>= 1;
+            ended_term = 0;
+            cur_pc = pcs[nops];
+            rc.self_loop = 0;
+            continue;
+        }
+        return -1;
     }
     if (eb.overflow) {
         js->npatches = saved_npatches;
         js->nmisses = saved_nmisses;
-        return (cap == MVPU64_JIT_SIZE || js->nmisses >= MVPU64_JIT_MAX_MISSES) ? -2 : -1;
+        return -1;
     }
 
-    js->code_len = eb.off;
-    js->table[slot].pc_lo = pc_lo;
-    js->table[slot].entry = MVPU64_JIT_BASE + start_off;
-    if (is_user) {
-        uint32_t blen = cur_pc - pc_lo;
-        js->user_fp[slot] = jit_hash_ram_bytes(ram, pc_lo, blen);
-        js->user_len[slot] = (uint16_t)blen;
-        js->user_blocks++;
+    if (use_hot) {
+        js->cur_hot_page = page;
+        js->cur_hot_off = eb.off;
+        if (page > js->hot_pages)
+            js->hot_pages = page;
+    } else {
+        js->cur_warm_page = page;
+        js->cur_warm_off = eb.off;
     }
-    js->blocks++;
-    struct emit_buf pb = { js->code, 0, MVPU64_JIT_SIZE, 0 };
+    js->code_len += eb.off - start_off;
+    jit_mark_page_dirty(js, page);
+    if (js->nmisses > saved_nmisses)
+        js->misses_dirty = 1U;
+    uint32_t imem_entry = jit_page_imem_base(page) + start_off;
+    uint32_t packed = (page << 17) | imem_entry;
+    int was_empty = (js->table[slot].entry == 0U);
+    js->table[slot].pc_lo = pc_lo;
+    js->table[slot].entry = packed;
+    if (!promoting) {
+        uint32_t blen = cur_pc - pc_lo;
+        uint32_t bofs = is_user ? pc_lo : ((pc_lo - 0x80000000U) + 0x200000U);
+        js->user_fp[slot] = jit_hash_ram_bytes(ram, bofs, blen);
+        js->user_len[slot] = (uint16_t)blen;
+        if (is_user && was_empty)
+            js->user_blocks++;
+        if (was_empty) js->blocks++;
+    }
     for (uint32_t i = 0; i < js->npatches; i++) {
         if (js->patches[i].tgt_pc == pc_lo) {
-            jit_patch_j(&pb, js->patches[i].site_off, start_off);
+            uint32_t pp = js->patches[i].page_id;
+            struct emit_buf pb = {
+                js->pool + (pp << MVPU64_JIT_PAGE_SHIFT),
+                js->patches[i].site_off, MVPU64_JIT_PAGE_SIZE,
+                jit_page_imem_base(pp), pp, 0
+            };
+            if (page <= MVPU64_JIT_HOT_SLOTS || pp == page) {
+                jit_patch_j_imem(&pb, js->patches[i].site_off, imem_entry);
+            } else {
+                jit_e_li32_fixed(&pb, R_A2, packed);
+                jit_emit_jal_off(&pb, R_ZERO, MVPU64_JIT_DISPATCH_OFF);
+            }
+            jit_mark_page_dirty(js, pp);
             js->patches[i].tgt_pc = 0U;
         }
     }
     js->dirty = 1U;
-    (void)depth;
-    (void)saved_npatches;
     return 1;
+}
+
+int mvpu_jit_compile_zone(struct mvpu_jit_state *js, const uint8_t *ram,
+    uint32_t ram_size, uint32_t pc_lo, int want_hot, int force_slot)
+{
+    return compile_block_depth(js, ram, ram_size, pc_lo, want_hot, force_slot);
 }
 
 int mvpu_jit_compile_block(struct mvpu_jit_state *js, const uint8_t *ram,
     uint32_t ram_size, uint32_t pc_lo)
 {
-    return compile_block_depth(js, ram, ram_size, pc_lo, 0);
+    return compile_block_depth(js, ram, ram_size, pc_lo, 0, -1);
 }
 

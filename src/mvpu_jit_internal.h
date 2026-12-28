@@ -3,9 +3,30 @@
 
 #include "mvpu_jit.h"
 
-static inline uint32_t jit_slot_idx(uint32_t pc_lo)
+static inline uint32_t jit_set_base(uint32_t pc_lo)
 {
-    return ((pc_lo >> 1) ^ (pc_lo >> 13)) & MVPU64_JIT_SLOT_MASK;
+    return (((pc_lo >> 1) ^ (pc_lo >> 12)) & MVPU64_JIT_SET_MASK) << 1;
+}
+
+static inline int jit_table_find(const struct mvpu_jit_state *js, uint32_t pc_lo)
+{
+    uint32_t b = jit_set_base(pc_lo);
+    if (js->table[b].pc_lo == pc_lo && js->table[b].entry)
+        return (int)b;
+    if (js->table[b + 1U].pc_lo == pc_lo && js->table[b + 1U].entry)
+        return (int)(b + 1U);
+    return -1;
+}
+
+static inline void jit_mark_page_dirty(struct mvpu_jit_state *js, uint32_t page)
+{
+    if (page <= MVPU64_JIT_HOT_SLOTS) {
+        if (page < js->hot_dirty_lo) js->hot_dirty_lo = page;
+        if (page + 1U > js->hot_dirty_hi) js->hot_dirty_hi = page + 1U;
+    } else {
+        if (page < js->warm_dirty_lo) js->warm_dirty_lo = page;
+        if (page + 1U > js->warm_dirty_hi) js->warm_dirty_hi = page + 1U;
+    }
 }
 
 #define R_ZERO 0
@@ -73,13 +94,25 @@ struct emit_buf {
     uint8_t *base;
     uint32_t off;
     uint32_t cap;
+    uint32_t imem_base;
+    uint32_t page_id;
     int overflow;
 };
+
+static inline uint32_t jit_page_imem_base(uint32_t page_id)
+{
+    uint32_t slot = (page_id <= MVPU64_JIT_HOT_SLOTS) ? (page_id - 1U) :
+        (MVPU64_JIT_HOT_SLOTS + ((page_id - 1U - MVPU64_JIT_HOT_SLOTS) & (MVPU64_JIT_WARM_SLOTS - 1U)));
+    return MVPU64_JIT_PAGE_BASE + (slot << MVPU64_JIT_PAGE_SHIFT);
+}
 
 void jit_emit16(struct emit_buf *e, uint16_t h);
 void jit_emit32(struct emit_buf *e, uint32_t w);
 void jit_emit_jal_off(struct emit_buf *e, int rd, uint32_t target);
+void jit_emit_j_imem(struct emit_buf *e, uint32_t target_imem);
+void jit_e_li32_fixed(struct emit_buf *e, int rd, uint32_t val);
 void jit_patch_j(struct emit_buf *e, uint32_t at, uint32_t target);
+void jit_patch_j_imem(struct emit_buf *e, uint32_t at, uint32_t target_imem);
 void jit_patch_cj(struct emit_buf *e, uint32_t at, uint32_t target);
 void jit_patch_b(struct emit_buf *e, uint32_t at, uint32_t f3, int rs1, int rs2, uint32_t target);
 uint32_t jit_e_cj_ph(struct emit_buf *e);

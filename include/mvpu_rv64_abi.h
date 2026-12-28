@@ -158,6 +158,7 @@ struct mvpu_smp_vlm_locks {
     volatile uint32_t m_bm[MVPU64_MAX_HARTS][MVPU64_MBM_WORDS];
     volatile uint32_t inv_head[MVPU64_MAX_HARTS];
     volatile uint32_t inv_ring[MVPU64_MAX_HARTS][MVPU64_INV_RING_SIZE];
+    volatile uint32_t jit_vlm_gen;
     uint16_t pl2_dirty_slots[MVPU64_MAX_HARTS][MVPU64_PL2_DIRTY_MAX];
 };
 
@@ -181,6 +182,7 @@ struct mvpu_smp_shared {
     volatile uint32_t m_bm[MVPU64_MAX_HARTS][MVPU64_MBM_WORDS];
     volatile uint32_t inv_head[MVPU64_MAX_HARTS];
     volatile uint32_t inv_ring[MVPU64_MAX_HARTS][MVPU64_INV_RING_SIZE];
+    volatile uint32_t jit_vlm_gen;
     uint16_t pl2_dirty_slots[MVPU64_MAX_HARTS][MVPU64_PL2_DIRTY_MAX];
     volatile uint32_t hsm_state[MVPU64_MAX_HARTS];
     volatile uint64_t timer_us;
@@ -192,22 +194,35 @@ struct mvpu_smp_shared {
 };
 
 #define MVPU64_JIT_BASE 0x0000ea00U
-#define MVPU64_JIT_SIZE 0x00011580U
+#define MVPU64_JIT_DISPATCH_OFF 0x340U
+#define MVPU64_JIT_RESIDENT_SIZE 0x00000600U
+#define MVPU64_JIT_PAGE_BASE 0x0000f000U
+#define MVPU64_JIT_PAGE_SHIFT 9U
+#define MVPU64_JIT_PAGE_SIZE (1U << MVPU64_JIT_PAGE_SHIFT)
+#define MVPU64_JIT_IMEM_SLOTS 128U
+#define MVPU64_JIT_HOT_SLOTS 64U
+#define MVPU64_JIT_WARM_SLOTS (MVPU64_JIT_IMEM_SLOTS - MVPU64_JIT_HOT_SLOTS)
+#define MVPU64_JIT_MAX_PAGES 2048U
+#define MVPU64_JIT_POOL_SIZE (MVPU64_JIT_MAX_PAGES * MVPU64_JIT_PAGE_SIZE)
+#define MVPU64_JIT_SIZE MVPU64_JIT_POOL_SIZE
 #define MVPU64_JIT_SLOTS 4096U
 #define MVPU64_JIT_SLOT_MASK (MVPU64_JIT_SLOTS - 1U)
+#define MVPU64_JIT_SETS (MVPU64_JIT_SLOTS >> 1)
+#define MVPU64_JIT_SET_MASK (MVPU64_JIT_SETS - 1U)
 #define MVPU64_JIT_HOT_N 256U
-#define MVPU64_JIT_MAX_MISSES 4096U
+#define MVPU64_JIT_MAX_MISSES 16384U
 #define MVPU64_DMA_INV_MAX 128U
 
 struct mvpu_jit_slot {
     uint32_t pc_lo;
-    uint32_t entry;
+    uint32_t entry; // [16:0]=imem_entry [31:17]=page_id
 };
 
 struct mvpu_jit_miss_ent {
-    uint16_t imem_off;
-    uint16_t info; // [5:0]=done [10:6]=rc0 [15:11]=rc1
+    uint32_t pool_off;
     uint32_t pc_lo;
+    uint16_t info; // [5:0]=done [10:6]=rc0 [15:11]=rc1
+    uint16_t pad;
 };
 
 struct mvpu_rv64_ctrl {
@@ -235,6 +250,11 @@ struct mvpu_rv64_ctrl {
     uint32_t jit_text_hi;
     uint32_t jit_miss_iova;
     uint32_t jit_miss_n;
+    uint32_t jit_pool_iova;
+    uint32_t jit_sync_lo;
+    uint32_t jit_sync_hi;
+    uint32_t jit_gen;
+    uint32_t jit_hot_pages;
     uint32_t memset_pc;
     uint32_t memcpy_pc;
     uint32_t strlen_pc;
