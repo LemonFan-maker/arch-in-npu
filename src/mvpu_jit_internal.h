@@ -11,6 +11,8 @@ static inline uint32_t jit_slot_idx(uint32_t pc_lo)
 #define R_ZERO 0
 #define R_RA 1
 #define R_SP 2
+#define R_GP 3
+#define R_TP 4
 #define R_T0 5
 #define R_T1 6
 #define R_T2 7
@@ -67,13 +69,6 @@ struct vl_memo {
     uint32_t aligned_sz;
 };
 
-struct miss_fixup {
-    uint32_t brs[8];
-    int n;
-    uint32_t pc_lo;
-    uint32_t done;
-};
-
 struct emit_buf {
     uint8_t *base;
     uint32_t off;
@@ -118,6 +113,8 @@ void jit_e_sb(struct emit_buf *e, int rs1, int rs2, int32_t imm);
 void jit_e_sh(struct emit_buf *e, int rs1, int rs2, int32_t imm);
 void jit_e_sw(struct emit_buf *e, int rs1, int rs2, int32_t imm);
 void jit_e_jalr(struct emit_buf *e, int rd, int rs1, int32_t imm);
+void jit_e_c_beqz6(struct emit_buf *e, int rs1);
+void jit_e_c_bnez6(struct emit_buf *e, int rs1);
 void jit_e_mv(struct emit_buf *e, int rd, int rs1);
 void jit_e_ret(struct emit_buf *e);
 void jit_e_li32(struct emit_buf *e, int rd, uint32_t val);
@@ -139,6 +136,7 @@ static inline int jit_reg_live(const struct rcache *rc, int reg, int *lo, int *h
     return 0;
 }
 void jit_e_flush_rc(struct emit_buf *e, const struct rcache *rc, int use_any);
+void jit_e_flush_rc_mask(struct emit_buf *e, const struct rcache *rc, uint8_t mask);
 void jit_e_load_x64(struct emit_buf *e, const struct rcache *rc, int reg, int lo, int hi);
 void jit_e_store_x64(struct emit_buf *e, struct rcache *rc, int reg, int lo, int hi);
 void jit_e_load_x32(struct emit_buf *e, const struct rcache *rc, int reg, int lo);

@@ -30,6 +30,45 @@ void mvpu_rv64_host_dev_lock(void) { pthread_mutex_lock(&g_host_dev_mtx); }
 void mvpu_rv64_host_dev_unlock(void) { pthread_mutex_unlock(&g_host_dev_mtx); }
 #endif
 
+#if !defined(HOST_SIM) || defined(HOST_JIT_SIM)
+COLD_FN
+static uint32_t jit_recover_miss(struct vm64_ctx *v, uint32_t miss_ra, const uint32_t *miss_rc)
+{
+#ifndef HOST_SIM
+    const struct mvpu_jit_miss_ent *tbl = (const struct mvpu_jit_miss_ent *)(uintptr_t)v->ctrl->jit_miss_iova;
+    uint32_t n = v->ctrl->jit_miss_n;
+#else
+    const struct mvpu_jit_miss_ent *tbl = g_host_jit.misses;
+    uint32_t n = g_host_jit.nmisses;
+#endif
+    uint16_t key = (uint16_t)((miss_ra - MVPU64_JIT_BASE) >> 1);
+    uint32_t lo = 0U, hi = n;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) >> 1;
+        uint16_t mo = tbl[mid].imem_off;
+        if (mo < key) lo = mid + 1U;
+        else if (mo > key) hi = mid;
+        else {
+            struct mvpu_rv64_cpu *c = SRAM_CPU(v);
+            uint16_t info = tbl[mid].info;
+            uint32_t rc0 = (info >> 6) & 31U;
+            uint32_t rc1 = (info >> 11) & 31U;
+            if (rc0)
+                c->x[rc0] = (uint64_t)miss_rc[0] | ((uint64_t)miss_rc[1] << 32);
+            if (rc1)
+                c->x[rc1] = (uint64_t)miss_rc[2] | ((uint64_t)miss_rc[3] << 32);
+            uint32_t plo = tbl[mid].pc_lo;
+            if (plo >= 0x80000000U)
+                c->pc = 0xffffffff00000000ULL | (uint64_t)plo;
+            else
+                c->pc = (c->pc & ~0xfffULL) | (uint64_t)(plo & 0xfffU);
+            return info & 0x3fU;
+        }
+    }
+    return 0U;
+}
+#endif
+
 static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_t count)
 {
     struct mvpu_rv64_cpu *c = SRAM_CPU(v);
@@ -104,6 +143,9 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
 #endif
     v->pc_slow = 0U;
     uint32_t rem = count;
+#if !defined(HOST_SIM) || defined(HOST_JIT_SIM)
+    int skip_jit_once = 0;
+#endif
 #ifndef HOST_SIM
     uint32_t *fctx = (uint32_t *)(uintptr_t)SRAM_JIT_CTX;
     fctx[0] = v->fmem_min;
@@ -115,7 +157,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
     fctx[17] = v->cache_set_mask;
 #endif
     for (; rem > 0U; rem--) {
-        if ((rem & 511U) == 0U && v->smp_mode) {
+        if ((rem & 1023U) == 0U && v->smp_mode) {
             int ps = smp_periodic_sync(v, rem);
             if (ps == 2)
                 goto out;
@@ -141,8 +183,8 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                     if (v->vlm_locks && v->vlm_locks->wb_req[v->hart_id])
                         smp_wb_service_req(v);
                     smp_pub_flush(v);
-                    uint32_t to_sync = rem & 511U;
-                    if (to_sync == 0U) to_sync = 512U;
+                    uint32_t to_sync = rem & 1023U;
+                    if (to_sync == 0U) to_sync = 1024U;
                     if (frem > to_sync) frem = to_sync;
                 }
                 c->pc = pc;
@@ -155,11 +197,17 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                 fctx[9] = 0U;
                 fctx[15] = v->tlb_gen;
                 fctx[18] = v->dc_gen;
+                fctx[21] = (v->smp_mode && v->vlm_locks) ? (uint32_t)(uintptr_t)&v->vlm_locks->wb_req[v->hart_id] : 0U;
+                fctx[22] = (v->smp_mode && v->vlm_locks) ? (uint32_t)(uintptr_t)&v->vlm_locks->inv_head[v->hart_id ^ 1U] : 0U;
+                fctx[23] = v->peer_inv_tail;
+                fctx[24] = v->ctrl->rfence_gen;
+                fctx[25] = (v->smp_mode && v->vlm_locks) ? (uint32_t)(uintptr_t)&v->vlm_locks->rfence_gen : 0U;
                 uint32_t fraw = mvpu_fast_interp(vl_gen, frem, l0_pc_ptr,
                     l0_pc_lo, l0_pc_hi, v->jit_enable);
                 v->jit_hot_idx = fctx[7];
-                if (fctx[8]) {
-                    v->jit_hits += fctx[8];
+                uint32_t f_jhits = fctx[8];
+                if (f_jhits) {
+                    v->jit_hits += f_jhits;
                     v->jit_instrs += fctx[9];
                     v->pc_slow += fctx[9];
                 }
@@ -169,6 +217,8 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                 }
                 uint32_t fjit = fraw >> 31;
                 uint32_t fdone = fraw & 0x7fffffffU;
+                uint32_t f_miss_ra = fctx[36];
+                uint32_t f_miss_rc[4] = { fctx[32], fctx[33], fctx[34], fctx[35] };
                 if (fdone) {
                     l0_pc_lo = fctx[4];
                     l0_pc_hi = fctx[5];
@@ -176,6 +226,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                 }
 #else
                 uint32_t dj_hits = 0U, dj_instrs = 0U, fl1_hits = 0U;
+                uint32_t f_miss[5] = { 0U, 0U, 0U, 0U, 0U };
                 uint32_t fraw = mvpu_fast_sim_exec(&g_host_jit, c, v->vl_dr, v->vl_dw, v->vl_pc,
                     (uint32_t)sizeof(struct vl_entry), (uint32_t)offsetof(struct vl_entry, ptr),
                     v->cdata, CACHE_NUM_SETS * 2U * CACHE_LINE_SIZE,
@@ -185,7 +236,9 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                     g_host_jit_hot[v->hart_id], &v->jit_hot_idx, &dj_hits, &dj_instrs,
                     v->tlb, v->tags, v->lru, v->rev_dr, v->rev_dw, v->rev_pc,
                     v->smp_dc_tags, v->smp_dc_rev, v->smp_dc_rev_dw, v->smp_dc_lru,
-                    v->tlb_gen, v->ram_size, v->cache_set_mask, v->dc_gen, &fl1_hits);
+                    v->tlb_gen, v->ram_size, v->cache_set_mask, v->dc_gen, &fl1_hits, f_miss,
+                    v->smp_mode ? (void *)v->vlm_locks : NULL, v->hart_id, v->peer_inv_tail, v->ctrl->rfence_gen);
+                uint32_t f_jhits = dj_hits;
                 if (dj_hits) {
                     v->jit_hits += dj_hits;
                     v->jit_instrs += dj_instrs;
@@ -197,7 +250,30 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                 }
                 uint32_t fjit = fraw >> 31;
                 uint32_t fdone = fraw & 0x7fffffffU;
+                uint32_t f_miss_ra = f_miss[4];
+                uint32_t *f_miss_rc = f_miss;
 #endif
+                if (f_miss_ra) {
+                    uint32_t mdone = jit_recover_miss(v, f_miss_ra, f_miss_rc);
+                    if (mdone) {
+                        if (!f_jhits) v->jit_hits++;
+                        v->jit_instrs += mdone;
+                        v->pc_slow += mdone;
+                        fdone += mdone;
+                    }
+                    pc = c->pc;
+                    l0_pc_hi = 0x0000deadU;
+                    l0_clear_all(v);
+                    CLEAR_L0_SP();
+                    if (fdone >= rem) {
+                        rem = 0U;
+                        goto out;
+                    }
+                    rem -= fdone;
+                    skip_jit_once = 1;
+                    rem++;
+                    continue;
+                }
                 if (fdone) {
                     v->l0_pc_base = ((uint64_t)l0_pc_hi << 32) | l0_pc_lo;
                     v->l0_pc_ptr = l0_pc_ptr;
@@ -212,7 +288,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                         continue;
                     }
                     pco = (uint32_t)pc - l0_pc_lo;
-                    if ((v->smp_mode && (rem & 511U) == 0U) ||
+                    if ((v->smp_mode && (rem & 1023U) == 0U) ||
                         pco > 0xfcU || (uint32_t)(pc >> 32) != l0_pc_hi) {
                         rem++;
                         continue;
@@ -268,7 +344,9 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                 }
             }
 #if !defined(HOST_SIM) || defined(HOST_JIT_SIM)
-            if (v->jit_enable && rem >= 48U && v->use_cache) {
+            if (skip_jit_once) {
+                skip_jit_once = 0;
+            } else if (v->jit_enable && rem >= 48U && v->use_cache) {
                 uint32_t jkey = 0U;
                 if ((uint32_t)(pc >> 32) == 0xffffffffU && v->smode_fast) {
                     uint32_t plo = (uint32_t)pc;
@@ -299,17 +377,27 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                                 smp_wb_service_req(v);
                             smp_pub_flush(v);
                             smp_amo_release(v);
-                            if (jrem > 512U) jrem = 512U;
+                            if (jrem > 1024U) jrem = 1024U;
                         }
 #ifndef HOST_SIM
+                        fctx[36] = 0U;
                         uint32_t ran = mvpu_jit_tramp(v->vl_cur_gen, jrem, js->entry);
+                        uint32_t j_miss_ra = fctx[36];
+                        uint32_t j_miss_rc[4] = { fctx[32], fctx[33], fctx[34], fctx[35] };
 #else
+                        uint32_t j_miss[5] = { 0U, 0U, 0U, 0U, 0U };
                         uint32_t ran = mvpu_jit_sim_exec(&g_host_jit, c, v->vl_dr, v->vl_dw, v->vl_pc,
                             (uint32_t)sizeof(struct vl_entry), (uint32_t)offsetof(struct vl_entry, ptr),
                             v->cdata, CACHE_NUM_SETS * 2U * CACHE_LINE_SIZE,
                             v->smp_dc_data, SMP_DC_LINES * CACHE_LINE_SIZE,
-                            v->smp_mode, v->vl_cur_gen, jrem, js->entry);
+                            v->smp_mode, v->vl_cur_gen, jrem, js->entry, j_miss);
+                        uint32_t j_miss_ra = j_miss[4];
+                        uint32_t *j_miss_rc = j_miss;
 #endif
+                        if (j_miss_ra) {
+                            ran += jit_recover_miss(v, j_miss_ra, j_miss_rc);
+                            skip_jit_once = 1;
+                        }
                         if (ran) {
                             v->jit_hits++;
                             v->jit_instrs += ran;
@@ -337,6 +425,10 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                             rem++;
                             continue;
                         }
+                        if (j_miss_ra) {
+                            pc = c->pc;
+                            skip_jit_once = 0;
+                        }
                     } else if ((v->jit_sample_cnt++ & 7U) == 0U && v->jit_hot_idx < MVPU64_JIT_HOT_N) {
 #ifndef HOST_SIM
                         uint32_t *hbuf = (uint32_t *)(uintptr_t)SRAM_JIT_HOT_CNT;
@@ -348,6 +440,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                 }
             }
 #endif
+#ifdef HOST_SIM
             uint32_t pc_off = (uint32_t)pc & 0xffU;
             if (v->use_cache && pc_off <= 0xfcU && ((pc_off & 1U) == 0U)) {
                 uint32_t pvidx = ((uint32_t)pc >> 8) & VL_MASK;
@@ -372,25 +465,22 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                     goto decoded_ir;
                 }
             }
+#endif
             uint32_t fir = 0U, filen = 4U;
             v->pc_slow++;
             int ferr = fetch_inst_slow(v, pc, &fir, &filen);
-            l0_pc_lo = (uint32_t)v->l0_pc_base;
-            l0_pc_hi = (uint32_t)(v->l0_pc_base >> 32);
-            l0_pc_ptr = v->l0_pc_ptr;
-            vl_gen = v->vl_cur_gen;
-            CLEAR_L0_SP();
             if (ferr) {
                 uint64_t tval = (ferr & 0x100) ? (pc + 2ULL) : pc;
                 c->pc = pc;
                 raise_s_trap(v, (uint64_t)(ferr & 0xff), tval);
                 pc = c->pc;
-                l0_pc_lo = (uint32_t)v->l0_pc_base;
-                l0_pc_hi = (uint32_t)(v->l0_pc_base >> 32);
-                l0_pc_ptr = v->l0_pc_ptr;
-                vl_gen = v->vl_cur_gen;
-                continue;
+                goto sync_cont;
             }
+            l0_pc_lo = (uint32_t)v->l0_pc_base;
+            l0_pc_hi = (uint32_t)(v->l0_pc_base >> 32);
+            l0_pc_ptr = v->l0_pc_ptr;
+            vl_gen = v->vl_cur_gen;
+            CLEAR_L0_SP();
 #if !defined(HOST_SIM) || defined(HOST_JIT_SIM)
             if (c->priv == 0U && v->jit_enable && (v->jit_sample_cnt++ & 7U) == 0U &&
                 v->jit_hot_idx < MVPU64_JIT_HOT_N) {
@@ -410,7 +500,9 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
             ir = fir;
             ilen = filen;
         }
+#ifdef HOST_SIM
     decoded_ir:;
+#endif
 
         uint64_t mem_va;
         uint64_t mem_val;
@@ -722,6 +814,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
 #endif
         {
             uint64_t val;
+#ifdef HOST_SIM
             uint32_t loff = (uint32_t)mem_va & 0xffU;
             uint32_t vidx = ((uint32_t)mem_va >> 8) & VL_MASK;
             __asm__("" : "+r"(vidx));
@@ -742,24 +835,33 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                 {
                     uint64_t sval;
                     int err = vmem_read_slow(v, mem_va, mem_sz, &sval);
+                    if (err) {
+                        c->pc = pc;
+                        raise_s_trap(v, (uint64_t)err, mem_va);
+                        pc = c->pc;
+                        goto sync_cont;
+                    }
                     l0_pc_lo = (uint32_t)v->l0_pc_base;
                     l0_pc_hi = (uint32_t)(v->l0_pc_base >> 32);
                     l0_pc_ptr = v->l0_pc_ptr;
                     vl_gen = v->vl_cur_gen;
                     CLEAR_L0_SP();
-                    if (err) {
-                        c->pc = pc;
-                        raise_s_trap(v, (uint64_t)err, mem_va);
-                        pc = c->pc;
-                        l0_pc_lo = (uint32_t)v->l0_pc_base;
-                        l0_pc_hi = (uint32_t)(v->l0_pc_base >> 32);
-                        l0_pc_ptr = v->l0_pc_ptr;
-                        vl_gen = v->vl_cur_gen;
-                        continue;
-                    }
                     val = sval;
                 }
             }
+#else
+            int err = vmem_read_slow(v, mem_va, mem_sz, &val);
+            if (err) {
+                c->pc = pc;
+                raise_s_trap(v, (uint64_t)err, mem_va);
+                pc = c->pc;
+                goto sync_cont;
+            }
+            l0_pc_lo = (uint32_t)v->l0_pc_base;
+            l0_pc_hi = (uint32_t)(v->l0_pc_base >> 32);
+            l0_pc_ptr = v->l0_pc_ptr;
+            vl_gen = v->vl_cur_gen;
+#endif
             if (mem_f3 == 0U) val = (uint64_t)(int64_t)(int8_t)val;
             else if (mem_f3 == 1U) val = (uint64_t)(int64_t)(int16_t)val;
             else if (mem_f3 == 2U) val = (uint64_t)(int64_t)(int32_t)val;
@@ -769,19 +871,9 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
         case 0x07U:
             if (exec_load_fp(v, ir, pc)) {
                 pc = c->pc;
-                l0_pc_lo = (uint32_t)v->l0_pc_base;
-                l0_pc_hi = (uint32_t)(v->l0_pc_base >> 32);
-                l0_pc_ptr = v->l0_pc_ptr;
-                vl_gen = v->vl_cur_gen;
-                CLEAR_L0_SP();
-                continue;
+                goto sync_cont;
             }
-            l0_pc_lo = (uint32_t)v->l0_pc_base;
-            l0_pc_hi = (uint32_t)(v->l0_pc_base >> 32);
-            l0_pc_ptr = v->l0_pc_ptr;
-            vl_gen = v->vl_cur_gen;
-            CLEAR_L0_SP();
-            break;
+            goto sync_next;
 #if defined(HOST_SIM) && !defined(HOST_JIT_SIM)
         do_sd64: {
             uint32_t soff = (uint32_t)mem_va & 0xffU;
@@ -815,6 +907,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
         do_store:
 #endif
         {
+#ifdef HOST_SIM
             uint32_t soff = (uint32_t)mem_va & 0xffU;
             uint32_t vidx = ((uint32_t)mem_va >> 8) & VL_MASK;
             __asm__("" : "+r"(vidx));
@@ -835,47 +928,44 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
 #endif
                 {
                     int err = vmem_write_slow(v, mem_va, mem_sz, mem_val);
-                    l0_pc_lo = (uint32_t)v->l0_pc_base;
-                    l0_pc_hi = (uint32_t)(v->l0_pc_base >> 32);
-                    l0_pc_ptr = v->l0_pc_ptr;
-                    vl_gen = v->vl_cur_gen;
-                    CLEAR_L0_SP();
                     if (err) {
                         c->pc = pc;
                         raise_s_trap(v, (uint64_t)err, mem_va);
                         pc = c->pc;
-                        l0_pc_lo = (uint32_t)v->l0_pc_base;
-                        l0_pc_hi = (uint32_t)(v->l0_pc_base >> 32);
-                        l0_pc_ptr = v->l0_pc_ptr;
-                        vl_gen = v->vl_cur_gen;
-                        continue;
+                        goto sync_cont;
                     }
                     if (v->exit_code != MVPU64_EXIT_BUDGET) {
                         pc += ilen;
                         rem--;
                         goto out;
                     }
+                    goto sync_next;
                 }
             }
+#else
+            int err = vmem_write_slow(v, mem_va, mem_sz, mem_val);
+            if (err) {
+                c->pc = pc;
+                raise_s_trap(v, (uint64_t)err, mem_va);
+                pc = c->pc;
+                goto sync_cont;
+            }
+            if (v->exit_code != MVPU64_EXIT_BUDGET) {
+                pc += ilen;
+                rem--;
+                goto out;
+            }
+            goto sync_next;
+#endif
             break;
         }
         }
         case 0x27U:
             if (exec_store_fp(v, ir, pc)) {
                 pc = c->pc;
-                l0_pc_lo = (uint32_t)v->l0_pc_base;
-                l0_pc_hi = (uint32_t)(v->l0_pc_base >> 32);
-                l0_pc_ptr = v->l0_pc_ptr;
-                vl_gen = v->vl_cur_gen;
-                CLEAR_L0_SP();
-                continue;
+                goto sync_cont;
             }
-            l0_pc_lo = (uint32_t)v->l0_pc_base;
-            l0_pc_hi = (uint32_t)(v->l0_pc_base >> 32);
-            l0_pc_ptr = v->l0_pc_ptr;
-            vl_gen = v->vl_cur_gen;
-            CLEAR_L0_SP();
-            break;
+            goto sync_next;
         case 0x13U: {
             uint64_t a = x[rs1];
             uint64_t imm = (uint64_t)(int64_t)((int32_t)ir >> 20);
@@ -943,36 +1033,21 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
         }
         case 0x0fU:
             handle_fence_op(v, f3);
-            if (f3 == 1U || v->smp_mode) {
-                l0_pc_lo = (uint32_t)v->l0_pc_base;
-                l0_pc_hi = (uint32_t)(v->l0_pc_base >> 32);
-                l0_pc_ptr = v->l0_pc_ptr;
-                vl_gen = v->vl_cur_gen;
-                CLEAR_L0_SP();
-            }
+            if (f3 == 1U || v->smp_mode)
+                goto sync_next;
             break;
         case 0x2fU:
             c->pc = pc;
             if (exec_amo(v, ir)) {
                 pc = c->pc;
-                l0_pc_lo = (uint32_t)v->l0_pc_base;
-                l0_pc_hi = (uint32_t)(v->l0_pc_base >> 32);
-                l0_pc_ptr = v->l0_pc_ptr;
-                vl_gen = v->vl_cur_gen;
-                CLEAR_L0_SP();
-                continue;
+                goto sync_cont;
             }
-            l0_pc_lo = (uint32_t)v->l0_pc_base;
-            l0_pc_hi = (uint32_t)(v->l0_pc_base >> 32);
-            l0_pc_ptr = v->l0_pc_ptr;
-            vl_gen = v->vl_cur_gen;
-            CLEAR_L0_SP();
             if (v->exit_code != MVPU64_EXIT_BUDGET) {
                 pc += ilen;
                 rem--;
                 goto out;
             }
-            break;
+            goto sync_next;
         case 0x43U:
         case 0x47U:
         case 0x4bU:
@@ -989,12 +1064,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                 c->pc = pc;
                 raise_s_trap(v, (uint64_t)ferr2, ir);
                 pc = c->pc;
-                l0_pc_lo = (uint32_t)v->l0_pc_base;
-                l0_pc_hi = (uint32_t)(v->l0_pc_base >> 32);
-                l0_pc_ptr = v->l0_pc_ptr;
-                vl_gen = v->vl_cur_gen;
-                CLEAR_L0_SP();
-                continue;
+                goto sync_cont;
             }
             break;
 #endif
@@ -1002,11 +1072,6 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
         case 0x73U: {
             c->pc = pc;
             int sr = exec_system(v, ir, pc + ilen, c->cycle + (count - rem) + 1ULL);
-            l0_pc_lo = (uint32_t)v->l0_pc_base;
-            l0_pc_hi = (uint32_t)(v->l0_pc_base >> 32);
-            l0_pc_ptr = v->l0_pc_ptr;
-            vl_gen = v->vl_cur_gen;
-            CLEAR_L0_SP();
             if (sr == 2) {
                 pc = c->pc;
                 rem--;
@@ -1014,15 +1079,16 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
             }
             if (sr == 1) {
                 pc = c->pc;
-                continue;
+                goto sync_cont;
             }
-            break;
+            goto sync_next;
         }
         default:
         trap_illegal:
             c->pc = pc;
             raise_s_trap(v, 2ULL, ir);
             pc = c->pc;
+        sync_cont:
             l0_pc_lo = (uint32_t)v->l0_pc_base;
             l0_pc_hi = (uint32_t)(v->l0_pc_base >> 32);
             l0_pc_ptr = v->l0_pc_ptr;
@@ -1030,6 +1096,14 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
             CLEAR_L0_SP();
             continue;
         }
+        pc += ilen;
+        continue;
+    sync_next:
+        l0_pc_lo = (uint32_t)v->l0_pc_base;
+        l0_pc_hi = (uint32_t)(v->l0_pc_base >> 32);
+        l0_pc_ptr = v->l0_pc_ptr;
+        vl_gen = v->vl_cur_gen;
+        CLEAR_L0_SP();
         pc += ilen;
     }
 
@@ -1139,25 +1213,16 @@ void mvpu_vm_main(uint32_t ctrl_iova)
         }
         smp_wb_flush_all(&v);
         if (v.vlm_locks) v.vlm_locks->npl2_dirty[hid] = 0U;
+        goto ret_zero;
+    }
+    uint32_t solo_fast = (v.smp_guest && (ctrl->vlm_l2_flags & 8U)) ? 1U : 0U;
+    if (v.smp_guest && (ctrl->vlm_l2_flags & 16U)) {
+        v.wbs = 0U;
+    ret_zero:
         ctrl->instrs_done = 0U;
         ctrl->cache_hits = 0U;
         ctrl->cache_misses = 0U;
         ctrl->cache_writebacks = v.wbs;
-        ctrl->tlb_hits = 0U;
-        ctrl->tlb_misses = 0U;
-        ctrl->jit_hits = 0U;
-        ctrl->jit_instrs = 0U;
-        ctrl->fast_mem_calls = 0U;
-        ctrl->vlm_l2_hits = 0U;
-        ctrl->vlm_l2_misses = 0U;
-        return;
-    }
-    uint32_t solo_fast = (v.smp_guest && (ctrl->vlm_l2_flags & 8U)) ? 1U : 0U;
-    if (v.smp_guest && (ctrl->vlm_l2_flags & 16U)) {
-        ctrl->instrs_done = 0U;
-        ctrl->cache_hits = 0U;
-        ctrl->cache_misses = 0U;
-        ctrl->cache_writebacks = 0U;
         ctrl->tlb_hits = 0U;
         ctrl->tlb_misses = 0U;
         ctrl->jit_hits = 0U;

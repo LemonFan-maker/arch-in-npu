@@ -130,9 +130,11 @@ int mvpu_runner_init(struct mvpu_arch_runner *mr, uint32_t ram_size,
     uint32_t einfo_sz = (uint32_t)(sizeof(struct mdw_cmd_exec_info) +
         num_harts * sizeof(struct mdw_subcmd_exec_info));
     uint32_t jtbl_bytes = MVPU64_JIT_SLOTS * (uint32_t)sizeof(struct mvpu_jit_slot);
+    uint32_t jmiss_bytes = MVPU64_JIT_MAX_MISSES * (uint32_t)sizeof(struct mvpu_jit_miss_ent);
     if (apu_buf_alloc(&mr->ctx, align_up(code_aligned, 4096), 0x100, 0x3, &mr->m_code) < 0 ||
         apu_buf_alloc(&mr->ctx, align_up(MVPU64_JIT_SIZE, 4096), 0x100, 0x3, &mr->m_jit) < 0 ||
         apu_buf_alloc(&mr->ctx, align_up(jtbl_bytes, 4096), 0x100, 0x3, &mr->m_jtbl) < 0 ||
+        apu_buf_alloc(&mr->ctx, align_up(jmiss_bytes, 4096), 0x100, 0x3, &mr->m_jmiss) < 0 ||
         apu_buf_alloc(&mr->ctx, align_up((uint32_t)sizeof(struct mvpu_smp_shared), 4096), 0x100, 0x3, &mr->m_smp) < 0 ||
         apu_buf_alloc(&mr->ctx, einfo_sz, 0, 0x3, &mr->m_exec) < 0 ||
         apu_buf_alloc(&mr->ctx, ram_size, 0x1000, 0x3, &mr->m_ram) < 0 ||
@@ -166,6 +168,7 @@ int mvpu_runner_init(struct mvpu_arch_runner *mr, uint32_t ram_size,
     mr->jit.no_fence_nop = (num_harts > 1U) ? 1U : 0U;
     memcpy(mr->m_jit.vaddr, mr->jit.code, MVPU64_JIT_SIZE);
     memset(mr->m_jtbl.vaddr, 0, align_up(jtbl_bytes, 4096));
+    memset(mr->m_jmiss.vaddr, 0, align_up(jmiss_bytes, 4096));
     mr->jit.dirty = 0U;
 
     uint32_t jit_p0 = 61440U;
@@ -302,6 +305,7 @@ int mvpu_runner_init(struct mvpu_arch_runner *mr, uint32_t ram_size,
     apu_buf_sync(&mr->m_code, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
     apu_buf_sync(&mr->m_jit, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
     apu_buf_sync(&mr->m_jtbl, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+    apu_buf_sync(&mr->m_jmiss, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
     apu_buf_sync(&mr->m_smp, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
     return 0;
 }
@@ -313,18 +317,25 @@ int mvpu_runner_step(struct mvpu_arch_runner *mr, uint32_t *out_ip_us, uint32_t 
     struct mdw_subcmd_exec_info scinfo[MVPU64_MAX_HARTS];
     int ret = 0;
 
-    for (uint32_t h = 0; h < mr->num_harts; h++)
-        apu_buf_sync(&mr->m_ctrl[h], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
-    if (mr->num_harts > 1U)
-        apu_buf_sync(&mr->m_smp, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
     if (mr->jit.dirty) {
         uint32_t jtbl_bytes = MVPU64_JIT_SLOTS * (uint32_t)sizeof(struct mvpu_jit_slot);
         memcpy(mr->m_jit.vaddr, mr->jit.code, MVPU64_JIT_SIZE);
         memcpy(mr->m_jtbl.vaddr, mr->jit.table, jtbl_bytes);
+        if (mr->jit.nmisses) {
+            memcpy(mr->m_jmiss.vaddr, mr->jit.misses,
+                mr->jit.nmisses * sizeof(struct mvpu_jit_miss_ent));
+            apu_buf_sync(&mr->m_jmiss, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+        }
         apu_buf_sync(&mr->m_jit, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
         apu_buf_sync(&mr->m_jtbl, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+        for (uint32_t h = 0; h < mr->num_harts; h++)
+            ((struct mvpu_rv64_ctrl *)mr->m_ctrl[h].vaddr)->jit_miss_n = mr->jit.nmisses;
         mr->jit.dirty = 0U;
     }
+    for (uint32_t h = 0; h < mr->num_harts; h++)
+        apu_buf_sync(&mr->m_ctrl[h], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+    if (mr->num_harts > 1U)
+        apu_buf_sync(&mr->m_smp, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
     memset(&cmd, 0, sizeof(cmd));
     if (!mr->cmd_id) {
         cmd.in.op = MDW_CMD_IOCTL_RUN;
@@ -417,6 +428,7 @@ void mvpu_runner_fini(struct mvpu_arch_runner *mr)
     apu_buf_free(&mr->ctx, &mr->m_ram);
     apu_buf_free(&mr->ctx, &mr->m_exec);
     apu_buf_free(&mr->ctx, &mr->m_smp);
+    apu_buf_free(&mr->ctx, &mr->m_jmiss);
     apu_buf_free(&mr->ctx, &mr->m_jtbl);
     apu_buf_free(&mr->ctx, &mr->m_jit);
     apu_buf_free(&mr->ctx, &mr->m_code);

@@ -273,6 +273,14 @@ void jit_e_sw(struct emit_buf *e, int rs1, int rs2, int32_t imm)
     jit_emit32(e, emit_s(0x23U, 2, rs1, rs2, imm));
 }
 void jit_e_jalr(struct emit_buf *e, int rd, int rs1, int32_t imm) { jit_emit32(e, emit_i(0x67U, 0, rd, rs1, imm)); }
+void jit_e_c_beqz6(struct emit_buf *e, int rs1)
+{
+    jit_emit16(e, (uint16_t)(0xc001U | ((uint32_t)(rs1 - 8) << 7) | (3U << 3)));
+}
+void jit_e_c_bnez6(struct emit_buf *e, int rs1)
+{
+    jit_emit16(e, (uint16_t)(0xe001U | ((uint32_t)(rs1 - 8) << 7) | (3U << 3)));
+}
 void jit_e_mv(struct emit_buf *e, int rd, int rs1)
 {
     if (rd == rs1) return;
@@ -326,6 +334,17 @@ void jit_e_flush_rc(struct emit_buf *e, const struct rcache *rc, int use_any)
     int all = use_any || rc->self_loop;
     for (int i = 0; i < rc->n; i++) {
         if (all ? rc->any_dirty[i] : rc->dirty[i]) {
+            int g = rc->guest[i];
+            jit_e_sw(e, R_S0, g_rc_lo[i], g * 8);
+            jit_e_sw(e, R_S0, g_rc_hi[i], g * 8 + 4);
+        }
+    }
+}
+
+void jit_e_flush_rc_mask(struct emit_buf *e, const struct rcache *rc, uint8_t mask)
+{
+    for (int i = 0; i < rc->n; i++) {
+        if (mask & (1U << i)) {
             int g = rc->guest[i];
             jit_e_sw(e, R_S0, g_rc_lo[i], g * 8);
             jit_e_sw(e, R_S0, g_rc_hi[i], g * 8 + 4);
@@ -679,11 +698,20 @@ void jit_build_trampoline(struct emit_buf *e, uint32_t text_lo, uint32_t text_hi
     jit_e_lw(e, R_A5, R_A6, 8);
     jit_e_add(e, R_A5, R_A5, R_A4);
     jit_e_jalr(e, R_ZERO, R_A2, 0);
+    e->off = MVPU64_JIT_MISS_OFF;
     uint32_t vl_miss = e->off;
     jit_patch_b(e, b_m1, 1, R_A7, R_A4, vl_miss);
     jit_patch_b(e, b_m2, 1, R_A6, R_ZERO, vl_miss);
     jit_patch_b(e, b_m3, 1, R_A7, R_ZERO, vl_miss);
-    jit_e_mv(e, R_A5, R_ZERO);
-    jit_e_jalr(e, R_ZERO, R_A2, 0);
+    jit_e_lui(e, R_A5, 0x1964fU);
+    jit_e_addi(e, R_A5, R_A5, -0x380);
+    jit_e_sw(e, R_A5, R_T4, 0);
+    jit_e_sw(e, R_A5, R_T5, 4);
+    jit_e_sw(e, R_A5, R_T6, 8);
+    jit_e_sw(e, R_A5, R_A3, 12);
+    jit_e_sw(e, R_A5, R_A2, 16);
+    jit_e_lui(e, R_A7, 0x80000U);
+    jit_e_or(e, R_S5, R_S5, R_A7);
+    jit_e_ret(e);
 }
 

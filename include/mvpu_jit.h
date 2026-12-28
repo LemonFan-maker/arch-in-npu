@@ -15,7 +15,8 @@
 #define MVPU64_JIT_VL_DW_OFF 0x228U
 #define MVPU64_JIT_VL_DR8_OFF 0x230U
 #define MVPU64_JIT_VL_DW8_OFF 0x238U
-#define MVPU64_JIT_CODE_OFF 0x2b0U
+#define MVPU64_JIT_MISS_OFF 0x290U
+#define MVPU64_JIT_CODE_OFF 0x2c0U
 #define MVPU64_JIT_MAX_OPS 40U
 #define MVPU64_VL_MASK_JIT 0x1ff
 #define MVPU64_JIT_TBL_ADDR 0x19670000U
@@ -53,6 +54,8 @@ struct mvpu_jit_state {
     uint32_t resets;
     uint32_t npatches;
     struct mvpu_jit_patch patches[MVPU64_JIT_MAX_PATCHES];
+    uint32_t nmisses;
+    struct mvpu_jit_miss_ent misses[MVPU64_JIT_MAX_MISSES];
     uint32_t user_fp[MVPU64_JIT_SLOTS];
     uint16_t user_len[MVPU64_JIT_SLOTS];
     struct mvpu_jit_prof prof[8192];

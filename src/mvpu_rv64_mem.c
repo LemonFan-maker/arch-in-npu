@@ -73,6 +73,21 @@ uint64_t ram_ld8(struct vm64_ctx *v, uint32_t ofs)
     return (uint64_t)lo | ((uint64_t)hi << 32);
 }
 
+static uint64_t load_bytes(const uint8_t *p, uint32_t sz)
+{
+    if (sz == 1U) return p[0];
+    if (sz == 2U && (((uintptr_t)p & 1U) == 0U)) return *(const uint16_t *)p;
+    if (sz == 4U && (((uintptr_t)p & 3U) == 0U)) return *(const uint32_t *)p;
+    if (sz == 8U && (((uintptr_t)p & 3U) == 0U)) {
+        const uint32_t *w = (const uint32_t *)p;
+        return (uint64_t)w[0] | ((uint64_t)w[1] << 32);
+    }
+    uint64_t acc = 0ULL;
+    for (uint32_t i = 0; i < sz; i++)
+        acc |= ((uint64_t)p[i] << (i * 8U));
+    return acc;
+}
+
 static void store_bytes(uint8_t *p, uint32_t sz, uint64_t val)
 {
     if (sz == 1U) {
@@ -282,38 +297,15 @@ int vmem_read_slow(struct vm64_ctx *v, uint64_t va, uint32_t size, uint64_t *out
                 }
             }
             vl_insert(VL_DR_TBL(v), v->smp_dc_rev, didx, base, va, v->vl_cur_gen);
-            uint32_t lo = ofs & CACHE_LINE_MASK;
-            uint8_t *p = base + lo;
-            if (size == 1U) *out = p[0];
-            else if (size == 2U && (lo & 1U) == 0U) *out = *(const uint16_t *)p;
-            else if (size == 4U && (lo & 3U) == 0U) *out = *(const uint32_t *)p;
-            else if (size == 8U && (lo & 3U) == 0U) {
-                const uint32_t *w = (const uint32_t *)p;
-                *out = (uint64_t)w[0] | ((uint64_t)w[1] << 32);
-            } else {
-                if (size == 2U) *out = (uint64_t)p[0] | ((uint64_t)p[1] << 8);
-                else if (size == 4U) *out = ram_ld4(v, ofs);
-                else *out = ram_ld8(v, ofs);
-            }
+            *out = load_bytes(base + (ofs & CACHE_LINE_MASK), size);
             return 0;
         }
         if (v->use_cache && !v->smp_mode && (ofs & CACHE_LINE_MASK) <= CACHE_LINE_SIZE - size) {
             uint8_t *p = cache_lookup(v, ofs, 0);
-            uint32_t line_ofs = ofs & CACHE_LINE_MASK;
-            uint8_t *base = p - line_ofs;
+            uint8_t *base = p - (ofs & CACHE_LINE_MASK);
             uint32_t slot = (uint32_t)(base - v->cdata) >> CACHE_LINE_SHIFT;
             vl_insert(VL_DR_TBL(v), v->rev_dr, slot, base, va, v->vl_cur_gen);
-            if (size == 1U) *out = p[0];
-            else if (size == 2U && (line_ofs & 1U) == 0U) *out = *(const uint16_t *)p;
-            else if (size == 4U && (line_ofs & 3U) == 0U) *out = *(const uint32_t *)p;
-            else if (size == 8U && (line_ofs & 3U) == 0U) {
-                const uint32_t *w = (const uint32_t *)p;
-                *out = (uint64_t)w[0] | ((uint64_t)w[1] << 32);
-            } else {
-                if (size == 2U) *out = (uint64_t)p[0] | ((uint64_t)p[1] << 8);
-                else if (size == 4U) *out = ram_ld4(v, ofs);
-                else *out = ram_ld8(v, ofs);
-            }
+            *out = load_bytes(p, size);
             return 0;
         }
         if (size == 1U) *out = ram_ld1(v, ofs);
@@ -345,22 +337,10 @@ int vmem_write_slow(struct vm64_ctx *v, uint64_t va, uint32_t size, uint64_t val
         uint32_t ofs = (uint32_t)(pa - MVPU64_RAM_BASE);
         if (v->use_cache && !v->smp_mode && (ofs & CACHE_LINE_MASK) <= CACHE_LINE_SIZE - size) {
             uint8_t *p = cache_lookup(v, ofs, 1);
-            uint32_t line_ofs = ofs & CACHE_LINE_MASK;
-            uint8_t *base = p - line_ofs;
+            uint8_t *base = p - (ofs & CACHE_LINE_MASK);
             uint32_t slot = (uint32_t)(base - v->cdata) >> CACHE_LINE_SHIFT;
             vl_insert(VL_DW_TBL(v), v->rev_dw, slot, base, va, v->vl_cur_gen);
-            if (size == 1U) p[0] = (uint8_t)val;
-            else if (size == 2U && (line_ofs & 1U) == 0U) *(uint16_t *)p = (uint16_t)val;
-            else if (size == 4U && (line_ofs & 3U) == 0U) *(uint32_t *)p = (uint32_t)val;
-            else if (size == 8U && (line_ofs & 3U) == 0U) {
-                uint32_t *w = (uint32_t *)p;
-                w[0] = (uint32_t)val;
-                w[1] = (uint32_t)(val >> 32);
-            } else {
-                if (size == 2U) ram_st2(v, ofs, (uint16_t)val);
-                else if (size == 4U) ram_st4(v, ofs, (uint32_t)val);
-                else ram_st8(v, ofs, val);
-            }
+            store_bytes(p, size, val);
             return 0;
         }
         if (v->use_cache && v->smp_mode && (ofs & CACHE_LINE_MASK) <= CACHE_LINE_SIZE - size) {
@@ -370,30 +350,10 @@ int vmem_write_slow(struct vm64_ctx *v, uint64_t va, uint32_t size, uint64_t val
             uint32_t didx = (uint32_t)(base - v->smp_dc_data) >> CACHE_LINE_SHIFT;
             vl_insert(VL_DW_TBL(v), v->smp_dc_rev_dw, didx, base, va, v->vl_cur_gen);
             vl_insert(VL_DR_TBL(v), v->smp_dc_rev, didx, base, va, v->vl_cur_gen);
-            uint8_t *p = base + lo;
-            if (size == 1U) p[0] = (uint8_t)val;
-            else if (size == 2U && (lo & 1U) == 0U) *(uint16_t *)p = (uint16_t)val;
-            else if (size == 4U && (lo & 3U) == 0U) *(uint32_t *)p = (uint32_t)val;
-            else if (size == 8U && (lo & 3U) == 0U) {
-                uint32_t *w = (uint32_t *)p;
-                w[0] = (uint32_t)val;
-                w[1] = (uint32_t)(val >> 32);
-            } else if (size == 2U) {
-                p[0] = (uint8_t)val; p[1] = (uint8_t)(val >> 8);
-            } else if (size == 4U) {
-                p[0] = (uint8_t)val; p[1] = (uint8_t)(val >> 8);
-                p[2] = (uint8_t)(val >> 16); p[3] = (uint8_t)(val >> 24);
-            } else {
-                uint32_t vl = (uint32_t)val, vh = (uint32_t)(val >> 32);
-                for (int i = 0; i < 4; i++) p[i] = (uint8_t)(vl >> (i * 8));
-                for (int i = 0; i < 4; i++) p[4 + i] = (uint8_t)(vh >> (i * 8));
-            }
+            store_bytes(base + lo, size, val);
             return 0;
         }
-        if (size == 1U) ram_st1(v, ofs, (uint8_t)val);
-        else if (size == 2U) ram_st2(v, ofs, (uint16_t)val);
-        else if (size == 4U) ram_st4(v, ofs, (uint32_t)val);
-        else ram_st8(v, ofs, val);
+        ram_st_n(v, ofs, size, val);
         return 0;
     }
     if (pa < MVPU64_RAM_BASE) {

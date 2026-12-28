@@ -409,6 +409,9 @@ int main(int argc, char **argv)
         ch->jit_enable = use_jit;
         ch->jit_text_lo = 0x80001000U;
         ch->jit_text_hi = ktext_hi;
+#ifndef HOST_SIM
+        ch->jit_miss_iova = (uint32_t)mr.m_jmiss.iova;
+#endif
         ch->memset_pc = memset_pc;
         ch->memcpy_pc = memcpy_pc;
         ch->strlen_pc = strlen_pc;

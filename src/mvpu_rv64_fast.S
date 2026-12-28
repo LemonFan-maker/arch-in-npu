@@ -28,6 +28,8 @@ mvpu_fast_interp:
     sw a1, 52(t0)
     sw a5, 56(t0)
     sw zero, 76(t0)
+    sw zero, 80(t0)
+    sw zero, 144(t0)
 
     lui s0, 0x19645
     addi s0, s0, 0x400
@@ -330,10 +332,13 @@ jit_probe_tbl:
     beqz a2, fetch_loop
     j hit_jit_call
 2:
-    andi t2, s7, 31
+    andi t2, s7, 15
     bnez t2, fetch_loop
+    lw t2, 80(t0)
+    beq t2, t4, fetch_loop
+    sw t4, 80(t0)
     lw t2, 28(t0)
-    li t3, 192
+    li t3, 224
     bgeu t2, t3, fetch_loop
     slli t3, t2, 2
     lui t5, 0x1964f
@@ -432,9 +437,11 @@ hit_jit_call:
     mv s5, tp
     lw s2, 0x200(s0)
     lw s3, 0x204(s0)
-    beqz a0, exit_done
     lui t0, 0x1964f
     addi t0, t0, -0x400
+    lw t2, 144(t0)
+    bnez t2, hit_jit_miss
+    beqz a0, exit_done
     lw t1, 32(t0)
     addi t1, t1, 1
     sw t1, 32(t0)
@@ -486,6 +493,17 @@ hit_jit_call:
     bgeu a0, s7, 3f
     sub s7, s7, a0
     j fetch_loop
+hit_jit_miss:
+    beqz a0, exit_done
+    lw t1, 32(t0)
+    addi t1, t1, 1
+    sw t1, 32(t0)
+    lw t2, 36(t0)
+    add t2, t2, a0
+    sw t2, 36(t0)
+    bgeu a0, s7, 3f
+    sub s7, s7, a0
+    j exit_done
 3:
     li s7, 0
     j exit_done
@@ -1978,7 +1996,20 @@ rvi_fence:
     beqz t1, next_pc4
     lui t1, 0xa00
     and t1, a2, t1
-    bnez t1, exit_done
+    beqz t1, 1f
+    lw t1, 84(t0)
+    beqz t1, exit_done
+    lw t2, 0(t1)
+    bnez t2, exit_done
+    lw t1, 88(t0)
+    lw t2, 0(t1)
+    lw t3, 92(t0)
+    bne t2, t3, exit_done
+    lw t1, 100(t0)
+    lw t2, 0(t1)
+    lw t3, 96(t0)
+    bne t2, t3, exit_done
+1:
     fence rw, rw
     j next_pc4
 
@@ -2063,12 +2094,25 @@ rvi_amo:
     addi t0, t0, -0x400
     lw t1, 40(t0)
     beqz t1, 0f
-    slli t1, a2, 5
-    bltz t1, exit_done
     li t1, 2
     beq t6, t1, exit_done
     li t1, 3
     beq t6, t1, exit_done
+    slli t1, a2, 5
+    bgez t1, 0f
+    lw t1, 84(t0)
+    beqz t1, exit_done
+    lw t2, 0(t1)
+    bnez t2, exit_done
+    lw t1, 88(t0)
+    lw t2, 0(t1)
+    lw t3, 92(t0)
+    bne t2, t3, exit_done
+    lw t1, 100(t0)
+    lw t2, 0(t1)
+    lw t3, 96(t0)
+    bne t2, t3, exit_done
+    fence rw, rw
 0:
     beqz t6, 2f
     li t1, 1

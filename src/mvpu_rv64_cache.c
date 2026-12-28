@@ -1080,7 +1080,7 @@ int smp_periodic_sync(struct vm64_ctx *v, uint32_t rem)
         smp_wb_service_req(v);
     smp_pub_flush(v);
     smp_amo_yield(v);
-    if ((rem & 511U) == 0U) {
+    if ((rem & 1023U) == 0U) {
         uint32_t rg = v->vlm_locks->rfence_gen;
         if (rg != v->ctrl->rfence_gen) {
             tlb_flush(v);

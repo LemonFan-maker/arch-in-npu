@@ -24,6 +24,7 @@ void mvpu_jit_reset(struct mvpu_jit_state *js)
     js->blocks = 0U;
     js->user_blocks = 0U;
     js->npatches = 0U;
+    js->nmisses = 0U;
     js->full_rejects = 0U;
     js->resets++;
     js->dirty = 1U;
@@ -140,6 +141,7 @@ void mvpu_jit_repack(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t ram
     js->blocks = 0U;
     js->user_blocks = 0U;
     js->npatches = 0U;
+    js->nmisses = 0U;
     js->full_rejects = 0U;
     js->resets++;
     js->dirty = 1U;

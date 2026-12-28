@@ -196,11 +196,18 @@ struct mvpu_smp_shared {
 #define MVPU64_JIT_SLOTS 4096U
 #define MVPU64_JIT_SLOT_MASK (MVPU64_JIT_SLOTS - 1U)
 #define MVPU64_JIT_HOT_N 256U
+#define MVPU64_JIT_MAX_MISSES 4096U
 #define MVPU64_DMA_INV_MAX 128U
 
 struct mvpu_jit_slot {
     uint32_t pc_lo;
     uint32_t entry;
+};
+
+struct mvpu_jit_miss_ent {
+    uint16_t imem_off;
+    uint16_t info; // [5:0]=done [10:6]=rc0 [15:11]=rc1
+    uint32_t pc_lo;
 };
 
 struct mvpu_rv64_ctrl {
@@ -226,6 +233,8 @@ struct mvpu_rv64_ctrl {
     uint32_t jit_instrs;
     uint32_t jit_text_lo;
     uint32_t jit_text_hi;
+    uint32_t jit_miss_iova;
+    uint32_t jit_miss_n;
     uint32_t memset_pc;
     uint32_t memcpy_pc;
     uint32_t strlen_pc;
