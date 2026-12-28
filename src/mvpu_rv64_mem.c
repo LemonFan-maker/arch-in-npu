@@ -337,6 +337,19 @@ uint32_t mvpu_jit_vl_refill(struct vm64_ctx *v, uint32_t va_lo, uint32_t va_hi, 
             smp_pub_flush(v);
         }
         ret = 1U;
+    } else if (mode == 3U) {
+        uint64_t va = (uint64_t)va_lo | ((uint64_t)va_hi << 32);
+        uint64_t pa = 0ULL;
+        if (sv39_translate(v, va, 0, &pa) == 0 &&
+            pa >= MVPU64_RAM_BASE && pa - MVPU64_RAM_BASE <= (uint64_t)v->ram_size - 4U) {
+            uint32_t ofs = (uint32_t)(pa - MVPU64_RAM_BASE);
+            uint8_t *p = cache_lookup(v, ofs, 0);
+            uint8_t *base = p - (ofs & CACHE_LINE_MASK);
+            uint32_t slot = (uint32_t)(base - v->cdata) >> CACHE_LINE_SHIFT;
+            vl_insert(VL_PC_TBL(v), v->rev_pc, slot, base, va, v->vl_cur_pc_gen);
+            VL_PC_TBL(v)[((uint32_t)va >> 8) & VL_MASK].pad = ofs & ~0xffU;
+            ret = (uint32_t)(uintptr_t)base;
+        }
     } else {
         uint64_t va = (uint64_t)va_lo | ((uint64_t)va_hi << 32);
         uint64_t pa = 0ULL;
