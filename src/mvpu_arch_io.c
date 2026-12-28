@@ -434,7 +434,8 @@ int tap_open(const char *ifname)
 }
 
 void handle_virtio_net_tx(struct mvpu_virtio_net_state *n, struct mvpu_plic_state *plic,
-    uint8_t *ram, uint32_t ram_size, int tap_fd, uint64_t *net_tx)
+    uint8_t *ram, uint32_t ram_size, int tap_fd, uint64_t *net_tx,
+    struct mvpu_rv64_ctrl **ctrls, uint32_t num_harts)
 {
     struct mvpu_virtio_vq *q = &n->q[1];
     n->notify_mask &= ~2U;
@@ -505,15 +506,18 @@ void handle_virtio_net_tx(struct mvpu_virtio_net_state *n, struct mvpu_plic_stat
     }
 
     if (processed) {
+        size_t ulen = 6U + (size_t)qnum * sizeof(struct virtq_used_elem);
         memcpy(used_p + 2, &used_idx, 2);
-        ram_cache_sync(used_p, 6U + (size_t)qnum * sizeof(struct virtq_used_elem));
+        ram_cache_sync(used_p, ulen);
+        dma_inv_add(ctrls, num_harts, used_gpa, (uint32_t)ulen, ram_size);
         n->interrupt_status |= 1U;
         plic->pending |= (1U << 2);
     }
 }
 
 void handle_virtio_net_rx(struct mvpu_virtio_net_state *n, struct mvpu_plic_state *plic,
-    uint8_t *ram, uint32_t ram_size, int tap_fd, uint64_t *net_rx)
+    uint8_t *ram, uint32_t ram_size, int tap_fd, uint64_t *net_rx,
+    struct mvpu_rv64_ctrl **ctrls, uint32_t num_harts)
 {
     if (tap_fd < 0)
         return;
@@ -568,6 +572,7 @@ void handle_virtio_net_rx(struct mvpu_virtio_net_state *n, struct mvpu_plic_stat
                 if (cp > d.len) cp = d.len;
                 memcpy(buf, frame + off, cp);
                 ram_cache_sync(buf, cp);
+                dma_inv_add(ctrls, num_harts, d.addr, (uint32_t)cp, ram_size);
                 off += cp;
             }
             if (!(d.flags & VIRTQ_DESC_F_NEXT))
@@ -584,8 +589,10 @@ void handle_virtio_net_rx(struct mvpu_virtio_net_state *n, struct mvpu_plic_stat
     }
 
     if (processed) {
+        size_t ulen = 6U + (size_t)qnum * sizeof(struct virtq_used_elem);
         memcpy(used_p + 2, &used_idx, 2);
-        ram_cache_sync(used_p, 6U + (size_t)qnum * sizeof(struct virtq_used_elem));
+        ram_cache_sync(used_p, ulen);
+        dma_inv_add(ctrls, num_harts, used_gpa, (uint32_t)ulen, ram_size);
         n->interrupt_status |= 1U;
         plic->pending |= (1U << 2);
     }

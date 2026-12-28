@@ -21,6 +21,7 @@ struct mdla_buf {
     void *cpu_addr;
     dma_addr_t dma_addr;
     size_t size;
+    u32 in_flight;
 };
 
 struct mdla_file_ctx {
@@ -160,6 +161,7 @@ static long mdla_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         fctx->bufs[slot].cpu_addr = cpu;
         fctx->bufs[slot].dma_addr = dma;
         fctx->bufs[slot].size = sz;
+        fctx->bufs[slot].in_flight = 0;
         mutex_unlock(&fctx->lock);
 
         req.size = sz;
@@ -167,24 +169,40 @@ static long mdla_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         req.gpa = (u64)dma;
         req.iova = (u64)mdev->ram_iova + ((u64)dma - MDLA_GUEST_RAM_BASE);
         req.mmap_off = (u64)slot * PAGE_SIZE;
-        if (copy_to_user((void __user *)arg, &req, sizeof(req)))
+        if (copy_to_user((void __user *)arg, &req, sizeof(req))) {
+            mutex_lock(&fctx->lock);
+            if (fctx->bufs[slot].cpu_addr == cpu && !fctx->bufs[slot].in_flight) {
+                dma_free_coherent(mdev->dev, sz, cpu, dma);
+                fctx->bufs[slot].cpu_addr = NULL;
+                fctx->bufs[slot].dma_addr = 0;
+                fctx->bufs[slot].size = 0;
+            }
+            mutex_unlock(&fctx->lock);
             return -EFAULT;
+        }
         return 0;
     }
     case MDLA_IOCTL_FREE: {
         struct mdla_free_arg req;
+        int ret = 0;
         if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
             return -EFAULT;
         if (req.handle >= MDLA_MAX_BUFS)
             return -EINVAL;
         mutex_lock(&fctx->lock);
         if (fctx->bufs[req.handle].cpu_addr) {
-            dma_free_coherent(mdev->dev, fctx->bufs[req.handle].size,
-                fctx->bufs[req.handle].cpu_addr, fctx->bufs[req.handle].dma_addr);
-            fctx->bufs[req.handle].cpu_addr = NULL;
+            if (fctx->bufs[req.handle].in_flight) {
+                ret = -EBUSY;
+            } else {
+                dma_free_coherent(mdev->dev, fctx->bufs[req.handle].size,
+                    fctx->bufs[req.handle].cpu_addr, fctx->bufs[req.handle].dma_addr);
+                fctx->bufs[req.handle].cpu_addr = NULL;
+                fctx->bufs[req.handle].dma_addr = 0;
+                fctx->bufs[req.handle].size = 0;
+            }
         }
         mutex_unlock(&fctx->lock);
-        return 0;
+        return ret;
     }
     case MDLA_IOCTL_GEMM_I8: {
         struct mdla_gemm_arg req;
@@ -205,6 +223,11 @@ static long mdla_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         if (!ret)
             ret = mdla_lookup_gpa(fctx, req.dst_handle, req.dst_off,
                 (u64)req.dim_m * req.dim_n, &dst_gpa);
+        if (!ret) {
+            fctx->bufs[req.src_handle].in_flight++;
+            fctx->bufs[req.wt_handle].in_flight++;
+            fctx->bufs[req.dst_handle].in_flight++;
+        }
         mutex_unlock(&fctx->lock);
         if (ret)
             return ret;
@@ -230,6 +253,12 @@ static long mdla_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         req.cores = readl(mdev->base + 0x14);
         mutex_unlock(&mdev->hw_lock);
 
+        mutex_lock(&fctx->lock);
+        fctx->bufs[req.src_handle].in_flight--;
+        fctx->bufs[req.wt_handle].in_flight--;
+        fctx->bufs[req.dst_handle].in_flight--;
+        mutex_unlock(&fctx->lock);
+
         if (copy_to_user((void __user *)arg, &req, sizeof(req)))
             return -EFAULT;
         return 0;
@@ -243,6 +272,8 @@ static long mdla_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
             return -EFAULT;
         mutex_lock(&fctx->lock);
         ret = mdla_lookup_gpa(fctx, req.cmd_handle, req.cmd_off, req.cmd_bytes, &cmd_gpa);
+        if (!ret)
+            fctx->bufs[req.cmd_handle].in_flight++;
         mutex_unlock(&fctx->lock);
         if (ret)
             return ret;
@@ -259,6 +290,10 @@ static long mdla_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         req.ip_us = readl(mdev->base + 0x10);
         req.cores = readl(mdev->base + 0x14);
         mutex_unlock(&mdev->hw_lock);
+
+        mutex_lock(&fctx->lock);
+        fctx->bufs[req.cmd_handle].in_flight--;
+        mutex_unlock(&fctx->lock);
 
         if (copy_to_user((void __user *)arg, &req, sizeof(req)))
             return -EFAULT;

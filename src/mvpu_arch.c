@@ -501,6 +501,46 @@ int main(int argc, char **argv)
             ctrls[h]->step_budget = eff_budget;
             ctrls[h]->vlm_l2_flags &= ~(8U | 16U);
         }
+        struct mvpu_virtio_net_state *vnet_p = smp_mode ? &smp->vnet : &ctrl->vnet;
+        struct mvpu_virtio_blk_state *vblk_p = smp_mode ? &smp->vblk : &ctrl->vblk;
+        struct mvpu_mdla_mmio_state *mdla_p = smp_mode ? &smp->mdla : &ctrl->mdla;
+        struct mvpu_plic_state *plic_p = smp_mode ? &smp->plic : &ctrl->plic;
+
+        if (tap_fd >= 0 && vnet_p->q[0].ready) {
+            struct pollfd pfd = { .fd = tap_fd, .events = POLLIN };
+            if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+                if (smp_mode) {
+                    int rx_dirty = 0;
+                    for (uint32_t h = 0; h < num_harts; h++) {
+                        if (ctrls[h]->vlm_l2_flags & 128U)
+                            rx_dirty = 1;
+                    }
+                    if (rx_dirty) {
+                        for (uint32_t h = 0; h < num_harts; h++) {
+                            if (ctrls[h]->vlm_l2_flags & 128U)
+                                ctrls[h]->vlm_l2_flags = (ctrls[h]->vlm_l2_flags & ~(8U | 16U)) | 256U;
+                            else
+                                ctrls[h]->vlm_l2_flags = (ctrls[h]->vlm_l2_flags & ~8U) | 16U;
+                        }
+                        uint32_t fl_us = 0, fl_cores = 0;
+#ifndef HOST_SIM
+                        mvpu_runner_step(&mr, &fl_us, &fl_cores);
+#else
+                        for (uint32_t h = 0; h < num_harts; h++)
+                            mvpu_rv64_run_slice_host_smp(ctrls[h], ram, smp);
+                        (void)fl_cores;
+#endif
+                        tot_ip_us += fl_us;
+                        for (uint32_t h = 0; h < num_harts; h++) {
+                            tot_wbs += ctrls[h]->cache_writebacks;
+                            ctrls[h]->vlm_l2_flags &= ~(16U | 256U);
+                        }
+                    }
+                }
+                handle_virtio_net_rx(vnet_p, plic_p, ram, ram_size, tap_fd, &net_rx, ctrls, num_harts);
+            }
+        }
+
         if (smp_mode) {
             smp->timer_us = smp_vtime_us;
             int p0 = hart_is_parked(0U, ctrls[0], smp, smp->timer_us) && !(ctrls[0]->vlm_l2_flags & 128U);
@@ -554,12 +594,6 @@ int main(int argc, char **argv)
                 ctrls[1]->step_budget = probe;
             }
         }
-        struct mvpu_virtio_net_state *vnet_p = smp_mode ? &smp->vnet : &ctrl->vnet;
-        struct mvpu_virtio_blk_state *vblk_p = smp_mode ? &smp->vblk : &ctrl->vblk;
-        struct mvpu_mdla_mmio_state *mdla_p = smp_mode ? &smp->mdla : &ctrl->mdla;
-        struct mvpu_plic_state *plic_p = smp_mode ? &smp->plic : &ctrl->plic;
-
-        handle_virtio_net_rx(vnet_p, plic_p, ram, ram_size, tap_fd, &net_rx);
         if (cmd_armed)
             feed_rx(ctrl, auto_cmd, &auto_pos);
         else if (!auto_cmd && !demo_mode)
@@ -737,8 +771,8 @@ int main(int argc, char **argv)
         if (do_blk)
             handle_virtio_blk(vblk_p, plic_p, ram, ram_size, disk_fd, &io_reads, &io_writes, ctrls, num_harts);
         if (do_net) {
-            handle_virtio_net_tx(vnet_p, plic_p, ram, ram_size, tap_fd, &net_tx);
-            handle_virtio_net_rx(vnet_p, plic_p, ram, ram_size, tap_fd, &net_rx);
+            handle_virtio_net_tx(vnet_p, plic_p, ram, ram_size, tap_fd, &net_tx, ctrls, num_harts);
+            handle_virtio_net_rx(vnet_p, plic_p, ram, ram_size, tap_fd, &net_rx, ctrls, num_harts);
         }
         if (do_mdla) {
 #ifndef HOST_SIM

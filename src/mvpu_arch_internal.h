@@ -108,9 +108,11 @@ void handle_virtio_blk(struct mvpu_virtio_blk_state *b, struct mvpu_plic_state *
     struct mvpu_rv64_ctrl **ctrls, uint32_t num_harts);
 int tap_open(const char *ifname);
 void handle_virtio_net_tx(struct mvpu_virtio_net_state *n, struct mvpu_plic_state *plic,
-    uint8_t *ram, uint32_t ram_size, int tap_fd, uint64_t *tot_tx);
+    uint8_t *ram, uint32_t ram_size, int tap_fd, uint64_t *tot_tx,
+    struct mvpu_rv64_ctrl **ctrls, uint32_t num_harts);
 void handle_virtio_net_rx(struct mvpu_virtio_net_state *n, struct mvpu_plic_state *plic,
-    uint8_t *ram, uint32_t ram_size, int tap_fd, uint64_t *net_rx);
+    uint8_t *ram, uint32_t ram_size, int tap_fd, uint64_t *net_rx,
+    struct mvpu_rv64_ctrl **ctrls, uint32_t num_harts);
 void drain_tx(struct mvpu_rv64_ctrl *ctrl, const char *stop_str, int *hit_stop);
 void feed_rx(struct mvpu_rv64_ctrl *ctrl, const char *auto_cmd, size_t *auto_pos);
 void host_handle_cold_insn(struct mvpu_rv64_ctrl *ch);

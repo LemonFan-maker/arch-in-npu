@@ -1034,6 +1034,23 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
     }
 }
 
+static inline void jit_user_ram_sync(const uint8_t *ram, uint32_t ram_size, uint32_t pc_lo)
+{
+#if defined(__aarch64__) && !defined(HOST_SIM)
+    uint32_t pg = pc_lo & ~0xfffU;
+    uint32_t len = (pg + 0x1000U <= ram_size) ? 0x1000U : (ram_size - pg);
+    uintptr_t p = (uintptr_t)(ram + pg) & ~(uintptr_t)63U;
+    uintptr_t end = ((uintptr_t)(ram + pg + len) + 63U) & ~(uintptr_t)63U;
+    for (; p < end; p += 64U)
+        __asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
+    __asm__ volatile("dsb sy" : : : "memory");
+#else
+    (void)ram;
+    (void)ram_size;
+    (void)pc_lo;
+#endif
+}
+
 static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
     uint32_t ram_size, uint32_t pc_lo, int want_hot, int force_slot)
 {
@@ -1043,6 +1060,7 @@ static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
     if (is_user) {
         if (pc_lo >= ram_size)
             return -1;
+        jit_user_ram_sync(ram, ram_size, pc_lo);
     } else if (pc_lo < js->text_lo || pc_lo >= js->text_hi) {
         return -1;
     } else {

@@ -310,7 +310,15 @@ int mvpu_runner_step(struct mvpu_arch_runner *mr, uint32_t *out_ip_us, uint32_t 
     struct mdw_subcmd_exec_info scinfo[MVPU64_MAX_HARTS];
     int ret = 0;
 
-    if (mr->jit.dirty) {
+    int flush_only = 1;
+    for (uint32_t h = 0; h < mr->num_harts; h++) {
+        struct mvpu_rv64_ctrl *ch = (struct mvpu_rv64_ctrl *)mr->m_ctrl[h].vaddr;
+        if (!ch->smp_mode || !(ch->vlm_l2_flags & (16U | 256U))) {
+            flush_only = 0;
+            break;
+        }
+    }
+    if (!flush_only && mr->jit.dirty) {
         uint32_t jtbl_bytes = MVPU64_JIT_SLOTS * (uint32_t)sizeof(struct mvpu_jit_slot);
         mvpu_jit_sort_misses(&mr->jit);
         memcpy(mr->m_jit.vaddr, mr->jit.resident, MVPU64_JIT_RESIDENT_SIZE);
@@ -359,7 +367,7 @@ int mvpu_runner_step(struct mvpu_arch_runner *mr, uint32_t *out_ip_us, uint32_t 
         mr->jit.warm_dirty_lo = MVPU64_JIT_MAX_PAGES;
         mr->jit.warm_dirty_hi = 0U;
         mr->jit.dirty = 0U;
-    } else {
+    } else if (!flush_only) {
         for (uint32_t h = 0; h < mr->num_harts; h++) {
             struct mvpu_rv64_ctrl *ch = (struct mvpu_rv64_ctrl *)mr->m_ctrl[h].vaddr;
             ch->jit_sync_lo = 0U;
