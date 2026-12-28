@@ -13,7 +13,9 @@
 #define MVPU64_JIT_UEXIT_OFF 0x1f0U
 #define MVPU64_JIT_VL_DR_OFF 0x220U
 #define MVPU64_JIT_VL_DW_OFF 0x228U
-#define MVPU64_JIT_CODE_OFF 0x2a0U
+#define MVPU64_JIT_VL_DR8_OFF 0x230U
+#define MVPU64_JIT_VL_DW8_OFF 0x238U
+#define MVPU64_JIT_CODE_OFF 0x2b0U
 #define MVPU64_JIT_MAX_OPS 40U
 #define MVPU64_VL_MASK_JIT 0x1ff
 #define MVPU64_JIT_TBL_ADDR 0x19670000U
@@ -41,6 +43,8 @@ struct mvpu_jit_state {
     uint32_t blocks;
     uint32_t text_lo;
     uint32_t text_hi;
+    uint32_t fmem_pcs[9];
+    uint32_t last_ret_pc;
     uint32_t dirty;
     uint32_t no_stores;
     uint32_t no_fence_nop;

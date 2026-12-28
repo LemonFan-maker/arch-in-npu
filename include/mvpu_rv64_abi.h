@@ -19,6 +19,7 @@
 #define MVPU64_EXIT_SBI_HSM 6U
 #define MVPU64_EXIT_SBI_IPI 7U
 #define MVPU64_EXIT_SBI_RFENCE 8U
+#define MVPU64_EXIT_COLD_INSN 9U
 #define MVPU64_EXIT_POWEROFF 0x5555U
 #define MVPU64_EXIT_REBOOT 0x7777U
 #define MVPU64_EXIT_FAULT 0xdeadU
@@ -131,47 +132,56 @@ struct mvpu_mdla_mmio_state {
     uint32_t doorbell;
 };
 
-#define MVPU64_INV_RING_SIZE 512U
+#define MVPU64_INV_RING_SIZE 2048U
 #define MVPU64_INV_RING_MASK (MVPU64_INV_RING_SIZE - 1U)
-#define MVPU64_MBM_WORDS 512U
+#define MVPU64_MBM_WORDS 1024U
 #define MVPU64_MBM_MASK ((MVPU64_MBM_WORDS * 32U) - 1U)
+#define MVPU64_PL2_DIRTY_MAX 1024U
 
 struct mvpu_smp_vlm_locks {
     volatile uint32_t flag[MVPU64_MAX_HARTS];
     volatile uint32_t turn;
     volatile uint32_t rfence_gen;
+    volatile uint32_t ifence_gen;
     volatile uint32_t dev_flag[MVPU64_MAX_HARTS];
     volatile uint32_t dev_turn;
     volatile uint32_t ipi_pending[MVPU64_MAX_HARTS];
     volatile uint32_t stop_req;
+    volatile uint32_t dma_flush_req;
     volatile uint32_t l2_inv_req;
     volatile uint32_t active_mask;
     volatile uint32_t hart_active[MVPU64_MAX_HARTS];
     volatile uint32_t rfence_ack[MVPU64_MAX_HARTS];
     volatile uint32_t wb_req[MVPU64_MAX_HARTS];
     volatile uint32_t pl2_tail[MVPU64_MAX_HARTS];
+    volatile uint32_t npl2_dirty[MVPU64_MAX_HARTS];
     volatile uint32_t m_bm[MVPU64_MAX_HARTS][MVPU64_MBM_WORDS];
     volatile uint32_t inv_head[MVPU64_MAX_HARTS];
     volatile uint32_t inv_ring[MVPU64_MAX_HARTS][MVPU64_INV_RING_SIZE];
+    uint16_t pl2_dirty_slots[MVPU64_MAX_HARTS][MVPU64_PL2_DIRTY_MAX];
 };
 
 struct mvpu_smp_shared {
     volatile uint32_t flag[MVPU64_MAX_HARTS];
     volatile uint32_t turn;
     volatile uint32_t rfence_gen;
+    volatile uint32_t ifence_gen;
     volatile uint32_t dev_flag[MVPU64_MAX_HARTS];
     volatile uint32_t dev_turn;
     volatile uint32_t ipi_pending[MVPU64_MAX_HARTS];
     volatile uint32_t stop_req;
+    volatile uint32_t dma_flush_req;
     volatile uint32_t l2_inv_req;
     volatile uint32_t active_mask;
     volatile uint32_t hart_active[MVPU64_MAX_HARTS];
     volatile uint32_t rfence_ack[MVPU64_MAX_HARTS];
     volatile uint32_t wb_req[MVPU64_MAX_HARTS];
     volatile uint32_t pl2_tail[MVPU64_MAX_HARTS];
+    volatile uint32_t npl2_dirty[MVPU64_MAX_HARTS];
     volatile uint32_t m_bm[MVPU64_MAX_HARTS][MVPU64_MBM_WORDS];
     volatile uint32_t inv_head[MVPU64_MAX_HARTS];
     volatile uint32_t inv_ring[MVPU64_MAX_HARTS][MVPU64_INV_RING_SIZE];
+    uint16_t pl2_dirty_slots[MVPU64_MAX_HARTS][MVPU64_PL2_DIRTY_MAX];
     volatile uint32_t hsm_state[MVPU64_MAX_HARTS];
     volatile uint64_t timer_us;
     struct mvpu_plic_state plic;
@@ -181,8 +191,8 @@ struct mvpu_smp_shared {
     struct mvpu_mdla_mmio_state mdla;
 };
 
-#define MVPU64_JIT_BASE 0x0000f900U
-#define MVPU64_JIT_SIZE 0x00010680U
+#define MVPU64_JIT_BASE 0x0000ee00U
+#define MVPU64_JIT_SIZE 0x00011180U
 #define MVPU64_JIT_SLOTS 4096U
 #define MVPU64_JIT_SLOT_MASK (MVPU64_JIT_SLOTS - 1U)
 #define MVPU64_JIT_HOT_N 256U
@@ -223,6 +233,8 @@ struct mvpu_rv64_ctrl {
     uint32_t copy_user_pc;
     uint32_t clear_user_pc;
     uint32_t strcmp_pc;
+    uint32_t strncmp_pc;
+    uint32_t strnlen_pc;
     uint32_t fast_mem_calls;
     uint32_t hart_id;
     uint32_t smp_mode;

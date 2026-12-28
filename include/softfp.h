@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 // 64-bit math and f32/f64 softfp
-#ifndef HOST_SIM
+#if defined(__clang__) && !defined(HOST_SIM)
 #define SFP_COLD __attribute__((minsize))
 #else
 #define SFP_COLD
@@ -85,9 +85,10 @@ static inline int64_t mulhsu64(int64_t a, uint64_t b)
     return (int64_t)hi;
 }
 
+#define F32_BOX(x) (0xffffffff00000000ULL | (uint64_t)(uint32_t)(x))
+#ifndef SOFTFP_INT_ONLY
 #define F32_QNAN 0x7fc00000U
 #define F64_QNAN 0x7ff8000000000000ULL
-#define F32_BOX(x) (0xffffffff00000000ULL | (uint64_t)(uint32_t)(x))
 #define F32_UNBOX(x) ((((x) >> 32) == 0xffffffffULL) ? (uint32_t)(x) : F32_QNAN)
 
 static inline int f32_is_nan(uint32_t x) { return ((x & 0x7fffffffU) > 0x7f800000U); }
@@ -424,4 +425,5 @@ SFP_COLD static uint32_t f64_class(uint64_t a)
     return s ? (1U << 1) : (1U << 6);
 }
 
+#endif
 #endif
