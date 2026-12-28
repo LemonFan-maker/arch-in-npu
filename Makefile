@@ -12,7 +12,10 @@ BUILD = build
 
 all: $(BUILD)/mvpu25.dtb $(BUILD)/mvpu_linux $(BUILD)/mvpu_linux_host $(BUILD)/mvpu_rv_probe arch
 
-arch: $(BUILD)/mvpu25_rv64.dtb $(BUILD)/mvpu25_rv64_systemd.dtb $(BUILD)/mvpu_arch $(BUILD)/mvpu_arch_host
+arch: $(BUILD)/mvpu25_rv64.dtb $(BUILD)/mvpu25_rv64_systemd.dtb $(BUILD)/mvpu-init $(BUILD)/mvpu_arch $(BUILD)/mvpu_arch_host
+
+$(BUILD)/mvpu-init: guest/mvpu_init.c | $(BUILD)
+	$(RV_CC) --target=riscv64 -march=rv64imac -mabi=lp64 -Os -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -nostdlib -fuse-ld=lld -Wl,--build-id=none -static $< -o $@
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -27,10 +30,13 @@ $(BUILD)/mvpu25_rv64_systemd.dtb: guest/mvpu25_rv64_systemd.dts | $(BUILD)
 	$(DTC) -I dts -O dtb -o $@ $< -S 2048
 
 $(BUILD)/mvpu_rv64_core.o: src/mvpu_rv64_core.c include/mvpu_rv64_abi.h include/softfp.h | $(BUILD)
-	$(RV_CC) --target=riscv32 -march=rv32imac -mabi=ilp32 -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -fno-jump-tables -Iinclude -c $< -o $@
+	$(RV_CC) --target=riscv32 -march=rv32imac -mabi=ilp32 -Oz -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -fno-jump-tables -Iinclude -c $< -o $@
 
-$(BUILD)/mvpu_rv64_core.elf: $(BUILD)/mvpu_rv64_core.o src/mvpu_vm.ld
-	$(RV_LD) -m elf32lriscv -T src/mvpu_vm.ld $< -o $@
+$(BUILD)/mvpu_rv64_fast.o: src/mvpu_rv64_fast.S | $(BUILD)
+	$(RV_CC) --target=riscv32 -march=rv32imac -mabi=ilp32 -c $< -o $@
+
+$(BUILD)/mvpu_rv64_core.elf: $(BUILD)/mvpu_rv64_core.o $(BUILD)/mvpu_rv64_fast.o src/mvpu_vm.ld
+	$(RV_LD) -m elf32lriscv -T src/mvpu_vm.ld $(BUILD)/mvpu_rv64_core.o $(BUILD)/mvpu_rv64_fast.o -o $@
 
 $(BUILD)/mvpu_rv64_core.bin: $(BUILD)/mvpu_rv64_core.elf
 	$(RV_OBJCOPY) -O binary $< $@
