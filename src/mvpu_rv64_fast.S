@@ -333,7 +333,9 @@ jit_probe_tbl:
     bnez a2, hit_jit_call
     j fetch_loop
 2:
-    andi t2, s7, 7
+    srli t2, s7, 3
+    xor t2, t2, s7
+    andi t2, t2, 7
     bnez t2, fetch_loop
     lw t2, 80(t0)
     beq t2, t4, fetch_loop
@@ -376,10 +378,8 @@ jit_probe_back_user:
     j jit_probe_tbl
 
 hit_jit_call:
-    bltz t4, 1f
     sw s2, 0x200(s0)
     sw s3, 0x204(s0)
-1:
     addi sp, sp, -16
     sw s7, 0(sp)
     sw s5, 4(sp)
@@ -421,7 +421,7 @@ hit_jit_call:
     addi t0, t0, -0x400
     lw t2, 144(t0)
     bnez t2, hit_jit_miss
-    beqz a0, exit_done
+    beqz a0, 2f
     lw t1, 32(t0)
     addi t1, t1, 1
     sw t1, 32(t0)

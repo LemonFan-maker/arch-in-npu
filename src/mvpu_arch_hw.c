@@ -228,10 +228,20 @@ int mvpu_runner_init(struct mvpu_arch_runner *mr, uint32_t ram_size,
         wr32(e3 + 0x1c, jtbl_bytes); wr32(e3 + 0x20, jtbl_bytes); wr32(e3 + 0x24, jtbl_bytes);
         wr32(e3 + 0x28, jtbl_bytes); wr32(e3 + 0x2c, 0x78000000U | jtbl_bytes); wr32(e3 + 0x30, jtbl_bytes);
 
+        uint32_t jit_hot_sz = MVPU64_JIT_HOT_SIZE;
+        uint8_t *e4 = e0 + 0x100;
+        wr32(e4 + 0x00, 0x21404208U);
+        wr32(e4 + 0x04, (uint32_t)(mr->m_jpool.iova + MVPU64_JIT_PAGE_SIZE));
+        wr32(e4 + 0x08, 0x19600000U + MVPU64_JIT_PAGE_BASE);
+        wr32(e4 + 0x0c, (1U << 16) | jit_hot_sz);
+        wr32(e4 + 0x10, 0x00010001U);
+        wr32(e4 + 0x1c, jit_hot_sz); wr32(e4 + 0x20, jit_hot_sz); wr32(e4 + 0x24, jit_hot_sz);
+        wr32(e4 + 0x28, jit_hot_sz); wr32(e4 + 0x2c, 0x78000000U | jit_hot_sz); wr32(e4 + 0x30, jit_hot_sz);
+
         memset(mr->m_glsu[h].vaddr, 0, MVPU_GLSU_SIZE);
         uint8_t *g = (uint8_t *)mr->m_glsu[h].vaddr;
         wr32(g + 0x00, 0x00000183U);
-        wr32(g + 0x1c, 0x00000004U);
+        wr32(g + 0x1c, 0x00000005U);
         wr32(g + 0x20, (uint32_t)mr->m_edma[h].iova);
         wr32(g + 0x30, 0x19640000U);
         wr32(g + 0x34, 0x19640000U);
@@ -324,18 +334,17 @@ int mvpu_runner_step(struct mvpu_arch_runner *mr, uint32_t *out_ip_us, uint32_t 
         memcpy(mr->m_jit.vaddr, mr->jit.resident, MVPU64_JIT_RESIDENT_SIZE);
         memcpy(mr->m_jtbl.vaddr, mr->jit.table, jtbl_bytes);
         if (mr->jit.nmisses) {
-            memcpy(mr->m_jmiss.vaddr, mr->jit.misses,
-                mr->jit.nmisses * sizeof(struct mvpu_jit_miss_ent));
-            apu_buf_sync(&mr->m_jmiss, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+            size_t mlen = mr->jit.nmisses * sizeof(struct mvpu_jit_miss_ent);
+            memcpy(mr->m_jmiss.vaddr, mr->jit.misses, mlen);
+            ram_cache_sync(mr->m_jmiss.vaddr, mlen);
         }
         uint32_t hlo = mr->jit.hot_dirty_lo, hhi = mr->jit.hot_dirty_hi;
         uint32_t wlo = mr->jit.warm_dirty_lo, whi = mr->jit.warm_dirty_hi;
-        int synced_pool = 0;
         if (hlo < hhi && hhi <= MVPU64_JIT_MAX_PAGES) {
             uint32_t off = hlo << MVPU64_JIT_PAGE_SHIFT;
             uint32_t len = (hhi - hlo) << MVPU64_JIT_PAGE_SHIFT;
             memcpy((uint8_t *)mr->m_jpool.vaddr + off, mr->jit.pool + off, len);
-            synced_pool = 1;
+            ram_cache_sync((uint8_t *)mr->m_jpool.vaddr + off, len);
         } else {
             hlo = 0U; hhi = 0U;
         }
@@ -343,16 +352,14 @@ int mvpu_runner_step(struct mvpu_arch_runner *mr, uint32_t *out_ip_us, uint32_t 
             uint32_t off = wlo << MVPU64_JIT_PAGE_SHIFT;
             uint32_t len = (whi - wlo) << MVPU64_JIT_PAGE_SHIFT;
             memcpy((uint8_t *)mr->m_jpool.vaddr + off, mr->jit.pool + off, len);
-            synced_pool = 1;
+            ram_cache_sync((uint8_t *)mr->m_jpool.vaddr + off, len);
         } else {
             wlo = 0U; whi = 0U;
         }
-        if (synced_pool)
-            apu_buf_sync(&mr->m_jpool, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
-        apu_buf_sync(&mr->m_jit, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
-        apu_buf_sync(&mr->m_jtbl, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+        ram_cache_sync(mr->m_jit.vaddr, MVPU64_JIT_RESIDENT_SIZE);
+        ram_cache_sync(mr->m_jtbl.vaddr, jtbl_bytes);
         mr->jit.gen++;
-        uint32_t syn_h = (hlo < hhi) ? ((hlo & 0xffffU) | (hhi << 16)) : 0U;
+        uint32_t syn_h = 0U;
         uint32_t syn_w = (wlo < whi) ? ((wlo & 0xffffU) | (whi << 16)) : 0U;
         for (uint32_t h = 0; h < mr->num_harts; h++) {
             struct mvpu_rv64_ctrl *ch = (struct mvpu_rv64_ctrl *)mr->m_ctrl[h].vaddr;

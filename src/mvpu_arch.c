@@ -126,7 +126,7 @@ int main(int argc, char **argv)
     const char *auto_cmd = NULL;
     uint32_t ram_mb = 256U;
     uint32_t budget = 500000U;
-    uint32_t batch = 4096U;
+    uint32_t batch = 16384U;
     uint32_t use_cache = 1U;
     uint32_t use_jit = 1U;
     uint32_t use_vlm_l2 = 0U;
@@ -553,7 +553,9 @@ int main(int argc, char **argv)
             smp->timer_us = smp_vtime_us;
             int p0 = hart_is_parked(0U, ctrls[0], smp, smp->timer_us) && !(ctrls[0]->vlm_l2_flags & 128U);
             int p1 = hart_is_parked(1U, ctrls[1], smp, smp->timer_us) && !(ctrls[1]->vlm_l2_flags & 128U);
-            uint32_t solo_budget = (use_jit && slices < 16U) ? 200000U :
+            int cold_solo = (use_jit && (slices < 16U ||
+                (ctrls[0]->instrs_done > 0U && ctrls[0]->jit_instrs < (ctrls[0]->instrs_done >> 1))));
+            uint32_t solo_budget = cold_solo ? 250000U :
                 ((budget < 2000000U) ? 2000000U : budget);
             if (!p0 && !p1) {
                 int need_solo_fl = 0;
@@ -699,17 +701,14 @@ int main(int argc, char **argv)
                     smc_hit = 1;
                 }
             }
-            if (smc_hit) {
-                apu_buf_sync(&mr.m_ram, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+            if (smc_hit)
                 mvpu_jit_check_smc(&mr.jit, ram, ram_size);
-                apu_buf_sync(&mr.m_ram, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
-            }
             for (uint32_t h = 0; h < num_harts; h++) {
                 if (ctrls[h]->jit_enable)
                     mvpu_jit_record_hot(&mr.jit, ram, ram_size, ctrls[h]->jit_hot_pc, MVPU64_JIT_HOT_N);
             }
-            if ((mr.jit.full_rejects >= 16U && jit_win_instrs >= 2000000ULL) ||
-                (mr.jit.warm_hot_cnt >= 96U && jit_win_instrs >= 8000000ULL)) {
+            if ((mr.jit.full_rejects >= 32U && jit_win_instrs >= 16000000ULL) ||
+                (mr.jit.warm_hot_cnt >= 96U && jit_win_instrs >= 16000000ULL)) {
                 mvpu_jit_repack(&mr.jit, ram, ram_size);
                 jit_win_instrs = 0ULL;
             }
@@ -724,8 +723,8 @@ int main(int argc, char **argv)
                 if (ctrls[h]->jit_enable)
                     mvpu_jit_record_hot(&g_host_jit, ram, ram_size, ctrls[h]->jit_hot_pc, MVPU64_JIT_HOT_N);
             }
-            if ((g_host_jit.full_rejects >= 16U && jit_win_instrs >= 2000000ULL) ||
-                (g_host_jit.warm_hot_cnt >= 96U && jit_win_instrs >= 8000000ULL)) {
+            if ((g_host_jit.full_rejects >= 32U && jit_win_instrs >= 16000000ULL) ||
+                (g_host_jit.warm_hot_cnt >= 96U && jit_win_instrs >= 16000000ULL)) {
                 mvpu_jit_repack(&g_host_jit, ram, ram_size);
                 jit_win_instrs = 0ULL;
             }

@@ -1124,7 +1124,7 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
             br_skip = jit_e_br_ph(e);
             uint32_t blen = done_so_far + 1U;
             jit_e_addi(e, R_S5, R_S5, (int32_t)blen);
-            jit_e_li32(e, R_T0, blen + 48U);
+            jit_e_li32(e, R_T0, blen * 2U);
             uint32_t b_exit = jit_e_br_ph(e);
             jit_e_addi(e, R_S4, R_S4, -(int32_t)blen);
             uint32_t j_loop = jit_e_br_ph(e);
@@ -1575,7 +1575,7 @@ static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
                 jit_patch_j_imem(&pb, js->patches[i].site_off, imem_entry);
             } else {
                 jit_e_li32_fixed(&pb, R_A2, packed);
-                jit_emit_jal_off(&pb, R_ZERO, MVPU64_JIT_DISPATCH_OFF);
+                jit_emit_jal_off(&pb, R_A1, MVPU64_JIT_DISPATCH_OFF);
             }
             if (pp <= MVPU64_JIT_HOT_SLOTS)
                 jit_mark_hot_range_dirty(js, js->patches[i].site_off, js->patches[i].site_off + 12U);
