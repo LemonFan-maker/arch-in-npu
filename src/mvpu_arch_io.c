@@ -1,0 +1,1001 @@
+#include "mvpu_arch_internal.h"
+#include "softfp.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <linux/if.h>
+#include <linux/if_tun.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <termios.h>
+#include <unistd.h>
+
+volatile sig_atomic_t g_stop = 0;
+static struct termios g_orig_term;
+static int g_term_raw = 0;
+int g_listen_fd = -1;
+int g_client_fd = -1;
+int g_log_fd = -1;
+static uint8_t g_hist[16384];
+static size_t g_hist_head = 0;
+static size_t g_hist_len = 0;
+
+static void hist_push(const uint8_t *data, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        g_hist[g_hist_head] = data[i];
+        g_hist_head = (g_hist_head + 1U) & (sizeof(g_hist) - 1U);
+        if (g_hist_len < sizeof(g_hist))
+            g_hist_len++;
+    }
+}
+
+static void sock_write_all(int fd, const uint8_t *buf, size_t n)
+{
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = send(fd, buf + off, n - off, MSG_NOSIGNAL);
+        if (w <= 0) {
+            if (w < 0 && (errno == EINTR))
+                continue;
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                return;
+            if (fd == g_client_fd) {
+                close(g_client_fd);
+                g_client_fd = -1;
+            }
+            return;
+        }
+        off += (size_t)w;
+    }
+}
+
+static void hist_replay(int fd)
+{
+    if (g_hist_len == 0)
+        return;
+    size_t cap = sizeof(g_hist);
+    size_t replay = g_hist_len > 1024U ? 1024U : g_hist_len;
+    size_t start = (g_hist_head + cap - replay) & (cap - 1U);
+    if (start + replay <= cap) {
+        sock_write_all(fd, g_hist + start, replay);
+    } else {
+        size_t first = cap - start;
+        sock_write_all(fd, g_hist + start, first);
+        sock_write_all(fd, g_hist, replay - first);
+    }
+}
+
+int sock_listen_open(const char *path)
+{
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(sa.sun_path)) {
+        close(fd);
+        return -1;
+    }
+    strcpy(sa.sun_path, path);
+    unlink(path);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 || listen(fd, 4) < 0) {
+        close(fd);
+        return -1;
+    }
+    chmod(path, 0666);
+    return fd;
+}
+
+void sock_poll_accept(void)
+{
+    if (g_listen_fd < 0)
+        return;
+    int cfd = accept(g_listen_fd, NULL, NULL);
+    if (cfd < 0)
+        return;
+    int fl = fcntl(cfd, F_GETFL, 0);
+    if (fl >= 0)
+        fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+    if (g_client_fd >= 0)
+        close(g_client_fd);
+    g_client_fd = cfd;
+    hist_replay(g_client_fd);
+}
+
+int run_attach_client(const char *sock_path)
+{
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        perror("socket");
+        return 1;
+    }
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    if (strlen(sock_path) >= sizeof(sa.sun_path)) {
+        fprintf(stderr, "socket path too long\n");
+        close(fd);
+        return 1;
+    }
+    strcpy(sa.sun_path, sock_path);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        fprintf(stderr, "cannot attach to %s: %s\n", sock_path, strerror(errno));
+        close(fd);
+        return 1;
+    }
+
+    setup_term_raw();
+    fprintf(stderr, "[attached to %s, press Ctrl-] to detach]\r\n", sock_path);
+
+    struct pollfd pfds[2];
+    pfds[0].fd = fd;
+    pfds[0].events = POLLIN;
+    pfds[1].fd = STDIN_FILENO;
+    pfds[1].events = POLLIN;
+
+    uint8_t buf[1024];
+    for (;;) {
+        int pr = poll(pfds, 2, -1);
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            ssize_t r = read(fd, buf, sizeof(buf));
+            if (r <= 0) {
+                fprintf(stderr, "\r\n[detached: guest exited]\r\n");
+                break;
+            }
+            ssize_t w = write(STDOUT_FILENO, buf, (size_t)r);
+            (void)w;
+        }
+        if (pfds[1].revents & POLLIN) {
+            ssize_t r = read(STDIN_FILENO, buf, sizeof(buf));
+            if (r <= 0)
+                break;
+            int detach = 0;
+            size_t send_n = 0;
+            for (ssize_t i = 0; i < r; i++) {
+                if (buf[i] == 0x1dU) { // Ctrl-]
+                    detach = 1;
+                    break;
+                }
+                buf[send_n++] = buf[i];
+            }
+            if (send_n > 0) {
+                ssize_t w = send(fd, buf, send_n, MSG_NOSIGNAL);
+                if (w < 0)
+                    break;
+            }
+            if (detach) {
+                fprintf(stderr, "\r\n[detached; Arch Linux stays running on MVPU 2.5]\r\n");
+                break;
+            }
+        }
+        if (pfds[1].revents & (POLLHUP | POLLERR))
+            break;
+    }
+
+    restore_term();
+    close(fd);
+    return 0;
+}
+
+void on_sigint(int sig)
+{
+    (void)sig;
+    g_stop = 1;
+}
+
+void restore_term(void)
+{
+    if (g_term_raw) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &g_orig_term);
+        g_term_raw = 0;
+    }
+}
+
+void setup_term_raw(void)
+{
+    if (!isatty(STDIN_FILENO))
+        return;
+    if (tcgetattr(STDIN_FILENO, &g_orig_term) == 0) {
+        struct termios raw = g_orig_term;
+        raw.c_iflag &= ~(tcflag_t)(ICRNL | IXON);
+        raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO | ISIG);
+        raw.c_cc[VMIN] = 0;
+        raw.c_cc[VTIME] = 0;
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
+            g_term_raw = 1;
+            atexit(restore_term);
+        }
+    }
+}
+
+
+struct virtq_desc {
+    uint64_t addr;
+    uint32_t len;
+    uint16_t flags;
+    uint16_t next;
+};
+
+struct virtq_used_elem {
+    uint32_t id;
+    uint32_t len;
+};
+
+struct virtio_blk_req_hdr {
+    uint32_t type;
+    uint32_t reserved;
+    uint64_t sector;
+};
+
+#define VIRTQ_DESC_F_NEXT 1U
+#define VIRTQ_DESC_F_WRITE 2U
+
+uint8_t *gpa_ptr(uint8_t *ram, uint32_t ram_size, uint64_t gpa, uint64_t len)
+{
+    if (gpa < MVPU64_RAM_BASE)
+        return NULL;
+    uint64_t off = gpa - MVPU64_RAM_BASE;
+    if (off > ram_size || len > ram_size - off)
+        return NULL;
+    return ram + off;
+}
+
+void dma_inv_add(struct mvpu_rv64_ctrl **ctrls, uint32_t num_harts,
+    uint64_t gpa, uint32_t len, uint32_t ram_size)
+{
+    if (!ctrls || !num_harts || !len || gpa < MVPU64_RAM_BASE)
+        return;
+    uint64_t rel = gpa - MVPU64_RAM_BASE;
+    if (rel >= ram_size)
+        return;
+    uint32_t base = (uint32_t)rel & ~255U;
+    uint64_t end64 = (rel + len + 255ULL) & ~255ULL;
+    uint32_t end = (end64 > ram_size) ? ram_size : (uint32_t)end64;
+    for (uint32_t h = 0; h < num_harts; h++) {
+        struct mvpu_rv64_ctrl *ch = ctrls[h];
+        uint32_t n = ch->dma_inv_n;
+        if (n > 0U && base <= ch->dma_inv_end[n - 1U] && end >= ch->dma_inv_base[n - 1U]) {
+            if (base < ch->dma_inv_base[n - 1U]) ch->dma_inv_base[n - 1U] = base;
+            if (end > ch->dma_inv_end[n - 1U]) ch->dma_inv_end[n - 1U] = end;
+        } else if (n < MVPU64_DMA_INV_MAX) {
+            ch->dma_inv_base[n] = base;
+            ch->dma_inv_end[n] = end;
+            ch->dma_inv_n = n + 1U;
+        } else {
+            ch->vlm_l2_flags |= 64U | 2U;
+        }
+    }
+}
+
+void handle_virtio_blk(struct mvpu_virtio_blk_state *b, struct mvpu_plic_state *plic,
+    uint8_t *ram, uint32_t ram_size, int disk_fd,
+    uint64_t *io_reads, uint64_t *io_writes,
+    struct mvpu_rv64_ctrl **ctrls, uint32_t num_harts)
+{
+    b->notify_pending = 0U;
+    if (!b->queue_ready || b->queue_num == 0U || b->queue_num > 128U)
+        return;
+
+    uint32_t qnum = b->queue_num;
+    uint64_t desc_gpa = ((uint64_t)b->queue_desc_hi << 32) | b->queue_desc_lo;
+    uint64_t avail_gpa = ((uint64_t)b->queue_avail_hi << 32) | b->queue_avail_lo;
+    uint64_t used_gpa = ((uint64_t)b->queue_used_hi << 32) | b->queue_used_lo;
+
+    uint8_t *desc_p = gpa_ptr(ram, ram_size, desc_gpa, (uint64_t)qnum * sizeof(struct virtq_desc));
+    uint8_t *avail_p = gpa_ptr(ram, ram_size, avail_gpa, 6U + (uint64_t)qnum * 2U);
+    uint8_t *used_p = gpa_ptr(ram, ram_size, used_gpa, 6U + (uint64_t)qnum * sizeof(struct virtq_used_elem));
+    if (!desc_p || !avail_p || !used_p)
+        return;
+
+    ram_cache_sync(desc_p, (size_t)qnum * sizeof(struct virtq_desc));
+    ram_cache_sync(avail_p, 6U + (size_t)qnum * 2U);
+    ram_cache_sync(used_p, 6U + (size_t)qnum * sizeof(struct virtq_used_elem));
+
+    struct virtq_desc *descs = (struct virtq_desc *)desc_p;
+    uint16_t avail_idx;
+    memcpy(&avail_idx, avail_p + 2, 2);
+    uint16_t used_idx;
+    memcpy(&used_idx, used_p + 2, 2);
+
+    int processed = 0;
+    while ((uint16_t)b->last_avail_idx != avail_idx) {
+        uint16_t ring_pos = (uint16_t)b->last_avail_idx % qnum;
+        uint16_t head;
+        memcpy(&head, avail_p + 4 + (size_t)ring_pos * 2U, 2);
+        b->last_avail_idx = (b->last_avail_idx + 1U) & 0xffffU;
+        if (head >= qnum)
+            continue;
+
+        struct virtq_desc d0 = descs[head];
+        uint8_t *hdr_p = gpa_ptr(ram, ram_size, d0.addr, sizeof(struct virtio_blk_req_hdr));
+        if (!hdr_p || !(d0.flags & VIRTQ_DESC_F_NEXT))
+            continue;
+        ram_cache_sync(hdr_p, sizeof(struct virtio_blk_req_hdr));
+        struct virtio_blk_req_hdr hdr;
+        memcpy(&hdr, hdr_p, sizeof(hdr));
+
+        uint64_t byte_off = hdr.sector * 512ULL;
+        uint8_t status = 0U;
+        uint32_t written = 0U;
+        uint16_t idx = d0.next;
+        int guard = 0;
+
+        while (idx < qnum && guard++ < 256) {
+            struct virtq_desc d = descs[idx];
+            int has_next = (d.flags & VIRTQ_DESC_F_NEXT) != 0;
+            uint8_t *buf = gpa_ptr(ram, ram_size, d.addr, d.len);
+            if (!buf) {
+                status = 1U;
+                break;
+            }
+            if (!has_next) {
+                buf[0] = status;
+                ram_cache_sync(buf, 1);
+                dma_inv_add(ctrls, num_harts, d.addr, 1U, ram_size);
+                written += 1U;
+                break;
+            }
+
+            if (hdr.type == 0U) { // VIRTIO_BLK_T_IN
+                if (disk_fd >= 0) {
+                    ssize_t r = pread(disk_fd, buf, d.len, (off_t)byte_off);
+                    if (r < 0) {
+                        status = 1U;
+                    } else if ((size_t)r < d.len) {
+                        memset(buf + r, 0, d.len - (size_t)r);
+                    }
+                    ram_cache_sync(buf, d.len);
+                    dma_inv_add(ctrls, num_harts, d.addr, d.len, ram_size);
+                    (*io_reads)++;
+                } else {
+                    memset(buf, 0, d.len);
+                    ram_cache_sync(buf, d.len);
+                    dma_inv_add(ctrls, num_harts, d.addr, d.len, ram_size);
+                }
+                byte_off += d.len;
+                written += d.len;
+            } else if (hdr.type == 1U) { // VIRTIO_BLK_T_OUT
+                ram_cache_sync(buf, d.len);
+                if (disk_fd >= 0) {
+                    ssize_t w = pwrite(disk_fd, buf, d.len, (off_t)byte_off);
+                    if (w != (ssize_t)d.len)
+                        status = 1U;
+                    (*io_writes)++;
+                }
+                byte_off += d.len;
+            } else if (hdr.type == 4U) { // VIRTIO_BLK_T_FLUSH
+                if (disk_fd >= 0)
+                    fdatasync(disk_fd);
+            } else if (hdr.type == 8U) { // VIRTIO_BLK_T_GET_ID
+                const char *id = "mvpu25-f2fs-vda";
+                size_t cp = strlen(id);
+                if (cp > d.len) cp = d.len;
+                memset(buf, 0, d.len);
+                memcpy(buf, id, cp);
+                ram_cache_sync(buf, d.len);
+                dma_inv_add(ctrls, num_harts, d.addr, d.len, ram_size);
+                written += d.len;
+            } else {
+                status = 2U;
+            }
+            idx = d.next;
+        }
+
+        struct virtq_used_elem ue;
+        ue.id = head;
+        ue.len = written;
+        uint16_t upos = used_idx % qnum;
+        memcpy(used_p + 4 + (size_t)upos * sizeof(ue), &ue, sizeof(ue));
+        used_idx++;
+        processed = 1;
+    }
+
+    if (processed) {
+        memcpy(used_p + 2, &used_idx, 2);
+        uint32_t used_sz = 6U + qnum * (uint32_t)sizeof(struct virtq_used_elem);
+        ram_cache_sync(used_p, used_sz);
+        dma_inv_add(ctrls, num_harts, used_gpa, used_sz, ram_size);
+        b->interrupt_status |= 1U;
+        plic->pending |= (1U << 1);
+    }
+}
+
+int tap_open(const char *ifname)
+{
+    int fd = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
+    if (fd < 0)
+        fd = open("/dev/tun", O_RDWR | O_NONBLOCK);
+    if (fd < 0)
+        return -1;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    ifr.ifr_flags = IFF_TAP | IFF_NO_PI;
+    if (ifname && ifname[0])
+        strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
+    if (ioctl(fd, TUNSETIFF, &ifr) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+void handle_virtio_net_tx(struct mvpu_virtio_net_state *n, struct mvpu_plic_state *plic,
+    uint8_t *ram, uint32_t ram_size, int tap_fd, uint64_t *net_tx)
+{
+    struct mvpu_virtio_vq *q = &n->q[1];
+    n->notify_mask &= ~2U;
+    if (!q->ready || q->num == 0U || q->num > 64U)
+        return;
+
+    uint32_t qnum = q->num;
+    uint64_t desc_gpa = ((uint64_t)q->desc_hi << 32) | q->desc_lo;
+    uint64_t avail_gpa = ((uint64_t)q->avail_hi << 32) | q->avail_lo;
+    uint64_t used_gpa = ((uint64_t)q->used_hi << 32) | q->used_lo;
+
+    uint8_t *desc_p = gpa_ptr(ram, ram_size, desc_gpa, (uint64_t)qnum * sizeof(struct virtq_desc));
+    uint8_t *avail_p = gpa_ptr(ram, ram_size, avail_gpa, 6U + (uint64_t)qnum * 2U);
+    uint8_t *used_p = gpa_ptr(ram, ram_size, used_gpa, 6U + (uint64_t)qnum * sizeof(struct virtq_used_elem));
+    if (!desc_p || !avail_p || !used_p)
+        return;
+
+    ram_cache_sync(desc_p, (size_t)qnum * sizeof(struct virtq_desc));
+    ram_cache_sync(avail_p, 6U + (size_t)qnum * 2U);
+    ram_cache_sync(used_p, 6U + (size_t)qnum * sizeof(struct virtq_used_elem));
+
+    struct virtq_desc *descs = (struct virtq_desc *)desc_p;
+    uint16_t avail_idx, used_idx;
+    memcpy(&avail_idx, avail_p + 2, 2);
+    memcpy(&used_idx, used_p + 2, 2);
+
+    int processed = 0;
+    uint8_t pkt[2048];
+    while ((uint16_t)q->last_avail_idx != avail_idx) {
+        uint16_t rpos = (uint16_t)q->last_avail_idx % qnum;
+        uint16_t head;
+        memcpy(&head, avail_p + 4 + (size_t)rpos * 2U, 2);
+        q->last_avail_idx = (q->last_avail_idx + 1U) & 0xffffU;
+        if (head >= qnum)
+            continue;
+
+        size_t total = 0;
+        uint16_t idx = head;
+        int guard = 0;
+        while (idx < qnum && guard++ < 64) {
+            struct virtq_desc d = descs[idx];
+            uint8_t *buf = gpa_ptr(ram, ram_size, d.addr, d.len);
+            if (buf && total < sizeof(pkt)) {
+                ram_cache_sync(buf, d.len);
+                size_t cp = d.len;
+                if (total + cp > sizeof(pkt))
+                    cp = sizeof(pkt) - total;
+                memcpy(pkt + total, buf, cp);
+                total += cp;
+            }
+            if (!(d.flags & VIRTQ_DESC_F_NEXT))
+                break;
+            idx = d.next;
+        }
+
+        // skip virtio hdr
+        if (tap_fd >= 0 && total > 12U) {
+            ssize_t w = write(tap_fd, pkt + 12U, total - 12U);
+            if (w > 0)
+                (*net_tx)++;
+        }
+
+        struct virtq_used_elem ue = { head, 0U };
+        uint16_t upos = used_idx % qnum;
+        memcpy(used_p + 4 + (size_t)upos * sizeof(ue), &ue, sizeof(ue));
+        used_idx++;
+        processed = 1;
+    }
+
+    if (processed) {
+        memcpy(used_p + 2, &used_idx, 2);
+        ram_cache_sync(used_p, 6U + (size_t)qnum * sizeof(struct virtq_used_elem));
+        n->interrupt_status |= 1U;
+        plic->pending |= (1U << 2);
+    }
+}
+
+void handle_virtio_net_rx(struct mvpu_virtio_net_state *n, struct mvpu_plic_state *plic,
+    uint8_t *ram, uint32_t ram_size, int tap_fd, uint64_t *net_rx)
+{
+    if (tap_fd < 0)
+        return;
+    struct mvpu_virtio_vq *q = &n->q[0];
+    if (!q->ready || q->num == 0U || q->num > 64U)
+        return;
+
+    uint32_t qnum = q->num;
+    uint64_t desc_gpa = ((uint64_t)q->desc_hi << 32) | q->desc_lo;
+    uint64_t avail_gpa = ((uint64_t)q->avail_hi << 32) | q->avail_lo;
+    uint64_t used_gpa = ((uint64_t)q->used_hi << 32) | q->used_lo;
+
+    uint8_t *desc_p = gpa_ptr(ram, ram_size, desc_gpa, (uint64_t)qnum * sizeof(struct virtq_desc));
+    uint8_t *avail_p = gpa_ptr(ram, ram_size, avail_gpa, 6U + (uint64_t)qnum * 2U);
+    uint8_t *used_p = gpa_ptr(ram, ram_size, used_gpa, 6U + (uint64_t)qnum * sizeof(struct virtq_used_elem));
+    if (!desc_p || !avail_p || !used_p)
+        return;
+
+    ram_cache_sync(desc_p, (size_t)qnum * sizeof(struct virtq_desc));
+    ram_cache_sync(avail_p, 6U + (size_t)qnum * 2U);
+    ram_cache_sync(used_p, 6U + (size_t)qnum * sizeof(struct virtq_used_elem));
+
+    struct virtq_desc *descs = (struct virtq_desc *)desc_p;
+    uint16_t avail_idx, used_idx;
+    memcpy(&avail_idx, avail_p + 2, 2);
+    memcpy(&used_idx, used_p + 2, 2);
+
+    int processed = 0;
+    uint8_t frame[2048];
+    while ((uint16_t)q->last_avail_idx != avail_idx && processed < 8) {
+        ssize_t r = read(tap_fd, frame + 12U, sizeof(frame) - 12U);
+        if (r <= 0)
+            break;
+        memset(frame, 0, 12U);
+        size_t total = (size_t)r + 12U;
+
+        uint16_t rpos = (uint16_t)q->last_avail_idx % qnum;
+        uint16_t head;
+        memcpy(&head, avail_p + 4 + (size_t)rpos * 2U, 2);
+        q->last_avail_idx = (q->last_avail_idx + 1U) & 0xffffU;
+        if (head >= qnum)
+            continue;
+
+        size_t off = 0;
+        uint16_t idx = head;
+        int guard = 0;
+        while (idx < qnum && off < total && guard++ < 64) {
+            struct virtq_desc d = descs[idx];
+            uint8_t *buf = gpa_ptr(ram, ram_size, d.addr, d.len);
+            if (buf) {
+                size_t cp = total - off;
+                if (cp > d.len) cp = d.len;
+                memcpy(buf, frame + off, cp);
+                ram_cache_sync(buf, cp);
+                off += cp;
+            }
+            if (!(d.flags & VIRTQ_DESC_F_NEXT))
+                break;
+            idx = d.next;
+        }
+
+        struct virtq_used_elem ue = { head, (uint32_t)off };
+        uint16_t upos = used_idx % qnum;
+        memcpy(used_p + 4 + (size_t)upos * sizeof(ue), &ue, sizeof(ue));
+        used_idx++;
+        (*net_rx)++;
+        processed++;
+    }
+
+    if (processed) {
+        memcpy(used_p + 2, &used_idx, 2);
+        ram_cache_sync(used_p, 6U + (size_t)qnum * sizeof(struct virtq_used_elem));
+        n->interrupt_status |= 1U;
+        plic->pending |= (1U << 2);
+    }
+}
+
+void handle_mdla(
+#ifndef HOST_SIM
+    struct mvpu_arch_runner *mr,
+#endif
+    struct mvpu_mdla_mmio_state *m, uint8_t *ram, uint32_t ram_size, uint64_t *mdla_calls)
+{
+    m->doorbell = 0U;
+    m->status = 0xffffffffU;
+    m->ip_us = 0U;
+    m->cores = 0U;
+
+    uint32_t op = m->op;
+    uint32_t dm = m->dim_m;
+    uint32_t dk = m->dim_k;
+    uint32_t dn = m->dim_n;
+
+#ifdef HOST_SIM
+    if (op == 1U || op == 2U) {
+        size_t sz_in = (size_t)dm * dk;
+        size_t sz_wt = (size_t)dn * dk;
+        size_t sz_out = (size_t)dm * dn;
+        const int8_t *a = (const int8_t *)gpa_ptr(ram, ram_size, m->src_gpa, sz_in);
+        const int8_t *b = (const int8_t *)gpa_ptr(ram, ram_size, m->wt_gpa, sz_wt);
+        int8_t *c = (int8_t *)gpa_ptr(ram, ram_size, m->dst_gpa, sz_out);
+        if (!a || !b || !c || !dm || !dk || !dn)
+            return;
+        int8_t *b_unpacked = NULL;
+        const int8_t *b_use = b;
+        if (op == 1U) {
+            // unpack weights
+            b_unpacked = malloc(sz_wt);
+            if (!b_unpacked) return;
+            uint32_t k_blks = dk >> 4;
+            uint32_t nbanks = dn >> 4;
+            for (uint32_t co = 0; co < dn; co++) {
+                uint32_t bank = co >> 4;
+                uint32_t quad = (co >> 2) & 3U;
+                uint32_t lane = co & 3U;
+                uint32_t grp = quad * nbanks + bank;
+                for (uint32_t cib = 0; cib < k_blks; cib++) {
+                    uint32_t chunk = grp * (k_blks * 4U) + cib * 4U + lane;
+                    memcpy(b_unpacked + (size_t)co * dk + (size_t)cib * 16U,
+                        b + (size_t)chunk * 16U, 16U);
+                }
+            }
+            b_use = b_unpacked;
+        }
+        uint64_t t0 = now_us();
+        for (uint32_t r = 0; r < dm; r++) {
+            for (uint32_t col = 0; col < dn; col++) {
+                int32_t acc = 0;
+                for (uint32_t j = 0; j < dk; j++)
+                    acc += (int32_t)a[(size_t)r * dk + j] * (int32_t)b_use[(size_t)col * dk + j];
+                c[(size_t)r * dn + col] = mdla5_requant_i8(acc, (int32_t)m->mult, m->shift);
+            }
+        }
+        uint64_t dt = now_us() - t0;
+        free(b_unpacked);
+        m->status = 0U;
+        m->ip_us = dt ? (uint32_t)dt : 1U;
+        m->cores = 0xfU;
+        (*mdla_calls)++;
+    }
+#else
+    struct apu_buf raw_code;
+    int use_raw_code = 0;
+    struct apu_buf *code_buf = &mr->mdla_code;
+    uint32_t cmd_bytes = MDLA5_CMD_BYTES;
+    if (op == 1U || op == 2U) {
+        size_t sz_in = (size_t)dm * dk;
+        size_t sz_wt = (size_t)dn * dk;
+        size_t sz_out = (size_t)dm * dn;
+        uint8_t *p_in = gpa_ptr(ram, ram_size, m->src_gpa, sz_in);
+        uint8_t *p_wt = gpa_ptr(ram, ram_size, m->wt_gpa, sz_wt);
+        uint8_t *p_out = gpa_ptr(ram, ram_size, m->dst_gpa, sz_out);
+        if (!p_in || !p_wt || !p_out)
+            return;
+
+        struct mdla5_gemm_desc d;
+        memset(&d, 0, sizeof(d));
+        uint32_t h = dm, w = 1U;
+        for (uint32_t f = 16U; f >= 2U; f--) {
+            if ((dm % f) == 0U && (dm / f) >= 2U) {
+                w = f;
+                h = dm / f;
+                break;
+            }
+        }
+        d.h = h;
+        d.w = w;
+        d.k = dk;
+        d.n = dn;
+        d.mult = m->mult;
+        d.shift = m->shift;
+        d.iova_in = mr->m_ram.iova + (m->src_gpa - MVPU64_RAM_BASE);
+        d.iova_out = mr->m_ram.iova + (m->dst_gpa - MVPU64_RAM_BASE);
+
+        if (op == 1U) {
+            d.iova_w = mr->m_ram.iova + (m->wt_gpa - MVPU64_RAM_BASE);
+        } else {
+            if (sz_wt > mr->mdla_wt_cap)
+                return;
+            ram_cache_sync(p_wt, sz_wt);
+            mdla5_pack_weights_i8((const int8_t *)p_wt, (int8_t *)mr->mdla_wt.vaddr, dn, dk);
+            apu_buf_sync(&mr->mdla_wt, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+            d.iova_w = mr->mdla_wt.iova;
+        }
+
+        if (mdla5_emit_gemm_i8((uint32_t *)code_buf->vaddr, &d) < 0)
+            return;
+        cmd_bytes = MDLA5_CMD_BYTES;
+    } else if (op == 3U) {
+        if (dm == 0U || dm > 65536U || (dm & 3U))
+            return;
+        uint8_t *p_cmd = gpa_ptr(ram, ram_size, m->src_gpa, dm);
+        if (!p_cmd)
+            return;
+        if (apu_buf_alloc(&mr->ctx, dm, 0x100, 0x3, &raw_code) < 0)
+            return;
+        use_raw_code = 1;
+        code_buf = &raw_code;
+        ram_cache_sync(p_cmd, dm);
+        memcpy(code_buf->vaddr, p_cmd, dm);
+        cmd_bytes = dm;
+    } else {
+        return;
+    }
+
+    uint32_t *hdr = (uint32_t *)mr->mdla_hdr.vaddr;
+    memset(hdr, 0, 0x20);
+    hdr[1] = MDLA_MAGIC_PLAY;
+    hdr[5] = 3U;
+    memset(mr->mdla_out.vaddr, 0, 0x10);
+    memset(mr->mdla_meta.vaddr, 0, 0x264);
+
+    apu_buf_sync(&mr->mdla_hdr, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+    apu_buf_sync(&mr->mdla_out, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+    apu_buf_sync(code_buf, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+    apu_buf_sync(&mr->mdla_meta, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+
+    struct mdw_subcmd_cmdbuf cbs[4];
+    memset(cbs, 0, sizeof(cbs));
+    cbs[0].handle = mr->mdla_hdr.dmabuf_fd;
+    cbs[0].size = 0x20;
+    cbs[0].align = 0x100;
+    cbs[0].direction = MDW_CB_IN;
+    cbs[1].handle = mr->mdla_out.dmabuf_fd;
+    cbs[1].size = 0x10;
+    cbs[1].align = 0x100;
+    cbs[1].direction = MDW_CB_OUT;
+    cbs[2].handle = code_buf->dmabuf_fd;
+    cbs[2].size = cmd_bytes;
+    cbs[2].align = 0x100;
+    cbs[2].direction = MDW_CB_IN;
+    cbs[3].handle = mr->mdla_meta.dmabuf_fd;
+    cbs[3].size = 0x264;
+    cbs[3].align = 0x264;
+    cbs[3].direction = MDW_CB_BIDIR;
+
+    struct mdw_subcmd_info sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.type = MDLA_DEV_TYPE;
+    sc.boost = 100;
+    sc.max_boost = 100;
+    sc.num_cmdbufs = 4;
+    sc.cmdbufs = (uint64_t)(uintptr_t)cbs;
+
+    struct mdw_cmd_exec_info cinfo;
+    struct mdw_subcmd_exec_info scinfo;
+    int ret = apu_cmd_run_single(&mr->ctx, &sc, &cinfo, &scinfo, 5000);
+    if (use_raw_code)
+        apu_buf_free(&mr->ctx, &raw_code);
+    if (ret == 0 && cinfo.ret == 0 && scinfo.ret == 0) {
+        m->status = 0U;
+        m->ip_us = scinfo.ip_time;
+        m->cores = scinfo.executed_core_bitmap;
+        (*mdla_calls)++;
+    } else {
+        fprintf(stderr, "\n[mdla err] ret=%d cinfo=%" PRId64 " sc=%d\n", ret, cinfo.ret, scinfo.ret);
+        m->status = (uint32_t)(scinfo.ret ? scinfo.ret : (cinfo.ret ? (int)cinfo.ret : ret));
+    }
+#endif
+}
+
+void drain_tx(struct mvpu_rv64_ctrl *ctrl, const char *stop_str, int *hit_stop)
+{
+    static char tail_win[128];
+    static size_t tail_len = 0;
+    uint8_t out[MVPU64_TX_SIZE];
+    size_t n = 0;
+
+    while (ctrl->tx_tail != ctrl->tx_head) {
+        uint8_t ch = ctrl->tx_buf[ctrl->tx_tail];
+        ctrl->tx_tail = (ctrl->tx_tail + 1U) & MVPU64_TX_MASK;
+        out[n++] = ch;
+        if (stop_str) {
+            if (tail_len < sizeof(tail_win) - 1U) {
+                tail_win[tail_len++] = (char)ch;
+            } else {
+                memmove(tail_win, tail_win + 1, sizeof(tail_win) - 2U);
+                tail_win[sizeof(tail_win) - 2U] = (char)ch;
+            }
+            tail_win[tail_len] = '\0';
+            if (strstr(tail_win, stop_str))
+                *hit_stop = 1;
+        }
+    }
+    if (n > 0) {
+        hist_push(out, n);
+        if (g_listen_fd >= 0) {
+            if (g_log_fd >= 0) {
+                ssize_t lw = write(g_log_fd, out, n);
+                (void)lw;
+            }
+            if (g_client_fd >= 0)
+                sock_write_all(g_client_fd, out, n);
+        } else {
+            ssize_t w = write(STDOUT_FILENO, out, n);
+            (void)w;
+        }
+    }
+}
+
+void feed_rx(struct mvpu_rv64_ctrl *ctrl, const char *auto_cmd, size_t *auto_pos)
+{
+    if (auto_cmd && auto_cmd[*auto_pos]) {
+        while (auto_cmd[*auto_pos]) {
+            uint32_t next = (ctrl->rx_head + 1U) & MVPU64_RX_MASK;
+            if (next == ctrl->rx_tail)
+                break;
+            uint8_t ch = (uint8_t)auto_cmd[*auto_pos];
+            if (ch == '\\' && auto_cmd[*auto_pos + 1] == 'n') {
+                ch = '\n';
+                (*auto_pos) += 2;
+            } else {
+                (*auto_pos)++;
+            }
+            ctrl->rx_buf[ctrl->rx_head] = ch;
+            ctrl->rx_head = next;
+        }
+        return;
+    }
+
+    if (g_listen_fd >= 0) {
+        sock_poll_accept();
+        if (g_client_fd >= 0) {
+            uint8_t buf[128];
+            ssize_t r = read(g_client_fd, buf, sizeof(buf));
+            if (r > 0) {
+                for (ssize_t i = 0; i < r; i++) {
+                    uint32_t next = (ctrl->rx_head + 1U) & MVPU64_RX_MASK;
+                    if (next == ctrl->rx_tail)
+                        break;
+                    ctrl->rx_buf[ctrl->rx_head] = buf[i];
+                    ctrl->rx_head = next;
+                }
+            } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                close(g_client_fd);
+                g_client_fd = -1;
+            }
+        }
+        return;
+    }
+
+    int avail = 0;
+    if (ioctl(STDIN_FILENO, FIONREAD, &avail) == 0 && avail > 0) {
+        uint8_t buf[64];
+        if (avail > (int)sizeof(buf))
+            avail = (int)sizeof(buf);
+        ssize_t r = read(STDIN_FILENO, buf, (size_t)avail);
+        for (ssize_t i = 0; i < r; i++) {
+            uint8_t ch = buf[i];
+            if (ch == 0x1dU) { // detach
+                g_stop = 1;
+                return;
+            }
+            uint32_t next = (ctrl->rx_head + 1U) & MVPU64_RX_MASK;
+            if (next == ctrl->rx_tail)
+                break;
+            ctrl->rx_buf[ctrl->rx_head] = ch;
+            ctrl->rx_head = next;
+        }
+    }
+}
+
+static int host_exec_fp(struct mvpu_rv64_cpu *c, uint32_t ir)
+{
+    uint32_t op = ir & 0x7fU;
+    uint32_t rd = (ir >> 7) & 0x1fU;
+    uint32_t f3 = (ir >> 12) & 7U;
+    uint32_t rs1 = (ir >> 15) & 0x1fU;
+    uint32_t rs2 = (ir >> 20) & 0x1fU;
+    uint32_t rs3 = (ir >> 27) & 0x1fU;
+    uint32_t fmt = (ir >> 25) & 3U;
+
+    if (op == 0x43U || op == 0x47U || op == 0x4bU || op == 0x4fU) {
+        uint64_t a = fmt ? c->f[rs1] : f32_to_f64(F32_UNBOX(c->f[rs1]));
+        uint64_t b = fmt ? c->f[rs2] : f32_to_f64(F32_UNBOX(c->f[rs2]));
+        uint64_t d = fmt ? c->f[rs3] : f32_to_f64(F32_UNBOX(c->f[rs3]));
+        uint64_t p = f64_mul(a, b);
+        if (op == 0x4bU || op == 0x4fU) p ^= (1ULL << 63);
+        if (op == 0x47U || op == 0x4bU) d ^= (1ULL << 63);
+        uint64_t r = f64_add(p, d);
+        c->f[rd] = fmt ? r : F32_BOX(f64_to_f32(r));
+        return 0;
+    }
+    if (op != 0x53U)
+        return 2;
+
+    uint32_t f5 = ir >> 27;
+    uint64_t a = fmt ? c->f[rs1] : f32_to_f64(F32_UNBOX(c->f[rs1]));
+    uint64_t b = fmt ? c->f[rs2] : f32_to_f64(F32_UNBOX(c->f[rs2]));
+
+    switch (f5) {
+    case 0x00: { uint64_t r = f64_add(a, b); c->f[rd] = fmt ? r : F32_BOX(f64_to_f32(r)); break; }
+    case 0x01: { uint64_t r = f64_sub(a, b); c->f[rd] = fmt ? r : F32_BOX(f64_to_f32(r)); break; }
+    case 0x02: { uint64_t r = f64_mul(a, b); c->f[rd] = fmt ? r : F32_BOX(f64_to_f32(r)); break; }
+    case 0x03: { uint64_t r = f64_div(a, b); c->f[rd] = fmt ? r : F32_BOX(f64_to_f32(r)); break; }
+    case 0x0b: { uint64_t r = f64_sqrt(a); c->f[rd] = fmt ? r : F32_BOX(f64_to_f32(r)); break; }
+    case 0x04:
+        if (fmt == 0U) {
+            uint32_t u1 = F32_UNBOX(c->f[rs1]), u2 = F32_UNBOX(c->f[rs2]);
+            uint32_t s = (f3 == 0U) ? (u2 & 0x80000000U) : ((f3 == 1U) ? ((~u2) & 0x80000000U) : ((u1 ^ u2) & 0x80000000U));
+            c->f[rd] = F32_BOX((u1 & 0x7fffffffU) | s);
+        } else {
+            uint64_t u1 = c->f[rs1], u2 = c->f[rs2];
+            uint64_t s = (f3 == 0U) ? (u2 & (1ULL << 63)) : ((f3 == 1U) ? ((~u2) & (1ULL << 63)) : ((u1 ^ u2) & (1ULL << 63)));
+            c->f[rd] = (u1 & 0x7fffffffffffffffULL) | s;
+        }
+        break;
+    case 0x05: {
+        int an = f64_is_nan(a), bn = f64_is_nan(b);
+        uint64_t r;
+        if (an && bn) r = F64_QNAN;
+        else if (an) r = b;
+        else if (bn) r = a;
+        else if (f64_cmp_eq(a, b)) r = (f3 == 0U) ? (a | b) : (a & b);
+        else r = (f3 == 0U) ? (f64_cmp_lt(a, b) ? a : b) : (f64_cmp_lt(b, a) ? a : b);
+        c->f[rd] = fmt ? r : F32_BOX(f64_to_f32(r));
+        break;
+    }
+    case 0x08:
+        if (fmt == 0U) c->f[rd] = F32_BOX(f64_to_f32(c->f[rs1]));
+        else c->f[rd] = f32_to_f64(F32_UNBOX(c->f[rs1]));
+        break;
+    case 0x14: {
+        uint64_t r = 0ULL;
+        if (f3 == 2U) r = f64_cmp_eq(a, b) ? 1ULL : 0ULL;
+        else if (f3 == 1U) r = f64_cmp_lt(a, b) ? 1ULL : 0ULL;
+        else if (f3 == 0U) r = (f64_cmp_lt(a, b) || f64_cmp_eq(a, b)) ? 1ULL : 0ULL;
+        if (rd) c->x[rd] = r;
+        break;
+    }
+    case 0x18: {
+        int is_u = (rs2 & 1U) != 0U;
+        int is_32 = (rs2 < 2U);
+        int64_t r = f64_to_i64(a, is_u, is_32);
+        if (rd) c->x[rd] = (uint64_t)r;
+        break;
+    }
+    case 0x1a: {
+        uint64_t r;
+        if (rs2 == 0U) r = i64_to_f64((int64_t)(int32_t)c->x[rs1]);
+        else if (rs2 == 1U) r = u64_to_f64((uint64_t)(uint32_t)c->x[rs1]);
+        else if (rs2 == 2U) r = i64_to_f64((int64_t)c->x[rs1]);
+        else r = u64_to_f64(c->x[rs1]);
+        c->f[rd] = fmt ? r : F32_BOX(f64_to_f32(r));
+        break;
+    }
+    case 0x1c:
+        if (f3 == 0U) {
+            if (rd) c->x[rd] = fmt ? c->f[rs1] : (uint64_t)(int64_t)(int32_t)c->f[rs1];
+        } else if (f3 == 1U) {
+            if (rd) c->x[rd] = f64_class(a);
+        }
+        break;
+    case 0x1e:
+        c->f[rd] = fmt ? c->x[rs1] : F32_BOX((uint32_t)c->x[rs1]);
+        break;
+    default:
+        return 2;
+    }
+    return 0;
+}
+
+void host_handle_cold_insn(struct mvpu_rv64_ctrl *ch)
+{
+    struct mvpu_rv64_cpu *c = &ch->cpu;
+    uint32_t ir = (uint32_t)ch->sbi_req_a0;
+    uint32_t ilen = (uint32_t)ch->sbi_req_a1;
+    int err = host_exec_fp(c, ir);
+    if (!err) {
+        c->pc += ilen;
+        c->cycle++;
+    } else {
+        c->sepc = c->pc;
+        c->scause = (uint64_t)err;
+        c->stval = ir;
+        uint64_t st = c->sstatus;
+        uint64_t sie = (st >> 1) & 1ULL;
+        st = (st & ~((1ULL << 1) | (1ULL << 5) | (1ULL << 8))) | (sie << 5) | ((uint64_t)(c->priv & 1U) << 8);
+        c->sstatus = st;
+        c->priv = 1U;
+        c->pc = c->stvec & ~3ULL;
+    }
+    ch->exit_code = MVPU64_EXIT_BUDGET;
+}
+

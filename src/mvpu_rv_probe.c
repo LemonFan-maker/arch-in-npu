@@ -159,7 +159,6 @@ static int mvpu25_exec(struct apu_ctx *ctx, const uint8_t *code, size_t code_len
 
 static int test_baseline_sram(struct apu_ctx *ctx)
 {
-    // sram rw probe
     const char *src =
         "{ u.ld4 u0, [arg_base + 0].arg ; u.movi u31, 0x0000 ; v.movi v0, 0x0000 }\n"
         "{ u.movi u30, 0x0fec ; v.cmp.eq.s m1, l_id_x, v0 }\n"
@@ -170,7 +169,7 @@ static int test_baseline_sram(struct apu_ctx *ctx)
         "u.mov u9, lm_base\n"
         "u.mov u10, pm_base\n"
         "u.mov u11, gcc\n"
-        // dump u5..u11
+        // Vector argument registers
         "v.mov32 v8:v9, u0 @m1\n"
         "v.mov32 v4:v5, u5 @m1\n"
         "v.st32i v4:v5, [v8 + 0] @m1\n"
@@ -186,12 +185,11 @@ static int test_baseline_sram(struct apu_ctx *ctx)
         "v.st32i v4:v5, [v8 + 20] @m1\n"
         "v.mov32 v4:v5, u11 @m1\n"
         "v.st32i v4:v5, [v8 + 24] @m1\n"
-        // rv32 sram store
         "u.movi u12, 0x0f00\n"
         "rv.u2x x5, u12\n"
         "rv.lui x6, 0x13579\n"
         "rv.addi x6, x6, 0x246\n"
-        ".word 0x0062a023\n" // sw x6, 0(x5)
+        ".word 0x0062a023\n"
         "u.ld1 u13, [u12 + 0]\n"
         "v.mov32 v4:v5, u13 @m1\n"
         "v.st32i v4:v5, [v8 + 28] @m1\n"
@@ -230,19 +228,18 @@ static int test_baseline_sram(struct apu_ctx *ctx)
 
 static int test_rv32_c_dram(struct apu_ctx *ctx)
 {
-    // call rv32im stub
     const char *stub_src =
         "{ u.ld4 u0, [arg_base + 0].arg ; u.movi u31, 0x0000 }\n"
         "u.movi u30, 0x0fec\n"
         "{ u.st1 u31, [u30 + 0] ; u.mov u4, rv_stack }\n"
-        // save ra, call 0x80
-        ".word 0x00008913\n" // addi s2, ra, 0
+        // Call IMEM stub
+        ".word 0x00008913\n"
         "rv.u2x a0, u0\n"
         "rv.u2x a1, u1\n"
         "rv.u2x a2, u4\n"
-        ".word 0x00010693\n" // addi a3, sp, 0
+        ".word 0x00010693\n"
         "rv.jal ra, 0x80\n"
-        ".word 0x00090093\n" // addi ra, s2, 0
+        ".word 0x00090093\n"
         "u.eop\n"
         "rv.ret\n";
 
@@ -289,7 +286,6 @@ static int test_rv32_c_dram(struct apu_ctx *ctx)
 
 static int test_loop_bench(struct apu_ctx *ctx, uint32_t iters)
 {
-    // sum loop
     const char *src =
         "{ u.ld4 u0, [arg_base + 0].arg ; u.movi u31, 0x0000 }\n"
         "u.movi u30, 0x0fec\n"
@@ -301,7 +297,7 @@ static int test_loop_bench(struct apu_ctx *ctx, uint32_t iters)
         "rv.add x6, x6, x5\n"
         "rv.addi x5, x5, -1\n"
         "rv.bne x5, zero, loop\n"
-        ".word 0x0063a023\n" // sw x6, 0(x7)
+        ".word 0x0063a023\n"
         "u.eop\n"
         "rv.ret\n";
 
@@ -336,17 +332,16 @@ static int test_loop_bench(struct apu_ctx *ctx, uint32_t iters)
 
 static int test_exec_dram(struct apu_ctx *ctx)
 {
-    // dram jalr test
     const char *stub_src =
         "{ u.ld4 u0, [arg_base + 0].arg ; u.movi u31, 0x0000 }\n"
         "u.movi u30, 0x0fec\n"
         "u.st1 u31, [u30 + 0]\n"
-        ".word 0x00008913\n" // addi s2, ra, 0
+        ".word 0x00008913\n"
         "rv.u2x a0, u0\n"
         "rv.u2x a1, u1\n"
-        "rv.u2x t0, u2\n" // dram code iova
-        ".word 0x000280e7\n" // jalr ra, 0(t0)
-        ".word 0x00090093\n" // addi ra, s2, 0
+        "rv.u2x t0, u2\n" // DRAM code IOVA
+        ".word 0x000280e7\n"
+        ".word 0x00090093\n"
         "u.eop\n"
         "rv.ret\n";
 
@@ -365,12 +360,11 @@ static int test_exec_dram(struct apu_ctx *ctx)
     memset(bo.vaddr, 0, 4096);
     memset(bcode.vaddr, 0, 4096);
 
-    // dram stub
     uint32_t *dc = (uint32_t *)bcode.vaddr;
-    dc[0] = 0x77777337U; // lui t1, 0x77777
-    dc[1] = 0x12330313U; // addi t1, t1, 0x123
-    dc[2] = 0x00652023U; // sw t1, 0(a0)
-    dc[3] = 0x00008067U; // ret
+    dc[0] = 0x77777337U;
+    dc[1] = 0x12330313U;
+    dc[2] = 0x00652023U;
+    dc[3] = 0x00008067U;
 
     apu_buf_sync(&bo, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
     apu_buf_sync(&bcode, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
@@ -407,7 +401,7 @@ static int test_imem_size(struct apu_ctx *ctx, uint32_t kb)
         return -1;
     }
 
-    // pad with c.nop
+    // IMEM c.nop padding
     size_t p = plen;
     while (p < sz - 64U) {
         code[p] = 0x01U;
@@ -417,7 +411,7 @@ static int test_imem_size(struct apu_ctx *ctx, uint32_t kb)
     const char *epi =
         "rv.lui t1, 0x42424\n"
         "rv.addi t1, t1, 0x242\n"
-        ".word 0x00652023\n" // sw t1, 0(a0)
+        ".word 0x00652023\n"
         "u.eop\n"
         "rv.ret\n";
     size_t elen = 0;
@@ -447,7 +441,7 @@ static int test_imem_size(struct apu_ctx *ctx, uint32_t kb)
 
 static int test_csr(struct apu_ctx *ctx, uint32_t csr_num, const char *name)
 {
-    uint32_t csrr_t1 = 0x00002373U | ((csr_num & 0xfffU) << 20); // csrrs x6, csr, x0
+    uint32_t csrr_t1 = 0x00002373U | ((csr_num & 0xfffU) << 20);
     char src[512];
     snprintf(src, sizeof(src),
         "{ u.ld4 u0, [arg_base + 0].arg ; u.movi u31, 0x0000 }\n"
@@ -484,18 +478,17 @@ static int test_csr(struct apu_ctx *ctx, uint32_t csr_num, const char *name)
 
 static int test_dram_perf_and_mem(struct apu_ctx *ctx, uint32_t ram_mb)
 {
-    // dram perf probe
     const char *stub_src =
         "{ u.ld4 u0, [arg_base + 0].arg ; u.movi u31, 0x0000 }\n"
         "u.movi u30, 0x0fec\n"
         "u.st1 u31, [u30 + 0]\n"
-        ".word 0x00008913\n" // mv s2, ra
+        ".word 0x00008913\n"
         "rv.u2x a0, u0\n"
         "rv.u2x a1, u1\n"
         "rv.u2x a2, u2\n"
         "rv.u2x t0, u3\n"
-        ".word 0x000280e7\n" // jalr ra, 0(t0)
-        ".word 0x00090093\n" // mv ra, s2
+        ".word 0x000280e7\n"
+        ".word 0x00090093\n"
         "u.eop\n"
         "rv.ret\n";
 
@@ -513,27 +506,27 @@ static int test_dram_perf_and_mem(struct apu_ctx *ctx, uint32_t ram_mb)
         return -1;
     }
 
-    // sentinel words
+    // DRAM guard words
     uint32_t *ram = (uint32_t *)bram.vaddr;
     ram[0] = 0x11111111U;
     ram[(ram_sz / 4U) - 1U] = 0x22222222U;
     apu_buf_sync(&bram, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 
-    // dram sum and bounds
+    // DRAM bounds checks
     uint32_t *dc = (uint32_t *)bcode.vaddr;
-    dc[0] = 0x00000313U; // addi t1, x0, 0
-    dc[1] = 0x00060393U; // addi t2, a2, 0
-    dc[2] = 0x00730333U; // add t1, t1, t2
-    dc[3] = 0xfff38393U; // addi t2, t2, -1
-    dc[4] = 0xfe039ce3U; // bne t2, x0, -8 (back to dc[2])
-    dc[5] = 0x00052e03U; // lw t3, 0(a0)
-    dc[6] = 0x00b50e33U; // add t3, a0, a1
-    dc[7] = 0xffce2e83U; // lw t4, -4(t3)
-    dc[8] = 0x00652223U; // sw t1, 4(a0)
-    dc[9] = 0x00052e03U; // lw t3, 0(a0)
-    dc[10] = 0x01c52423U; // sw t3, 8(a0)
-    dc[11] = 0x01d52623U; // sw t4, 12(a0)
-    dc[12] = 0x00008067U; // ret
+    dc[0] = 0x00000313U;
+    dc[1] = 0x00060393U;
+    dc[2] = 0x00730333U;
+    dc[3] = 0xfff38393U;
+    dc[4] = 0xfe039ce3U;
+    dc[5] = 0x00052e03U;
+    dc[6] = 0x00b50e33U;
+    dc[7] = 0xffce2e83U;
+    dc[8] = 0x00652223U;
+    dc[9] = 0x00052e03U;
+    dc[10] = 0x01c52423U;
+    dc[11] = 0x01d52623U;
+    dc[12] = 0x00008067U;
     apu_buf_sync(&bcode, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 
     uint32_t iters = 1000000U;
@@ -553,21 +546,20 @@ static int test_dram_perf_and_mem(struct apu_ctx *ctx, uint32_t ram_mb)
 
 static int test_mem_bw(struct apu_ctx *ctx, const char *label, uint32_t base_addr, uint32_t vlm_usage, uint32_t iters)
 {
-    // lw latency loop
     const char *src =
         "{ u.ld4 u0, [arg_base + 0].arg ; u.movi u31, 0x0000 }\n"
         "u.movi u30, 0x0fec\n"
         "u.st1 u31, [u30 + 0]\n"
-        "rv.u2x a0, u0\n" // out dram
-        "rv.u2x a1, u1\n" // target read addr
-        "rv.u2x a2, u2\n" // iters
+        "rv.u2x a0, u0\n"
+        "rv.u2x a1, u1\n"
+        "rv.u2x a2, u2\n"
         "rv.addi t0, zero, 0\n"
         "loop:\n"
-        ".word 0x0005a303\n" // lw t1, 0(a1)
+        ".word 0x0005a303\n"
         "rv.add t0, t0, t1\n"
         "rv.addi a2, a2, -1\n"
         "rv.bne a2, zero, loop\n"
-        ".word 0x00552023\n" // sw t0, 0(a0)
+        ".word 0x00552023\n"
         "u.eop\n"
         "rv.ret\n";
 
@@ -601,12 +593,10 @@ static int test_mem_bw(struct apu_ctx *ctx, const char *label, uint32_t base_add
 
 static int test_rv32_extra(struct apu_ctx *ctx)
 {
-    // rv32c and rv32a
     struct apu_buf bo;
     if (apu_buf_alloc(ctx, 4096, 0x100, 0x3, &bo) < 0)
         return -1;
 
-    // rv32c test
     const char *src_c =
         "{ u.ld4 u0, [arg_base + 0].arg ; u.movi u31, 0x0000 }\n"
         "u.movi u30, 0x0fec\n"
@@ -630,7 +620,7 @@ static int test_rv32_extra(struct apu_ctx *ctx)
         printf("[rv32c] ret=%d ip=%uus val=%u (expect 12)\n", r, ip_us, *(uint32_t *)bo.vaddr);
     }
 
-    // rv32a test
+    // Atomic swap probe
     const char *src_a =
         "{ u.ld4 u0, [arg_base + 0].arg ; u.movi u31, 0x0000 }\n"
         "u.movi u30, 0x0fec\n"
@@ -638,7 +628,7 @@ static int test_rv32_extra(struct apu_ctx *ctx)
         "rv.u2x a0, u0\n"
         "rv.addi a1, zero, 99\n"
         ".word 0x08b5262f\n"
-        ".word 0x00c52223\n" // sw a2, 4(a0)
+        ".word 0x00c52223\n"
         "u.eop\n"
         "rv.ret\n";
     if (mvpu25_assemble(src_a, code, sizeof(code), &clen, err, sizeof(err)) == 0) {
@@ -665,13 +655,13 @@ static int test_sram_map(struct apu_ctx *ctx, uint32_t addr)
         "u.st1 u31, [u30 + 0]\n"
         "rv.u2x a0, u0\n"
         "rv.u2x a1, u1\n"
-        ".word 0x0005a303\n" // lw t1, 0(a1) (save)
+        ".word 0x0005a303\n"
         "rv.lui t2, 0x5a5a5\n"
         "rv.addi t2, t2, 0x5a5\n"
-        ".word 0x0075a023\n" // sw t2, 0(a1)
-        ".word 0x0005ae03\n" // lw t3, 0(a1) (readback)
-        ".word 0x0065a023\n" // sw t1, 0(a1) (restore)
-        ".word 0x01c52023\n" // sw t3, 0(a0)
+        ".word 0x0075a023\n"
+        ".word 0x0005ae03\n"
+        ".word 0x0065a023\n"
+        ".word 0x01c52023\n"
         "u.eop\n"
         "rv.ret\n";
 
@@ -696,7 +686,6 @@ static int test_sram_map(struct apu_ctx *ctx, uint32_t addr)
 
 static int test_simd_sram_burst(struct apu_ctx *ctx)
 {
-    // 256B simd burst
     const char *src =
         "{ u.ld4 u0, [arg_base + 0].arg ; u.movi u31, 0x0000 }\n"
         "{ u.movi u30, 0x0fec ; u.movi u4, 0x0000 }\n"
@@ -706,7 +695,7 @@ static int test_simd_sram_burst(struct apu_ctx *ctx)
         "v.ld1d.u32 v2:v3, [u0 + u4]\n"
         "end_burst:\n"
         "v.st1d.u32 v2:v3, [u1 + u4]\n"
-        // sram to dram
+        // SIMD writeback
         "v.ld1d.u32 v4:v5, [u1 + u4]\n"
         "v.st1d.u32 v4:v5, [u2 + u4]\n"
         "u.eop\n"
@@ -756,7 +745,6 @@ static int test_jit_and_bigmem(struct apu_ctx *ctx)
     if (apu_query_dev(ctx, MVPU_DEV_TYPE, &di) == 0)
         printf("[mvpu_dev] type=%u num_cores=%u\n", di.type, di.num);
 
-    // max dmabuf check
     static const uint32_t mbs[] = { 128U, 256U };
     for (size_t i = 0; i < 2; i++) {
         struct apu_buf b;
@@ -770,33 +758,30 @@ static int test_jit_and_bigmem(struct apu_ctx *ctx)
         }
     }
 
-    // imem write probe
+    // Writable IMEM probe
     const char *src =
         "{ u.ld4 u0, [arg_base + 0].arg ; u.movi u31, 0x0000 }\n"
         "u.movi u30, 0x0fec\n"
         "u.st1 u31, [u30 + 0]\n"
-        ".word 0x00008913\n" // mv s2, ra
-        "rv.u2x a0, u0\n"    // out dram ptr
-        "rv.lui t0, 0x19605\n" // IMEM 0x19605000
+        ".word 0x00008913\n"
+        "rv.u2x a0, u0\n"
+        "rv.lui t0, 0x19605\n"
         "rv.lui t1, 0x12345\n"
         "rv.addi t1, t1, 0x678\n"
-        // emit lui/addi/ret
+        // Emit IMEM stub
         "rv.lui t2, 0x99999\n"
         "rv.addi t2, t2, 0x5b7\n"
-        ".word 0x0072a023\n" // sw t2, 0(t0)
-        // addi a1, a1, 0x123 = 0x12358593
+        ".word 0x0072a023\n"
         "rv.lui t2, 0x12358\n"
         "rv.addi t2, t2, 0x593\n"
-        ".word 0x0072a223\n" // sw t2, 4(t0)
-        // ret = 0x00008067
+        ".word 0x0072a223\n"
         "rv.lui t2, 0x8\n"
         "rv.addi t2, t2, 0x67\n"
-        ".word 0x0072a423\n" // sw t2, 8(t0)
-        // call 0x5000
+        ".word 0x0072a423\n"
         "rv.lui t3, 0x5\n"
-        ".word 0x000e00e7\n" // jalr ra, 0(t3)
-        ".word 0x00b52023\n" // sw a1, 0(a0)
-        ".word 0x00090093\n" // mv ra, s2
+        ".word 0x000e00e7\n"
+        ".word 0x00b52023\n"
+        ".word 0x00090093\n"
         "u.eop\n"
         "rv.ret\n";
 

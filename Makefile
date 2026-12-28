@@ -29,14 +29,22 @@ $(BUILD)/mvpu25_rv64.dtb: guest/mvpu25_rv64.dts | $(BUILD)
 $(BUILD)/mvpu25_rv64_systemd.dtb: guest/mvpu25_rv64_systemd.dts | $(BUILD)
 	$(DTC) -I dts -O dtb -o $@ $< -S 2048
 
-$(BUILD)/mvpu_rv64_core.o: src/mvpu_rv64_core.c include/mvpu_rv64_abi.h include/softfp.h | $(BUILD)
-	$(RV_CC) --target=riscv32 -march=rv32imac -mabi=ilp32 -Oz -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -fno-jump-tables -Iinclude -c $< -o $@
+RV64_CORE_SRCS = src/mvpu_rv64_core.c src/mvpu_rv64_cache.c src/mvpu_rv64_mem.c src/mvpu_rv64_dev.c src/mvpu_rv64_exec.c src/mvpu_rv64_fastmem.c
+RV64_CORE_OBJS = $(patsubst src/%.c,$(BUILD)/%.o,$(RV64_CORE_SRCS))
+JIT_SRCS = src/mvpu_jit.c src/mvpu_jit_emit.c src/mvpu_jit_compile.c
+JIT_OBJS = $(patsubst src/%.c,$(BUILD)/%.o,$(JIT_SRCS))
+ARCH_SRCS = src/mvpu_arch.c src/mvpu_arch_io.c src/mvpu_arch_hw.c
+ARCH_OBJS = $(patsubst src/%.c,$(BUILD)/%.o,$(ARCH_SRCS))
+ISA_OBJS = $(BUILD)/mvpu25_isa.o $(BUILD)/mvpu25_disasm.o
+
+$(BUILD)/mvpu_rv64_%.o: src/mvpu_rv64_%.c src/mvpu_rv64_internal.h include/mvpu_rv64_abi.h include/softfp.h | $(BUILD)
+	$(RV_CC) --target=riscv32 -march=rv32imac -mabi=ilp32 -Oz -flto -fvisibility=hidden -msave-restore -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -fno-jump-tables -Iinclude -Isrc -c $< -o $@
 
 $(BUILD)/mvpu_rv64_fast.o: src/mvpu_rv64_fast.S | $(BUILD)
 	$(RV_CC) --target=riscv32 -march=rv32imac -mabi=ilp32 -c $< -o $@
 
-$(BUILD)/mvpu_rv64_core.elf: $(BUILD)/mvpu_rv64_core.o $(BUILD)/mvpu_rv64_fast.o src/mvpu_vm.ld
-	$(RV_LD) -m elf32lriscv -T src/mvpu_vm.ld $(BUILD)/mvpu_rv64_core.o $(BUILD)/mvpu_rv64_fast.o -o $@
+$(BUILD)/mvpu_rv64_core.elf: $(RV64_CORE_OBJS) $(BUILD)/mvpu_rv64_fast.o src/mvpu_vm.ld
+	$(RV_LD) -m elf32lriscv --lto-O1 --gc-sections -T src/mvpu_vm.ld $(RV64_CORE_OBJS) $(BUILD)/mvpu_rv64_fast.o -o $@
 
 $(BUILD)/mvpu_rv64_core.bin: $(BUILD)/mvpu_rv64_core.elf
 	$(RV_OBJCOPY) -O binary $< $@
@@ -47,17 +55,17 @@ $(BUILD)/mvpu_rv64_bin.h: $(BUILD)/mvpu_rv64_core.bin
 $(BUILD)/mdla5_emit.o: src/mdla5_emit.c include/mdla5.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/mvpu_jit.o: src/mvpu_jit.c include/mvpu_jit.h include/mvpu_rv64_abi.h | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
+$(JIT_OBJS): $(BUILD)/%.o: src/%.c src/mvpu_jit_internal.h include/mvpu_jit.h include/mvpu_rv64_abi.h | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
-$(BUILD)/mvpu_arch.o: src/mvpu_arch.c include/apusys_open.h include/mvpu25_isa.h include/mvpu_rv64_abi.h include/mvpu_jit.h include/mdla5.h $(BUILD)/mvpu_rv64_bin.h | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
+$(ARCH_OBJS): $(BUILD)/%.o: src/%.c src/mvpu_arch_internal.h include/apusys_open.h include/mvpu25_isa.h include/mvpu_rv64_abi.h include/mvpu_jit.h include/mdla5.h $(BUILD)/mvpu_rv64_bin.h | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
-$(BUILD)/mvpu_arch: $(BUILD)/apusys_open.o $(BUILD)/mvpu25_isa.o $(BUILD)/mdla5_emit.o $(BUILD)/mvpu_jit.o $(BUILD)/mvpu_arch.o
+$(BUILD)/mvpu_arch: $(BUILD)/apusys_open.o $(ISA_OBJS) $(BUILD)/mdla5_emit.o $(JIT_OBJS) $(ARCH_OBJS)
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@
 
-$(BUILD)/mvpu_arch_host: src/mvpu_arch.c src/mvpu_rv64_core.c src/mdla5_emit.c src/mvpu_jit.c include/mvpu_rv64_abi.h include/mvpu_jit.h include/softfp.h include/mdla5.h | $(BUILD)
-	$(HOST_CC) -O2 -Wall -Wextra -Werror -std=c11 -DHOST_SIM -pthread -Iinclude src/mvpu_arch.c src/mvpu_rv64_core.c src/mdla5_emit.c src/mvpu_jit.c -o $@
+$(BUILD)/mvpu_arch_host: $(ARCH_SRCS) $(RV64_CORE_SRCS) src/mdla5_emit.c $(JIT_SRCS) src/mvpu_arch_internal.h src/mvpu_rv64_internal.h src/mvpu_jit_internal.h include/mvpu_rv64_abi.h include/mvpu_jit.h include/softfp.h include/mdla5.h | $(BUILD)
+	$(HOST_CC) -O2 -Wall -Wextra -Werror -std=c11 -DHOST_SIM -pthread -Iinclude -Isrc $(ARCH_SRCS) $(RV64_CORE_SRCS) src/mdla5_emit.c $(JIT_SRCS) -o $@
 
 $(BUILD)/mvpu_vm_core.o: src/mvpu_vm_core.c include/mvpu_vm_abi.h | $(BUILD)
 	$(RV_CC) --target=riscv32 -march=rv32imac -mabi=ilp32 -O2 -ffreestanding -fno-builtin -fno-stack-protector -fno-jump-tables -Iinclude -c $< -o $@
@@ -89,16 +97,19 @@ $(BUILD)/apusys_open.o: src/apusys_open.c include/apusys_open.h include/mdw_uapi
 $(BUILD)/mvpu25_isa.o: src/mvpu25_isa.c include/mvpu25_isa.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
+$(BUILD)/mvpu25_disasm.o: src/mvpu25_disasm.c include/mvpu25_isa.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
 $(BUILD)/mvpu_rv_probe.o: src/mvpu_rv_probe.c include/apusys_open.h include/mvpu25_isa.h $(BUILD)/probe_rv32_bin.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/mvpu_rv_probe: $(BUILD)/apusys_open.o $(BUILD)/mvpu25_isa.o $(BUILD)/mvpu_rv_probe.o
+$(BUILD)/mvpu_rv_probe: $(BUILD)/apusys_open.o $(ISA_OBJS) $(BUILD)/mvpu_rv_probe.o
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@
 
 $(BUILD)/mvpu_linux.o: src/mvpu_linux.c include/apusys_open.h include/mvpu25_isa.h include/mvpu_vm_abi.h $(BUILD)/mvpu_vm_bin.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/mvpu_linux: $(BUILD)/apusys_open.o $(BUILD)/mvpu25_isa.o $(BUILD)/mvpu_linux.o
+$(BUILD)/mvpu_linux: $(BUILD)/apusys_open.o $(ISA_OBJS) $(BUILD)/mvpu_linux.o
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@
 
 $(BUILD)/mvpu_linux_host: src/mvpu_linux.c src/mvpu_vm_core.c include/mvpu_vm_abi.h
