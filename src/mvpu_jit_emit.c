@@ -1,0 +1,689 @@
+#include "mvpu_jit_internal.h"
+
+void jit_emit16(struct emit_buf *e, uint16_t h)
+{
+    if (e->off + 2U > e->cap) {
+        e->overflow = 1;
+        return;
+    }
+    e->base[e->off + 0] = (uint8_t)(h & 0xffU);
+    e->base[e->off + 1] = (uint8_t)((h >> 8) & 0xffU);
+    e->off += 2U;
+}
+
+void jit_emit32(struct emit_buf *e, uint32_t w)
+{
+    if (e->off + 4U > e->cap) {
+        e->overflow = 1;
+        return;
+    }
+    e->base[e->off + 0] = (uint8_t)(w & 0xffU);
+    e->base[e->off + 1] = (uint8_t)((w >> 8) & 0xffU);
+    e->base[e->off + 2] = (uint8_t)((w >> 16) & 0xffU);
+    e->base[e->off + 3] = (uint8_t)((w >> 24) & 0xffU);
+    e->off += 4U;
+}
+
+void jit_emit_jal_off(struct emit_buf *e, int rd, uint32_t target)
+{
+    uint32_t at = e->off;
+    int32_t imm = (int32_t)(target - at);
+    uint32_t u = (uint32_t)imm;
+    jit_emit32(e, 0x6fU | ((uint32_t)rd << 7) | (((u >> 20) & 1U) << 31) |
+        (((u >> 1) & 0x3ffU) << 21) | (((u >> 11) & 1U) << 20) | (((u >> 12) & 0xffU) << 12));
+}
+
+void jit_patch_j(struct emit_buf *e, uint32_t at, uint32_t target)
+{
+    if (at + 4U > e->cap) {
+        e->overflow = 1;
+        return;
+    }
+    int32_t imm = (int32_t)(target - at);
+    uint32_t u = (uint32_t)imm;
+    uint32_t w = 0x6fU | (((u >> 20) & 1U) << 31) | (((u >> 1) & 0x3ffU) << 21) |
+        (((u >> 11) & 1U) << 20) | (((u >> 12) & 0xffU) << 12);
+    e->base[at + 0] = (uint8_t)(w & 0xffU);
+    e->base[at + 1] = (uint8_t)((w >> 8) & 0xffU);
+    e->base[at + 2] = (uint8_t)((w >> 16) & 0xffU);
+    e->base[at + 3] = (uint8_t)((w >> 24) & 0xffU);
+}
+
+void jit_patch_cj(struct emit_buf *e, uint32_t at, uint32_t target)
+{
+    if (at + 2U > e->cap) {
+        e->overflow = 1;
+        return;
+    }
+    int32_t imm = (int32_t)(target - at);
+    if (imm < -2048 || imm > 2046 || (imm & 1)) {
+        e->overflow = 1;
+        return;
+    }
+    uint32_t u = (uint32_t)imm;
+    uint16_t h = (uint16_t)(0xa001U | (((u >> 11) & 1U) << 12) | (((u >> 4) & 1U) << 11) |
+        (((u >> 8) & 3U) << 9) | (((u >> 10) & 1U) << 8) | (((u >> 6) & 1U) << 7) |
+        (((u >> 7) & 1U) << 6) | (((u >> 1) & 7U) << 3) | (((u >> 5) & 1U) << 2));
+    e->base[at + 0] = (uint8_t)(h & 0xffU);
+    e->base[at + 1] = (uint8_t)((h >> 8) & 0xffU);
+}
+
+void jit_patch_b(struct emit_buf *e, uint32_t at, uint32_t f3, int rs1, int rs2, uint32_t target)
+{
+    if (at + 4U > e->cap) {
+        e->overflow = 1;
+        return;
+    }
+    int32_t imm = (int32_t)(target - at);
+    uint32_t u = (uint32_t)imm;
+    uint32_t w = 0x63U | ((f3 & 7U) << 12) | ((uint32_t)rs1 << 15) | ((uint32_t)rs2 << 20) |
+        (((u >> 11) & 1U) << 7) | (((u >> 1) & 0xfU) << 8) |
+        (((u >> 5) & 0x3fU) << 25) | (((u >> 12) & 1U) << 31);
+    e->base[at + 0] = (uint8_t)(w & 0xffU);
+    e->base[at + 1] = (uint8_t)((w >> 8) & 0xffU);
+    e->base[at + 2] = (uint8_t)((w >> 16) & 0xffU);
+    e->base[at + 3] = (uint8_t)((w >> 24) & 0xffU);
+}
+
+static uint32_t emit_i(uint32_t op, uint32_t f3, int rd, int rs1, int32_t imm)
+{
+    return op | ((uint32_t)rd << 7) | (f3 << 12) | ((uint32_t)rs1 << 15) |
+        (((uint32_t)imm & 0xfffU) << 20);
+}
+
+static uint32_t emit_s(uint32_t op, uint32_t f3, int rs1, int rs2, int32_t imm)
+{
+    uint32_t u = (uint32_t)imm & 0xfffU;
+    return op | ((u & 0x1fU) << 7) | (f3 << 12) | ((uint32_t)rs1 << 15) |
+        ((uint32_t)rs2 << 20) | ((u >> 5) << 25);
+}
+
+static uint32_t emit_r(uint32_t op, uint32_t f3, uint32_t f7, int rd, int rs1, int rs2)
+{
+    return op | ((uint32_t)rd << 7) | (f3 << 12) | ((uint32_t)rs1 << 15) |
+        ((uint32_t)rs2 << 20) | (f7 << 25);
+}
+
+void jit_e_addi(struct emit_buf *e, int rd, int rs1, int32_t imm)
+{
+    if (rs1 == R_ZERO && rd != R_ZERO && imm >= -32 && imm <= 31) {
+        uint32_t u = (uint32_t)imm;
+        jit_emit16(e, (uint16_t)(0x4001U | (((u >> 5) & 1U) << 12) | ((uint32_t)rd << 7) | ((u & 31U) << 2)));
+        return;
+    }
+    if (rd == rs1 && rd != R_ZERO && imm != 0 && imm >= -32 && imm <= 31) {
+        uint32_t u = (uint32_t)imm;
+        jit_emit16(e, (uint16_t)(0x0001U | (((u >> 5) & 1U) << 12) | ((uint32_t)rd << 7) | ((u & 31U) << 2)));
+        return;
+    }
+    jit_emit32(e, emit_i(0x13U, 0, rd, rs1, imm));
+}
+void jit_e_sltiu(struct emit_buf *e, int rd, int rs1, int32_t imm) { jit_emit32(e, emit_i(0x13U, 3, rd, rs1, imm)); }
+void jit_e_xori(struct emit_buf *e, int rd, int rs1, int32_t imm) { jit_emit32(e, emit_i(0x13U, 4, rd, rs1, imm)); }
+void jit_e_ori(struct emit_buf *e, int rd, int rs1, int32_t imm) { jit_emit32(e, emit_i(0x13U, 6, rd, rs1, imm)); }
+void jit_e_andi(struct emit_buf *e, int rd, int rs1, int32_t imm)
+{
+    if (rd == rs1 && rd >= 8 && rd <= 15 && imm >= -32 && imm <= 31) {
+        uint32_t u = (uint32_t)imm;
+        jit_emit16(e, (uint16_t)(0x8801U | (((u >> 5) & 1U) << 12) | ((uint32_t)(rd - 8) << 7) | ((u & 31U) << 2)));
+        return;
+    }
+    jit_emit32(e, emit_i(0x13U, 7, rd, rs1, imm));
+}
+void jit_e_slli(struct emit_buf *e, int rd, int rs1, uint32_t sh)
+{
+    uint32_t s = sh & 31U;
+    if (rd == rs1 && rd != R_ZERO && s != 0U) {
+        jit_emit16(e, (uint16_t)(0x0002U | ((uint32_t)rd << 7) | (s << 2)));
+        return;
+    }
+    jit_emit32(e, emit_i(0x13U, 1, rd, rs1, (int32_t)s));
+}
+void jit_e_srli(struct emit_buf *e, int rd, int rs1, uint32_t sh)
+{
+    uint32_t s = sh & 31U;
+    if (rd == rs1 && rd >= 8 && rd <= 15 && s != 0U) {
+        jit_emit16(e, (uint16_t)(0x8001U | ((uint32_t)(rd - 8) << 7) | (s << 2)));
+        return;
+    }
+    jit_emit32(e, emit_i(0x13U, 5, rd, rs1, (int32_t)s));
+}
+void jit_e_srai(struct emit_buf *e, int rd, int rs1, uint32_t sh)
+{
+    uint32_t s = sh & 31U;
+    if (rd == rs1 && rd >= 8 && rd <= 15 && s != 0U) {
+        jit_emit16(e, (uint16_t)(0x8401U | ((uint32_t)(rd - 8) << 7) | (s << 2)));
+        return;
+    }
+    jit_emit32(e, emit_i(0x13U, 5, rd, rs1, (int32_t)(0x400U | s)));
+}
+void jit_e_lui(struct emit_buf *e, int rd, uint32_t imm20)
+{
+    uint32_t u = imm20 & 0xfffffU;
+    if (rd != R_ZERO && rd != R_SP && u != 0U && (u <= 31U || u >= 0xfffe0U)) {
+        jit_emit16(e, (uint16_t)(0x6001U | (((u >> 5) & 1U) << 12) | ((uint32_t)rd << 7) | ((u & 31U) << 2)));
+        return;
+    }
+    jit_emit32(e, 0x37U | ((uint32_t)rd << 7) | (u << 12));
+}
+void jit_e_add(struct emit_buf *e, int rd, int rs1, int rs2)
+{
+    if (rd != R_ZERO && rd == rs1 && rs2 != R_ZERO) {
+        jit_emit16(e, (uint16_t)(0x9002U | ((uint32_t)rd << 7) | ((uint32_t)rs2 << 2)));
+        return;
+    }
+    if (rd != R_ZERO && rd == rs2 && rs1 != R_ZERO) {
+        jit_emit16(e, (uint16_t)(0x9002U | ((uint32_t)rd << 7) | ((uint32_t)rs1 << 2)));
+        return;
+    }
+    jit_emit32(e, emit_r(0x33U, 0, 0x00, rd, rs1, rs2));
+}
+void jit_e_sub(struct emit_buf *e, int rd, int rs1, int rs2)
+{
+    if (rd == rs1 && rd >= 8 && rd <= 15 && rs2 >= 8 && rs2 <= 15) {
+        jit_emit16(e, (uint16_t)(0x8c01U | ((uint32_t)(rd - 8) << 7) | ((uint32_t)(rs2 - 8) << 2)));
+        return;
+    }
+    jit_emit32(e, emit_r(0x33U, 0, 0x20, rd, rs1, rs2));
+}
+void jit_e_mul(struct emit_buf *e, int rd, int rs1, int rs2) { jit_emit32(e, emit_r(0x33U, 0, 0x01, rd, rs1, rs2)); }
+void jit_e_mulhu(struct emit_buf *e, int rd, int rs1, int rs2) { jit_emit32(e, emit_r(0x33U, 3, 0x01, rd, rs1, rs2)); }
+void jit_e_sll(struct emit_buf *e, int rd, int rs1, int rs2) { jit_emit32(e, emit_r(0x33U, 1, 0x00, rd, rs1, rs2)); }
+void jit_e_slt(struct emit_buf *e, int rd, int rs1, int rs2) { jit_emit32(e, emit_r(0x33U, 2, 0x00, rd, rs1, rs2)); }
+void jit_e_sltu(struct emit_buf *e, int rd, int rs1, int rs2) { jit_emit32(e, emit_r(0x33U, 3, 0x00, rd, rs1, rs2)); }
+void jit_e_xor(struct emit_buf *e, int rd, int rs1, int rs2)
+{
+    if (rd >= 8 && rd <= 15) {
+        if (rd == rs1 && rs2 >= 8 && rs2 <= 15) {
+            jit_emit16(e, (uint16_t)(0x8c21U | ((uint32_t)(rd - 8) << 7) | ((uint32_t)(rs2 - 8) << 2)));
+            return;
+        }
+        if (rd == rs2 && rs1 >= 8 && rs1 <= 15) {
+            jit_emit16(e, (uint16_t)(0x8c21U | ((uint32_t)(rd - 8) << 7) | ((uint32_t)(rs1 - 8) << 2)));
+            return;
+        }
+    }
+    jit_emit32(e, emit_r(0x33U, 4, 0x00, rd, rs1, rs2));
+}
+void jit_e_srl(struct emit_buf *e, int rd, int rs1, int rs2) { jit_emit32(e, emit_r(0x33U, 5, 0x00, rd, rs1, rs2)); }
+void jit_e_sra(struct emit_buf *e, int rd, int rs1, int rs2) { jit_emit32(e, emit_r(0x33U, 5, 0x20, rd, rs1, rs2)); }
+void jit_e_or(struct emit_buf *e, int rd, int rs1, int rs2)
+{
+    if (rd >= 8 && rd <= 15) {
+        if (rd == rs1 && rs2 >= 8 && rs2 <= 15) {
+            jit_emit16(e, (uint16_t)(0x8c41U | ((uint32_t)(rd - 8) << 7) | ((uint32_t)(rs2 - 8) << 2)));
+            return;
+        }
+        if (rd == rs2 && rs1 >= 8 && rs1 <= 15) {
+            jit_emit16(e, (uint16_t)(0x8c41U | ((uint32_t)(rd - 8) << 7) | ((uint32_t)(rs1 - 8) << 2)));
+            return;
+        }
+    }
+    jit_emit32(e, emit_r(0x33U, 6, 0x00, rd, rs1, rs2));
+}
+void jit_e_and(struct emit_buf *e, int rd, int rs1, int rs2)
+{
+    if (rd >= 8 && rd <= 15) {
+        if (rd == rs1 && rs2 >= 8 && rs2 <= 15) {
+            jit_emit16(e, (uint16_t)(0x8c61U | ((uint32_t)(rd - 8) << 7) | ((uint32_t)(rs2 - 8) << 2)));
+            return;
+        }
+        if (rd == rs2 && rs1 >= 8 && rs1 <= 15) {
+            jit_emit16(e, (uint16_t)(0x8c61U | ((uint32_t)(rd - 8) << 7) | ((uint32_t)(rs1 - 8) << 2)));
+            return;
+        }
+    }
+    jit_emit32(e, emit_r(0x33U, 7, 0x00, rd, rs1, rs2));
+}
+void jit_e_lb(struct emit_buf *e, int rd, int rs1, int32_t imm) { jit_emit32(e, emit_i(0x03U, 0, rd, rs1, imm)); }
+void jit_e_lh(struct emit_buf *e, int rd, int rs1, int32_t imm) { jit_emit32(e, emit_i(0x03U, 1, rd, rs1, imm)); }
+void jit_e_lw(struct emit_buf *e, int rd, int rs1, int32_t imm)
+{
+    if (rs1 == R_SP && rd != R_ZERO && imm >= 0 && imm <= 252 && (imm & 3) == 0) {
+        uint32_t u = (uint32_t)imm;
+        jit_emit16(e, (uint16_t)(0x4002U | (((u >> 5) & 1U) << 12) | ((uint32_t)rd << 7) |
+            (((u >> 2) & 7U) << 4) | (((u >> 6) & 3U) << 2)));
+        return;
+    }
+    if (rs1 >= 8 && rs1 <= 15 && rd >= 8 && rd <= 15 && imm >= 0 && imm <= 124 && (imm & 3) == 0) {
+        uint32_t u = (uint32_t)imm;
+        jit_emit16(e, (uint16_t)(0x4000U | (((u >> 3) & 7U) << 10) | ((uint32_t)(rs1 - 8) << 7) |
+            (((u >> 2) & 1U) << 6) | (((u >> 6) & 1U) << 5) | ((uint32_t)(rd - 8) << 2)));
+        return;
+    }
+    jit_emit32(e, emit_i(0x03U, 2, rd, rs1, imm));
+}
+void jit_e_lbu(struct emit_buf *e, int rd, int rs1, int32_t imm) { jit_emit32(e, emit_i(0x03U, 4, rd, rs1, imm)); }
+void jit_e_lhu(struct emit_buf *e, int rd, int rs1, int32_t imm) { jit_emit32(e, emit_i(0x03U, 5, rd, rs1, imm)); }
+void jit_e_sb(struct emit_buf *e, int rs1, int rs2, int32_t imm) { jit_emit32(e, emit_s(0x23U, 0, rs1, rs2, imm)); }
+void jit_e_sh(struct emit_buf *e, int rs1, int rs2, int32_t imm) { jit_emit32(e, emit_s(0x23U, 1, rs1, rs2, imm)); }
+void jit_e_sw(struct emit_buf *e, int rs1, int rs2, int32_t imm)
+{
+    if (rs1 == R_SP && imm >= 0 && imm <= 252 && (imm & 3) == 0) {
+        uint32_t u = (uint32_t)imm;
+        jit_emit16(e, (uint16_t)(0xc002U | (((u >> 2) & 0xfU) << 9) | (((u >> 6) & 3U) << 7) | ((uint32_t)rs2 << 2)));
+        return;
+    }
+    if (rs1 >= 8 && rs1 <= 15 && rs2 >= 8 && rs2 <= 15 && imm >= 0 && imm <= 124 && (imm & 3) == 0) {
+        uint32_t u = (uint32_t)imm;
+        jit_emit16(e, (uint16_t)(0xc000U | (((u >> 3) & 7U) << 10) | ((uint32_t)(rs1 - 8) << 7) |
+            (((u >> 2) & 1U) << 6) | (((u >> 6) & 1U) << 5) | ((uint32_t)(rs2 - 8) << 2)));
+        return;
+    }
+    jit_emit32(e, emit_s(0x23U, 2, rs1, rs2, imm));
+}
+void jit_e_jalr(struct emit_buf *e, int rd, int rs1, int32_t imm) { jit_emit32(e, emit_i(0x67U, 0, rd, rs1, imm)); }
+void jit_e_mv(struct emit_buf *e, int rd, int rs1)
+{
+    if (rd == rs1) return;
+    if (rd != R_ZERO && rs1 != R_ZERO) {
+        jit_emit16(e, (uint16_t)(0x8002U | ((uint32_t)rd << 7) | ((uint32_t)rs1 << 2)));
+        return;
+    }
+    jit_e_addi(e, rd, rs1, 0);
+}
+void jit_e_ret(struct emit_buf *e) { jit_emit16(e, 0x8082U); }
+
+void jit_e_li32(struct emit_buf *e, int rd, uint32_t val)
+{
+    int32_t s = (int32_t)val;
+    if (s >= -2048 && s <= 2047) {
+        jit_e_addi(e, rd, R_ZERO, s);
+        return;
+    }
+    uint32_t hi = (val + 0x800U) >> 12;
+    int32_t lo = (int32_t)(val - (hi << 12));
+    jit_e_lui(e, rd, hi);
+    if (lo)
+        jit_e_addi(e, rd, rd, lo);
+}
+
+uint32_t jit_e_br_ph(struct emit_buf *e)
+{
+    uint32_t at = e->off;
+    jit_emit32(e, 0);
+    return at;
+}
+
+uint32_t jit_e_cj_ph(struct emit_buf *e)
+{
+    uint32_t at = e->off;
+    jit_emit16(e, 0);
+    return at;
+}
+
+int jit_rc_find(const struct rcache *rc, int reg)
+{
+    for (int i = 0; i < rc->n; i++) {
+        if (rc->guest[i] == reg)
+            return i;
+    }
+    return -1;
+}
+
+void jit_e_flush_rc(struct emit_buf *e, const struct rcache *rc, int use_any)
+{
+    int all = use_any || rc->self_loop;
+    for (int i = 0; i < rc->n; i++) {
+        if (all ? rc->any_dirty[i] : rc->dirty[i]) {
+            int g = rc->guest[i];
+            jit_e_sw(e, R_S0, g_rc_lo[i], g * 8);
+            jit_e_sw(e, R_S0, g_rc_hi[i], g * 8 + 4);
+        }
+    }
+}
+
+void jit_e_load_x64(struct emit_buf *e, const struct rcache *rc, int reg, int lo, int hi)
+{
+    if (reg == 0) {
+        jit_e_mv(e, lo, R_ZERO);
+        jit_e_mv(e, hi, R_ZERO);
+        return;
+    }
+    int plo, phi;
+    if (pin_find(reg, &plo, &phi)) {
+        jit_e_mv(e, lo, plo);
+        jit_e_mv(e, hi, phi);
+        return;
+    }
+    int slot = jit_rc_find(rc, reg);
+    if (slot >= 0) {
+        jit_e_mv(e, lo, g_rc_lo[slot]);
+        jit_e_mv(e, hi, g_rc_hi[slot]);
+        return;
+    }
+    jit_e_lw(e, lo, R_S0, reg * 8);
+    jit_e_lw(e, hi, R_S0, reg * 8 + 4);
+}
+
+void jit_e_store_x64(struct emit_buf *e, struct rcache *rc, int reg, int lo, int hi)
+{
+    if (reg == 0)
+        return;
+    int plo, phi;
+    if (pin_find(reg, &plo, &phi)) {
+        jit_e_mv(e, plo, lo);
+        jit_e_mv(e, phi, hi);
+        return;
+    }
+    int slot = jit_rc_find(rc, reg);
+    if (slot >= 0) {
+        jit_e_mv(e, g_rc_lo[slot], lo);
+        jit_e_mv(e, g_rc_hi[slot], hi);
+        rc->dirty[slot] = 1;
+        return;
+    }
+    jit_e_sw(e, R_S0, lo, reg * 8);
+    jit_e_sw(e, R_S0, hi, reg * 8 + 4);
+}
+
+void jit_e_load_x32(struct emit_buf *e, const struct rcache *rc, int reg, int lo)
+{
+    if (reg == 0) {
+        jit_e_mv(e, lo, R_ZERO);
+        return;
+    }
+    int plo, phi;
+    if (pin_find(reg, &plo, &phi)) {
+        jit_e_mv(e, lo, plo);
+        return;
+    }
+    int slot = jit_rc_find(rc, reg);
+    if (slot >= 0) {
+        jit_e_mv(e, lo, g_rc_lo[slot]);
+        return;
+    }
+    jit_e_lw(e, lo, R_S0, reg * 8);
+}
+
+void jit_e_u_pc_add(struct emit_buf *e, int32_t delta, int dst_lo, int dst_hi)
+{
+    jit_e_lw(e, R_A2, R_S0, 0x200);
+    jit_e_srli(e, R_A2, R_A2, 12);
+    jit_e_slli(e, R_A2, R_A2, 12);
+    jit_e_li32(e, R_A0, (uint32_t)delta);
+    jit_e_add(e, dst_lo, R_A2, R_A0);
+    jit_e_sltu(e, R_A1, dst_lo, R_A2);
+    jit_e_srai(e, R_A2, R_A0, 31);
+    jit_e_add(e, R_A1, R_A1, R_A2);
+    jit_e_lw(e, dst_hi, R_S0, 0x204);
+    jit_e_add(e, dst_hi, dst_hi, R_A1);
+}
+
+void jit_e_chain_edge(struct mvpu_jit_state *js, struct emit_buf *e,
+    int is_user, uint32_t start_pc, uint32_t pc_lo)
+{
+    int can_chain = 0;
+    if (is_user)
+        can_chain = (((pc_lo ^ start_pc) & ~0xfffU) == 0U && !(pc_lo & 1U));
+    else
+        can_chain = (pc_lo >= js->text_lo && pc_lo < js->text_hi && !(pc_lo & 1U));
+    if (can_chain) {
+        uint32_t slot = jit_slot_idx(pc_lo);
+        uint32_t target_off = 0U;
+        if (js->table[slot].pc_lo == pc_lo && js->table[slot].entry)
+            target_off = js->table[slot].entry - MVPU64_JIT_BASE;
+        if (target_off || js->npatches < MVPU64_JIT_MAX_PATCHES) {
+            int is_fwd = (pc_lo > start_pc);
+            uint32_t b_exit = 0U;
+            if (!is_fwd) {
+                jit_e_addi(e, R_A1, R_ZERO, 48);
+                b_exit = jit_e_br_ph(e);
+            }
+            uint32_t j_site = e->off;
+            jit_emit32(e, 0x00000013U); // patched to j target_off
+            if (target_off) {
+                jit_patch_j(e, j_site, target_off);
+                if (is_fwd)
+                    return;
+            } else {
+                js->patches[js->npatches].site_off = j_site;
+                js->patches[js->npatches].tgt_pc = pc_lo;
+                js->npatches++;
+            }
+            if (!is_fwd)
+                jit_patch_b(e, b_exit, 4, R_S4, R_A1, e->off);
+        }
+    }
+    if (is_user) {
+        jit_e_li32(e, R_T0, pc_lo - (start_pc & ~0xfffU));
+        uint32_t j_exit = jit_e_br_ph(e);
+        jit_patch_j(e, j_exit, MVPU64_JIT_UEXIT_OFF);
+    } else {
+        jit_e_li32(e, R_T0, pc_lo);
+        uint32_t j_exit = jit_e_br_ph(e);
+        jit_patch_j(e, j_exit, MVPU64_JIT_EXIT_OFF);
+    }
+}
+
+void jit_e_chain_const(struct mvpu_jit_state *js, struct emit_buf *e, const struct rcache *rc,
+    int use_any, int is_user, uint32_t start_pc, uint32_t pc_lo, uint32_t add_done)
+{
+    jit_e_flush_rc(e, rc, use_any);
+    jit_e_addi(e, R_S5, R_S5, (int32_t)add_done);
+    jit_e_addi(e, R_S4, R_S4, -(int32_t)add_done);
+    jit_e_chain_edge(js, e, is_user, start_pc, pc_lo);
+}
+
+void jit_e_chain_reg(struct emit_buf *e, const struct rcache *rc,
+    int lo, int hi, uint32_t add_done)
+{
+    jit_e_flush_rc(e, rc, 0);
+    jit_e_mv(e, R_T0, lo);
+    jit_e_mv(e, R_T1, hi);
+    jit_e_addi(e, R_A0, R_ZERO, (int32_t)add_done);
+    uint32_t j = jit_e_br_ph(e);
+    jit_patch_j(e, j, MVPU64_JIT_CHAIN_OFF);
+}
+
+void jit_e_exit_const(struct emit_buf *e, const struct rcache *rc, int use_any,
+    int is_user, uint32_t start_pc, uint32_t pc_lo, uint32_t add_done)
+{
+    jit_e_flush_rc(e, rc, use_any);
+    if (add_done)
+        jit_e_addi(e, R_S5, R_S5, (int32_t)add_done);
+    if (is_user) {
+        jit_e_li32(e, R_T0, pc_lo - (start_pc & ~0xfffU));
+        uint32_t j_exit = jit_e_br_ph(e);
+        jit_patch_j(e, j_exit, MVPU64_JIT_UEXIT_OFF);
+    } else {
+        jit_e_li32(e, R_T0, pc_lo);
+        uint32_t j_exit = jit_e_br_ph(e);
+        jit_patch_j(e, j_exit, MVPU64_JIT_EXIT_OFF);
+    }
+}
+
+void jit_e_cmp_lt64(struct emit_buf *e, int is_signed, int dst, int lo1, int hi1, int lo2, int hi2)
+{
+    if (is_signed) jit_e_slt(e, R_A0, hi1, hi2);
+    else jit_e_sltu(e, R_A0, hi1, hi2);
+    jit_e_xor(e, R_A1, hi1, hi2);
+    jit_e_sltiu(e, R_A1, R_A1, 1);
+    jit_e_sltu(e, R_A2, lo1, lo2);
+    jit_e_and(e, R_A1, R_A1, R_A2);
+    jit_e_or(e, dst, R_A0, R_A1);
+}
+
+void jit_build_trampoline(struct emit_buf *e, uint32_t text_lo, uint32_t text_hi)
+{
+    jit_e_addi(e, R_SP, R_SP, -48);
+    jit_e_sw(e, R_SP, R_RA, 44);
+    jit_e_sw(e, R_SP, R_S0, 40);
+    jit_e_sw(e, R_SP, R_S1, 36);
+    jit_e_sw(e, R_SP, R_S2, 32);
+    jit_e_sw(e, R_SP, R_S3, 28);
+    jit_e_sw(e, R_SP, R_S4, 24);
+    jit_e_sw(e, R_SP, R_S5, 20);
+    jit_e_sw(e, R_SP, R_S6, 16);
+    jit_e_sw(e, R_SP, R_S7, 12);
+    jit_e_sw(e, R_SP, R_S8, 8);
+    jit_e_sw(e, R_SP, R_S9, 4);
+    jit_e_li32(e, R_S0, MVPU64_JIT_X_ADDR);
+    jit_e_mv(e, R_S3, R_A0);
+    jit_e_mv(e, R_S4, R_A1);
+    jit_e_mv(e, R_S5, R_ZERO);
+    jit_e_lw(e, R_S1, R_S0, 16);
+    jit_e_lw(e, R_S2, R_S0, 20);
+    jit_e_lw(e, R_S6, R_S0, 80);
+    jit_e_lw(e, R_S7, R_S0, 84);
+    jit_e_lw(e, R_S8, R_S0, 88);
+    jit_e_lw(e, R_S9, R_S0, 92);
+    jit_e_jalr(e, R_RA, R_A2, 0);
+    jit_e_sw(e, R_S0, R_S1, 16);
+    jit_e_sw(e, R_S0, R_S2, 20);
+    jit_e_sw(e, R_S0, R_S6, 80);
+    jit_e_sw(e, R_S0, R_S7, 84);
+    jit_e_sw(e, R_S0, R_S8, 88);
+    jit_e_sw(e, R_S0, R_S9, 92);
+    jit_e_slli(e, R_A0, R_S5, 1U);
+    jit_e_srli(e, R_A0, R_A0, 1U);
+    jit_e_lw(e, R_RA, R_SP, 44);
+    jit_e_lw(e, R_S0, R_SP, 40);
+    jit_e_lw(e, R_S1, R_SP, 36);
+    jit_e_lw(e, R_S2, R_SP, 32);
+    jit_e_lw(e, R_S3, R_SP, 28);
+    jit_e_lw(e, R_S4, R_SP, 24);
+    jit_e_lw(e, R_S5, R_SP, 20);
+    jit_e_lw(e, R_S6, R_SP, 16);
+    jit_e_lw(e, R_S7, R_SP, 12);
+    jit_e_lw(e, R_S8, R_SP, 8);
+    jit_e_lw(e, R_S9, R_SP, 4);
+    jit_e_addi(e, R_SP, R_SP, 48);
+    jit_e_ret(e);
+
+        e->off = MVPU64_JIT_CHAIN_OFF;
+    jit_e_add(e, R_S5, R_S5, R_A0);
+    jit_e_addi(e, R_A1, R_ZERO, 48);
+    uint32_t b1 = jit_e_br_ph(e);
+    jit_e_addi(e, R_A1, R_ZERO, -1);
+    uint32_t b_user = jit_e_br_ph(e);
+    jit_e_li32(e, R_A1, text_lo);
+    uint32_t b3 = jit_e_br_ph(e);
+    jit_e_li32(e, R_A1, text_hi);
+    uint32_t b4 = jit_e_br_ph(e);
+    jit_e_mv(e, R_A6, R_T0);
+    uint32_t j_lookup = jit_e_br_ph(e);
+
+    uint32_t user_path = e->off;
+    jit_e_lw(e, R_A1, R_S0, 0x27c);
+    uint32_t bu0 = jit_e_br_ph(e);
+    jit_e_addi(e, R_A6, R_T1, 0x40);
+    jit_e_srli(e, R_A2, R_A6, 7);
+    uint32_t bu2 = jit_e_br_ph(e);
+    jit_e_srli(e, R_A1, R_T0, 8);
+    jit_e_andi(e, R_A1, R_A1, MVPU64_VL_MASK_JIT);
+    jit_e_slli(e, R_A1, R_A1, 4);
+    jit_e_lui(e, R_A2, MVPU64_JIT_VL_PC_ADDR >> 12);
+    jit_e_add(e, R_A1, R_A1, R_A2);
+    jit_e_srli(e, R_A2, R_T0, 17);
+    jit_e_slli(e, R_A2, R_A2, 17);
+    jit_e_slli(e, R_A6, R_A6, 10);
+    jit_e_or(e, R_A6, R_A6, R_A2);
+    jit_e_or(e, R_A6, R_A6, R_S3);
+    jit_e_lw(e, R_A2, R_A1, 0);
+    uint32_t bu1 = jit_e_br_ph(e);
+    jit_e_lw(e, R_A2, R_A1, 12);
+    jit_e_andi(e, R_A6, R_T0, 0xff);
+    jit_e_or(e, R_A6, R_A2, R_A6);
+    uint32_t bu3 = jit_e_br_ph(e);
+
+    uint32_t do_lookup = e->off;
+    jit_patch_j(e, j_lookup, do_lookup);
+    jit_e_srli(e, R_A1, R_A6, 1);
+    jit_e_srli(e, R_A2, R_A6, 13);
+    jit_e_xor(e, R_A1, R_A1, R_A2);
+    jit_e_slli(e, R_A1, R_A1, 20);
+    jit_e_srli(e, R_A1, R_A1, 17);
+    jit_e_lui(e, R_A2, MVPU64_JIT_TBL_ADDR >> 12);
+    jit_e_add(e, R_A1, R_A1, R_A2);
+    jit_e_lw(e, R_A2, R_A1, 0);
+    uint32_t b5 = jit_e_br_ph(e);
+    jit_e_lw(e, R_A2, R_A1, 4);
+    uint32_t b6 = jit_e_br_ph(e);
+    uint32_t b_kern = jit_e_br_ph(e);
+    jit_e_sw(e, R_S0, R_T0, 0x200);
+    jit_e_sw(e, R_S0, R_T1, 0x204);
+    uint32_t go_target = e->off;
+    jit_patch_b(e, b_kern, 4, R_A6, R_ZERO, go_target);
+    jit_e_sub(e, R_S4, R_S4, R_A0);
+    jit_e_jalr(e, R_ZERO, R_A2, 0);
+
+    uint32_t no_chain = e->off;
+    jit_patch_b(e, b_user, 1, R_T1, R_A1, user_path);
+    jit_patch_b(e, b1, 4, R_S4, R_A1, no_chain);
+    jit_patch_b(e, b3, 6, R_T0, R_A1, no_chain);
+    jit_patch_b(e, b4, 7, R_T0, R_A1, no_chain);
+    jit_patch_b(e, bu0, 1, R_A1, R_ZERO, no_chain);
+    jit_patch_b(e, bu1, 1, R_A2, R_A6, no_chain);
+    jit_patch_b(e, bu2, 1, R_A2, R_ZERO, no_chain);
+    jit_patch_b(e, bu3, 0, R_A6, R_ZERO, no_chain);
+    jit_patch_b(e, b5, 1, R_A2, R_A6, no_chain);
+    jit_patch_b(e, b6, 0, R_A2, R_ZERO, no_chain);
+    jit_e_sw(e, R_S0, R_T0, 0x200);
+    jit_e_sw(e, R_S0, R_T1, 0x204);
+    jit_e_ret(e);
+
+        e->off = MVPU64_JIT_EXIT_OFF;
+    jit_e_sw(e, R_S0, R_T0, 0x200);
+    jit_e_addi(e, R_T1, R_ZERO, -1);
+    jit_e_sw(e, R_S0, R_T1, 0x204);
+    jit_e_ret(e);
+
+        e->off = MVPU64_JIT_UEXIT_OFF;
+    jit_e_lw(e, R_T2, R_S0, 0x200);
+    jit_e_srli(e, R_T2, R_T2, 12);
+    jit_e_slli(e, R_T2, R_T2, 12);
+    jit_e_add(e, R_T3, R_T2, R_T0);
+    jit_e_sw(e, R_S0, R_T3, 0x200);
+    jit_e_sltu(e, R_A0, R_T3, R_T2);
+    jit_e_srai(e, R_A1, R_T0, 31);
+    jit_e_add(e, R_A0, R_A0, R_A1);
+    jit_e_lw(e, R_T1, R_S0, 0x204);
+    jit_e_add(e, R_T1, R_T1, R_A0);
+    jit_e_sw(e, R_S0, R_T1, 0x204);
+    jit_e_ret(e);
+
+    e->off = MVPU64_JIT_VL_DR_OFF;
+    jit_e_lui(e, R_A7, MVPU64_JIT_VL_DR_ADDR >> 12);
+    uint32_t j_vl1 = jit_e_br_ph(e);
+    e->off = MVPU64_JIT_VL_DW_OFF;
+    jit_e_lui(e, R_A7, MVPU64_JIT_VL_DW_ADDR >> 12);
+    uint32_t j_vl2 = jit_e_br_ph(e);
+    e->off = MVPU64_JIT_VL_DR8_OFF;
+    jit_e_addi(e, R_A0, R_ZERO, 7);
+    jit_e_lui(e, R_A7, MVPU64_JIT_VL_DR_ADDR >> 12);
+    uint32_t j_vl3 = jit_e_cj_ph(e);
+    e->off = MVPU64_JIT_VL_DW8_OFF;
+    jit_e_addi(e, R_A0, R_ZERO, 7);
+    jit_e_lui(e, R_A7, MVPU64_JIT_VL_DW_ADDR >> 12);
+    jit_patch_j(e, j_vl1, e->off);
+    jit_patch_j(e, j_vl2, e->off);
+    jit_patch_cj(e, j_vl3, e->off);
+    jit_e_addi(e, R_A4, R_T1, 0x40);
+    jit_e_srli(e, R_A6, R_A4, 7);
+    uint32_t b_m2 = jit_e_br_ph(e);
+    jit_e_srli(e, R_A6, R_T0, 8);
+    jit_e_andi(e, R_A6, R_A6, MVPU64_VL_MASK_JIT);
+    jit_e_slli(e, R_A6, R_A6, 4);
+    jit_e_add(e, R_A6, R_A6, R_A7);
+    jit_e_srli(e, R_A5, R_T0, 17);
+    jit_e_slli(e, R_A5, R_A5, 17);
+    jit_e_slli(e, R_A4, R_A4, 10);
+    jit_e_or(e, R_A4, R_A4, R_A5);
+    jit_e_or(e, R_A4, R_A4, R_S3);
+    jit_e_lw(e, R_A7, R_A6, 0);
+    uint32_t b_m1 = jit_e_br_ph(e);
+    jit_e_andi(e, R_A4, R_T0, 0xff);
+    jit_e_and(e, R_A7, R_A4, R_A0);
+    uint32_t b_m3 = jit_e_br_ph(e);
+    jit_e_lw(e, R_A5, R_A6, 8);
+    jit_e_add(e, R_A5, R_A5, R_A4);
+    jit_e_jalr(e, R_ZERO, R_A2, 0);
+    uint32_t vl_miss = e->off;
+    jit_patch_b(e, b_m1, 1, R_A7, R_A4, vl_miss);
+    jit_patch_b(e, b_m2, 1, R_A6, R_ZERO, vl_miss);
+    jit_patch_b(e, b_m3, 1, R_A7, R_ZERO, vl_miss);
+    jit_e_mv(e, R_A5, R_ZERO);
+    jit_e_jalr(e, R_ZERO, R_A2, 0);
+}
+

@@ -1,0 +1,158 @@
+#ifndef MVPU_JIT_INTERNAL_H
+#define MVPU_JIT_INTERNAL_H
+
+#include "mvpu_jit.h"
+
+static inline uint32_t jit_slot_idx(uint32_t pc_lo)
+{
+    return ((pc_lo >> 1) ^ (pc_lo >> 13)) & MVPU64_JIT_SLOT_MASK;
+}
+
+#define R_ZERO 0
+#define R_RA 1
+#define R_SP 2
+#define R_T0 5
+#define R_T1 6
+#define R_T2 7
+#define R_S0 8
+#define R_S1 9
+#define R_A0 10
+#define R_A1 11
+#define R_A2 12
+#define R_A3 13
+#define R_A4 14
+#define R_A5 15
+#define R_A6 16
+#define R_A7 17
+#define R_S2 18
+#define R_S3 19
+#define R_S4 20
+#define R_S5 21
+#define R_S6 22
+#define R_S7 23
+#define R_S8 24
+#define R_S9 25
+#define R_S10 26
+#define R_S11 27
+#define R_T3 28
+#define R_T4 29
+#define R_T5 30
+#define R_T6 31
+
+#define MAX_RCACHE 2
+
+static const int g_rc_lo[MAX_RCACHE] = { R_T4, R_T6 };
+static const int g_rc_hi[MAX_RCACHE] = { R_T5, R_A3 };
+
+static inline int pin_find(int reg, int *lo, int *hi)
+{
+    if (reg == 2) { *lo = R_S1; *hi = R_S2; return 1; }
+    if (reg == 10) { *lo = R_S6; *hi = R_S7; return 1; }
+    if (reg == 11) { *lo = R_S8; *hi = R_S9; return 1; }
+    return 0;
+}
+
+struct rcache {
+    int n;
+    int guest[MAX_RCACHE];
+    int dirty[MAX_RCACHE];
+    int any_dirty[MAX_RCACHE];
+    int self_loop;
+};
+
+struct vl_memo {
+    int mode;
+    int base_reg;
+    int32_t base_imm;
+    uint32_t aligned_sz;
+};
+
+struct miss_fixup {
+    uint32_t brs[8];
+    int n;
+    uint32_t pc_lo;
+    uint32_t done;
+};
+
+struct emit_buf {
+    uint8_t *base;
+    uint32_t off;
+    uint32_t cap;
+    int overflow;
+};
+
+void jit_emit16(struct emit_buf *e, uint16_t h);
+void jit_emit32(struct emit_buf *e, uint32_t w);
+void jit_emit_jal_off(struct emit_buf *e, int rd, uint32_t target);
+void jit_patch_j(struct emit_buf *e, uint32_t at, uint32_t target);
+void jit_patch_cj(struct emit_buf *e, uint32_t at, uint32_t target);
+void jit_patch_b(struct emit_buf *e, uint32_t at, uint32_t f3, int rs1, int rs2, uint32_t target);
+uint32_t jit_e_cj_ph(struct emit_buf *e);
+void jit_e_addi(struct emit_buf *e, int rd, int rs1, int32_t imm);
+void jit_e_sltiu(struct emit_buf *e, int rd, int rs1, int32_t imm);
+void jit_e_xori(struct emit_buf *e, int rd, int rs1, int32_t imm);
+void jit_e_ori(struct emit_buf *e, int rd, int rs1, int32_t imm);
+void jit_e_andi(struct emit_buf *e, int rd, int rs1, int32_t imm);
+void jit_e_slli(struct emit_buf *e, int rd, int rs1, uint32_t sh);
+void jit_e_srli(struct emit_buf *e, int rd, int rs1, uint32_t sh);
+void jit_e_srai(struct emit_buf *e, int rd, int rs1, uint32_t sh);
+void jit_e_lui(struct emit_buf *e, int rd, uint32_t imm20);
+void jit_e_add(struct emit_buf *e, int rd, int rs1, int rs2);
+void jit_e_sub(struct emit_buf *e, int rd, int rs1, int rs2);
+void jit_e_mul(struct emit_buf *e, int rd, int rs1, int rs2);
+void jit_e_mulhu(struct emit_buf *e, int rd, int rs1, int rs2);
+void jit_e_sll(struct emit_buf *e, int rd, int rs1, int rs2);
+void jit_e_slt(struct emit_buf *e, int rd, int rs1, int rs2);
+void jit_e_sltu(struct emit_buf *e, int rd, int rs1, int rs2);
+void jit_e_xor(struct emit_buf *e, int rd, int rs1, int rs2);
+void jit_e_srl(struct emit_buf *e, int rd, int rs1, int rs2);
+void jit_e_sra(struct emit_buf *e, int rd, int rs1, int rs2);
+void jit_e_or(struct emit_buf *e, int rd, int rs1, int rs2);
+void jit_e_and(struct emit_buf *e, int rd, int rs1, int rs2);
+void jit_e_lb(struct emit_buf *e, int rd, int rs1, int32_t imm);
+void jit_e_lh(struct emit_buf *e, int rd, int rs1, int32_t imm);
+void jit_e_lw(struct emit_buf *e, int rd, int rs1, int32_t imm);
+void jit_e_lbu(struct emit_buf *e, int rd, int rs1, int32_t imm);
+void jit_e_lhu(struct emit_buf *e, int rd, int rs1, int32_t imm);
+void jit_e_sb(struct emit_buf *e, int rs1, int rs2, int32_t imm);
+void jit_e_sh(struct emit_buf *e, int rs1, int rs2, int32_t imm);
+void jit_e_sw(struct emit_buf *e, int rs1, int rs2, int32_t imm);
+void jit_e_jalr(struct emit_buf *e, int rd, int rs1, int32_t imm);
+void jit_e_mv(struct emit_buf *e, int rd, int rs1);
+void jit_e_ret(struct emit_buf *e);
+void jit_e_li32(struct emit_buf *e, int rd, uint32_t val);
+uint32_t jit_e_br_ph(struct emit_buf *e);
+int jit_rc_find(const struct rcache *rc, int reg);
+static inline int jit_reg_live(const struct rcache *rc, int reg, int *lo, int *hi, int *rc_slot)
+{
+    if (pin_find(reg, lo, hi)) {
+        *rc_slot = -1;
+        return 1;
+    }
+    int s = jit_rc_find(rc, reg);
+    if (s >= 0) {
+        *lo = g_rc_lo[s];
+        *hi = g_rc_hi[s];
+        *rc_slot = s;
+        return 1;
+    }
+    return 0;
+}
+void jit_e_flush_rc(struct emit_buf *e, const struct rcache *rc, int use_any);
+void jit_e_load_x64(struct emit_buf *e, const struct rcache *rc, int reg, int lo, int hi);
+void jit_e_store_x64(struct emit_buf *e, struct rcache *rc, int reg, int lo, int hi);
+void jit_e_load_x32(struct emit_buf *e, const struct rcache *rc, int reg, int lo);
+void jit_e_u_pc_add(struct emit_buf *e, int32_t delta, int dst_lo, int dst_hi);
+void jit_e_chain_edge(struct mvpu_jit_state *js, struct emit_buf *e,
+    int is_user, uint32_t start_pc, uint32_t pc_lo);
+void jit_e_chain_const(struct mvpu_jit_state *js, struct emit_buf *e, const struct rcache *rc,
+    int use_any, int is_user, uint32_t start_pc, uint32_t pc_lo, uint32_t add_done);
+void jit_e_chain_reg(struct emit_buf *e, const struct rcache *rc,
+    int lo, int hi, uint32_t add_done);
+void jit_e_exit_const(struct emit_buf *e, const struct rcache *rc, int use_any,
+    int is_user, uint32_t start_pc, uint32_t pc_lo, uint32_t add_done);
+void jit_e_cmp_lt64(struct emit_buf *e, int is_signed, int dst, int lo1, int hi1, int lo2, int hi2);
+void jit_build_trampoline(struct emit_buf *e, uint32_t text_lo, uint32_t text_hi);
+uint32_t jit_hash_ram_bytes(const uint8_t *ram, uint32_t ofs, uint32_t len);
+
+#endif
