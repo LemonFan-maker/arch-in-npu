@@ -1178,7 +1178,7 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
                 jit_e_addi(e, R_A0, R_S5, (int32_t)blen);
                 jit_e_xor(e, R_A1, R_A0, R_S5);
                 jit_e_mv(e, R_S5, R_A0);
-                jit_e_andi(e, R_A1, R_A1, 64);
+                jit_e_andi(e, R_A1, R_A1, 512);
                 uint32_t b_nosync = jit_e_br_ph(e);
                 jit_emit_jal_off(e, R_A2, MVPU64_JIT_SMP_CHK_OFF);
                 jit_patch_b(e, b_nosync, 0, R_A1, R_ZERO, e->off);
