@@ -386,9 +386,11 @@ hit_jit_call:
     sw s3, 0x204(s0)
 1:
     sw s7, 0(sp)
+    sw s5, 4(sp)
     mv s10, s1
     mv s11, s4
-    mv tp, s5
+    lui tp, 0xf
+    addi tp, tp, -0x600
     mv s1, s8
     mv s2, s9
     mv s3, s6
@@ -413,9 +415,9 @@ hit_jit_call:
     mv s9, s2
     mv s6, s3
     lw s7, 0(sp)
+    lw s5, 4(sp)
     mv s1, s10
     mv s4, s11
-    mv s5, tp
     lw s2, 0x200(s0)
     lw s3, 0x204(s0)
     lui t0, 0x1964f
@@ -1351,7 +1353,6 @@ rvc_cb_take:
     add s3, s3, t2
     li tp, 0
     addi s7, s7, -1
-    bgez t0, fetch_loop
     j jit_probe_back
 
 rvc_j:
@@ -2679,7 +2680,6 @@ br_take:
     add s3, s3, t2
     li tp, 0
     addi s7, s7, -1
-    bgez t0, fetch_loop
     j jit_probe_back
 
 rvi_load:

@@ -3,7 +3,7 @@
 #ifdef HOST_SIM
 #ifdef HOST_JIT_SIM
 static uint32_t g_host_jit_hot[MVPU64_MAX_HARTS][MVPU64_JIT_HOT_N];
-static uint32_t g_host_imem_tags[MVPU64_MAX_HARTS][MVPU64_JIT_IMEM_SLOTS];
+static uint32_t g_host_imem_tags[MVPU64_MAX_HARTS][MVPU64_JIT_IMEM_META_WORDS];
 #endif
 static uint32_t g_host_tags[MVPU64_MAX_HARTS][CACHE_NUM_SETS * 2U];
 static uint8_t g_host_lru[MVPU64_MAX_HARTS][CACHE_NUM_SETS];
@@ -48,8 +48,9 @@ static uint32_t jit_recover_miss(struct vm64_ctx *v, uint32_t miss_ra, const uin
     if (miss_ra < MVPU64_JIT_WARM_BASE) {
         key = (miss_ra - MVPU64_JIT_PAGE_BASE) + MVPU64_JIT_PAGE_SIZE;
     } else {
-        uint32_t slot = (miss_ra - MVPU64_JIT_PAGE_BASE) >> MVPU64_JIT_PAGE_SHIFT;
-        uint32_t page_id = (slot < MVPU64_JIT_IMEM_SLOTS) ? itags[slot] : 0U;
+        uint32_t slot = (miss_ra - MVPU64_JIT_WARM_BASE) >> MVPU64_JIT_PAGE_SHIFT;
+        const uint16_t *it16 = (const uint16_t *)itags;
+        uint32_t page_id = (slot < MVPU64_JIT_WARM_SLOTS) ? (uint32_t)it16[slot] : 0U;
         key = (page_id << MVPU64_JIT_PAGE_SHIFT) | (miss_ra & (MVPU64_JIT_PAGE_SIZE - 1U));
     }
     uint32_t lo = 0U, hi = n;
@@ -1385,7 +1386,7 @@ void mvpu_vm_main(uint32_t ctrl_iova)
     for (uint32_t i = 0; i < 128U; i++)
         sargs[i] = 0U;
     uint32_t *itags = (uint32_t *)(uintptr_t)SRAM_JIT_IMEM_TAGS;
-    for (uint32_t i = 0; i < MVPU64_JIT_IMEM_SLOTS; i++)
+    for (uint32_t i = 0; i < MVPU64_JIT_IMEM_META_WORDS; i++)
         itags[i] = 0U;
     if (ctrl->vlm_l2_base && ctrl->jit_pool_iova) {
         if (!v.smp_mode || hid == 0U) {
@@ -1420,7 +1421,6 @@ void mvpu_vm_main(uint32_t ctrl_iova)
                 uint32_t s = pbase + (p << MVPU64_JIT_PAGE_SHIFT);
                 mvpu_simd_copy256(d, s);
                 mvpu_simd_copy256(d + 256U, s + 256U);
-                itags[p - 1U] = p;
             }
             __asm__ volatile("fence.i" ::: "memory");
         }

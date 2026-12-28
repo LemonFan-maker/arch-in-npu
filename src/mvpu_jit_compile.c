@@ -1138,7 +1138,7 @@ static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
         ilens[nops] = ilen;
         pcs[nops] = cur_pc;
         tally_reg_use(ir, uses, writes, rbw);
-        if (is_term && (ir & 0x7fU) == 0x63U && side_cnt < 2U && nops + 2U < MVPU64_JIT_MAX_OPS) {
+        if (is_term && (ir & 0x7fU) == 0x63U && side_cnt < 3U && nops + 2U < MVPU64_JIT_MAX_OPS) {
             int32_t bimm = (int32_t)(((ir & 0xf00U) >> 7) | ((ir & 0x7e000000U) >> 20) |
                 ((ir & 0x80U) << 4) | ((ir >> 31) << 12));
             if (bimm & 0x1000) bimm |= (int32_t)0xffffe000U;
@@ -1209,12 +1209,14 @@ static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
     } else {
         if (promoting)
             return 0;
-        uint32_t min_p = (js->cur_warm_page > MVPU64_JIT_HOT_SLOTS + 16U) ?
-            (js->cur_warm_page - 16U) : (MVPU64_JIT_HOT_SLOTS + 1U);
+        uint32_t min_p = (js->cur_warm_page > MVPU64_JIT_HOT_SLOTS + 64U) ?
+            (js->cur_warm_page - 64U) : (MVPU64_JIT_HOT_SLOTS + 1U);
+        uint32_t need = 48U + nops * 14U;
+        if (need > 240U) need = 240U;
         uint32_t best_p = 0U, best_rem = 0xffffffffU;
         for (uint32_t p = min_p; p <= js->cur_warm_page && p < MVPU64_JIT_MAX_PAGES; p++) {
             uint32_t po = (js->warm_off[p] + 3U) & ~3U;
-            if (po > 0U && po + 220U <= MVPU64_JIT_PAGE_SIZE) {
+            if (po > 0U && po + need <= MVPU64_JIT_PAGE_SIZE) {
                 uint32_t rem = MVPU64_JIT_PAGE_SIZE - po;
                 if (rem < best_rem) {
                     best_rem = rem;
@@ -1255,7 +1257,7 @@ static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
             eb.base = js->pool + (page << MVPU64_JIT_PAGE_SHIFT);
             eb.off = start_off;
             eb.cap = MVPU64_JIT_PAGE_SIZE;
-            eb.imem_base = jit_page_imem_base(page);
+            eb.imem_base = 0U;
             eb.page_id = page;
         }
         eb.overflow = 0;
@@ -1370,8 +1372,8 @@ static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
             js->cur_warm_off = eb.off;
         }
         jit_mark_page_dirty(js, page);
-        imem_entry = jit_page_imem_base(page) + start_off;
-        packed = (page << 17) | imem_entry;
+        imem_entry = start_off;
+        packed = (page << 17) | start_off;
     }
     js->code_len += eb.off - start_off;
     if (js->nmisses > saved_nmisses)
@@ -1403,11 +1405,11 @@ static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
                 pb.base = js->pool + (pp << MVPU64_JIT_PAGE_SHIFT);
                 pb.off = js->patches[i].site_off;
                 pb.cap = MVPU64_JIT_PAGE_SIZE;
-                pb.imem_base = jit_page_imem_base(pp);
+                pb.imem_base = 0U;
                 pb.page_id = pp;
                 pb.overflow = 0;
             }
-            if (page <= MVPU64_JIT_HOT_SLOTS || pp == page) {
+            if ((pp <= MVPU64_JIT_HOT_SLOTS && page <= MVPU64_JIT_HOT_SLOTS) || pp == page) {
                 jit_patch_j_imem(&pb, js->patches[i].site_off, imem_entry);
             } else {
                 jit_e_li32_fixed(&pb, R_A2, packed);

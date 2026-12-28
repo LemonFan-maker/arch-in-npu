@@ -26,6 +26,10 @@ void jit_emit32(struct emit_buf *e, uint32_t w)
 
 void jit_emit_jal_off(struct emit_buf *e, int rd, uint32_t target)
 {
+    if (e->page_id > MVPU64_JIT_HOT_SLOTS) {
+        jit_e_jalr(e, rd, R_TP, (int32_t)target - 0x200);
+        return;
+    }
     uint32_t cur_pc = e->imem_base + e->off;
     uint32_t tgt_pc = MVPU64_JIT_BASE + target;
     int32_t imm = (int32_t)(tgt_pc - cur_pc);
@@ -483,7 +487,8 @@ void jit_e_chain_edge(struct mvpu_jit_state *js, struct emit_buf *e,
             if (packed) {
                 uint32_t tpage = packed >> 17;
                 uint32_t timem = packed & 0x1ffffU;
-                if (tpage <= MVPU64_JIT_HOT_SLOTS || tpage == e->page_id) {
+                if ((e->page_id <= MVPU64_JIT_HOT_SLOTS && tpage <= MVPU64_JIT_HOT_SLOTS) ||
+                    tpage == e->page_id) {
                     jit_emit_j_imem(e, timem);
                 } else {
                     jit_e_li32(e, R_A2, packed);
@@ -562,18 +567,20 @@ void jit_e_cmp_lt64(struct emit_buf *e, int is_signed, int dst, int lo1, int hi1
 
 void jit_build_trampoline(struct emit_buf *e, uint32_t text_lo, uint32_t text_hi)
 {
-    jit_e_addi(e, R_SP, R_SP, -48);
-    jit_e_sw(e, R_SP, R_RA, 44);
-    jit_e_sw(e, R_SP, R_S0, 40);
-    jit_e_sw(e, R_SP, R_S1, 36);
-    jit_e_sw(e, R_SP, R_S2, 32);
-    jit_e_sw(e, R_SP, R_S3, 28);
-    jit_e_sw(e, R_SP, R_S4, 24);
-    jit_e_sw(e, R_SP, R_S5, 20);
-    jit_e_sw(e, R_SP, R_S6, 16);
-    jit_e_sw(e, R_SP, R_S7, 12);
-    jit_e_sw(e, R_SP, R_S8, 8);
-    jit_e_sw(e, R_SP, R_S9, 4);
+    jit_e_addi(e, R_SP, R_SP, -64);
+    jit_e_sw(e, R_SP, R_RA, 60);
+    jit_e_sw(e, R_SP, R_S0, 56);
+    jit_e_sw(e, R_SP, R_S1, 52);
+    jit_e_sw(e, R_SP, R_S2, 48);
+    jit_e_sw(e, R_SP, R_S3, 44);
+    jit_e_sw(e, R_SP, R_S4, 40);
+    jit_e_sw(e, R_SP, R_S5, 36);
+    jit_e_sw(e, R_SP, R_S6, 32);
+    jit_e_sw(e, R_SP, R_S7, 28);
+    jit_e_sw(e, R_SP, R_S8, 24);
+    jit_e_sw(e, R_SP, R_S9, 20);
+    jit_e_sw(e, R_SP, R_TP, 16);
+    jit_e_li32(e, R_TP, MVPU64_JIT_BASE + 0x200U);
     jit_e_li32(e, R_S0, MVPU64_JIT_X_ADDR);
     jit_e_mv(e, R_S3, R_A0);
     jit_e_mv(e, R_S4, R_A1);
@@ -593,18 +600,19 @@ void jit_build_trampoline(struct emit_buf *e, uint32_t text_lo, uint32_t text_hi
     jit_e_sw(e, R_S0, R_S9, 92);
     jit_e_slli(e, R_A0, R_S5, 1U);
     jit_e_srli(e, R_A0, R_A0, 1U);
-    jit_e_lw(e, R_RA, R_SP, 44);
-    jit_e_lw(e, R_S0, R_SP, 40);
-    jit_e_lw(e, R_S1, R_SP, 36);
-    jit_e_lw(e, R_S2, R_SP, 32);
-    jit_e_lw(e, R_S3, R_SP, 28);
-    jit_e_lw(e, R_S4, R_SP, 24);
-    jit_e_lw(e, R_S5, R_SP, 20);
-    jit_e_lw(e, R_S6, R_SP, 16);
-    jit_e_lw(e, R_S7, R_SP, 12);
-    jit_e_lw(e, R_S8, R_SP, 8);
-    jit_e_lw(e, R_S9, R_SP, 4);
-    jit_e_addi(e, R_SP, R_SP, 48);
+    jit_e_lw(e, R_RA, R_SP, 60);
+    jit_e_lw(e, R_S0, R_SP, 56);
+    jit_e_lw(e, R_S1, R_SP, 52);
+    jit_e_lw(e, R_S2, R_SP, 48);
+    jit_e_lw(e, R_S3, R_SP, 44);
+    jit_e_lw(e, R_S4, R_SP, 40);
+    jit_e_lw(e, R_S5, R_SP, 36);
+    jit_e_lw(e, R_S6, R_SP, 32);
+    jit_e_lw(e, R_S7, R_SP, 28);
+    jit_e_lw(e, R_S8, R_SP, 24);
+    jit_e_lw(e, R_S9, R_SP, 20);
+    jit_e_lw(e, R_TP, R_SP, 16);
+    jit_e_addi(e, R_SP, R_SP, 64);
     jit_e_ret(e);
 
         e->off = MVPU64_JIT_CHAIN_OFF;
@@ -760,38 +768,57 @@ void jit_build_trampoline(struct emit_buf *e, uint32_t text_lo, uint32_t text_hi
 
     e->off = MVPU64_JIT_DISPATCH_OFF;
     jit_e_srli(e, R_A6, R_A2, 17U);
-    jit_e_slli(e, R_A7, R_A2, 15U);
-    jit_e_srli(e, R_A7, R_A7, 15U);
-    jit_e_sltiu(e, R_A4, R_A6, (int32_t)(MVPU64_JIT_HOT_SLOTS + 1U));
-    uint32_t b_warm = jit_e_br_ph(e);
-    jit_e_jalr(e, R_ZERO, R_A7, 0);
-
-    uint32_t warm_chk = e->off;
-    jit_patch_b(e, b_warm, 0, R_A4, R_ZERO, warm_chk);
-    jit_e_lui(e, R_A4, MVPU64_JIT_PAGE_BASE >> 12);
-    jit_e_sub(e, R_A5, R_A7, R_A4);
-    jit_e_srli(e, R_A5, R_A5, MVPU64_JIT_PAGE_SHIFT);
-    jit_e_slli(e, R_A4, R_A5, 2U);
+    jit_e_andi(e, R_A7, R_A2, 511);
+    jit_e_srli(e, R_A4, R_A6, 5U);
+    jit_e_xor(e, R_A5, R_A6, R_A4);
+    jit_e_andi(e, R_A5, R_A5, (int32_t)(MVPU64_JIT_WARM_SETS - 1U));
+    jit_e_slli(e, R_A4, R_A5, 3U);
     jit_e_lui(e, R_A0, 0x1964fU);
     jit_e_addi(e, R_A0, R_A0, 0x200);
     jit_e_add(e, R_A0, R_A0, R_A4);
+    jit_e_slli(e, R_A5, R_A5, 2U);
     jit_e_lw(e, R_A1, R_A0, 0);
-    uint32_t b_refill = jit_e_br_ph(e);
-    jit_e_jalr(e, R_ZERO, R_A7, 0);
+    jit_e_slli(e, R_T0, R_A1, 16U);
+    jit_e_srli(e, R_T0, R_T0, 16U);
+    uint32_t bh0 = jit_e_br_ph(e);
+    jit_e_srli(e, R_T0, R_A1, 16U);
+    jit_e_addi(e, R_A5, R_A5, 1);
+    uint32_t bh1 = jit_e_br_ph(e);
+    jit_e_lw(e, R_A1, R_A0, 4);
+    jit_e_slli(e, R_T0, R_A1, 16U);
+    jit_e_srli(e, R_T0, R_T0, 16U);
+    jit_e_addi(e, R_A5, R_A5, 1);
+    uint32_t bh2 = jit_e_br_ph(e);
+    jit_e_srli(e, R_T0, R_A1, 16U);
+    jit_e_addi(e, R_A5, R_A5, 1);
+    uint32_t bh3 = jit_e_br_ph(e);
 
-    uint32_t refill_off = e->off;
-    jit_patch_b(e, b_refill, 1, R_A1, R_A6, refill_off);
-    jit_e_sw(e, R_A0, R_A6, 0);
+    // 4-way packed-tag round-robin refill
+    jit_e_srli(e, R_A4, R_A5, 2U);
+    jit_e_lui(e, R_T0, 0x1964fU);
+    jit_e_addi(e, R_T0, R_T0, 0x300);
+    jit_e_add(e, R_T0, R_T0, R_A4);
+    jit_e_lbu(e, R_A1, R_T0, 0);
+    jit_e_addi(e, R_T1, R_A1, 1);
+    jit_e_andi(e, R_T1, R_T1, 3);
+    jit_e_sb(e, R_T0, R_T1, 0);
+    jit_e_slli(e, R_T1, R_A1, 1U);
+    jit_e_add(e, R_A0, R_A0, R_T1);
+    jit_e_sh(e, R_A0, R_A6, 0);
+    jit_e_slli(e, R_A5, R_A4, 2U);
+    jit_e_add(e, R_A5, R_A5, R_A1);
     jit_e_mv(e, R_T2, R_RA);
-    jit_e_mv(e, R_T3, R_A7);
+    jit_e_slli(e, R_A0, R_A5, MVPU64_JIT_PAGE_SHIFT);
+    jit_e_lui(e, R_T0, MVPU64_JIT_WARM_BASE >> 12);
+    jit_e_add(e, R_T3, R_A0, R_T0);
+    jit_e_add(e, R_T3, R_T3, R_A7);
+    jit_e_lui(e, R_T0, (0x19600000U + MVPU64_JIT_WARM_BASE) >> 12);
+    jit_e_add(e, R_T4, R_A0, R_T0);
     jit_e_slli(e, R_A1, R_A6, MVPU64_JIT_PAGE_SHIFT);
     jit_e_lui(e, R_T0, 0x1964fU);
     jit_e_addi(e, R_T0, R_T0, -0x400);
     jit_e_lw(e, R_A0, R_T0, 104);
     jit_e_add(e, R_T5, R_A0, R_A1);
-    jit_e_slli(e, R_A0, R_A5, MVPU64_JIT_PAGE_SHIFT);
-    jit_e_lui(e, R_T0, (0x19600000U + MVPU64_JIT_PAGE_BASE) >> 12);
-    jit_e_add(e, R_T4, R_A0, R_T0);
     jit_e_addi(e, R_T6, R_ZERO, (int32_t)(MVPU64_JIT_PAGE_SIZE / 256U));
     uint32_t cp_loop = e->off;
     jit_e_mv(e, R_A0, R_T4);
@@ -810,6 +837,17 @@ void jit_build_trampoline(struct emit_buf *e, uint32_t text_lo, uint32_t text_hi
     jit_emit32(e, 0x0000100fU); // fence.i
     jit_e_mv(e, R_RA, R_T2);
     jit_e_jalr(e, R_ZERO, R_T3, 0);
+
+    uint32_t w_hit = e->off;
+    jit_patch_b(e, bh0, 0, R_T0, R_A6, w_hit);
+    jit_patch_b(e, bh1, 0, R_T0, R_A6, w_hit);
+    jit_patch_b(e, bh2, 0, R_T0, R_A6, w_hit);
+    jit_patch_b(e, bh3, 0, R_T0, R_A6, w_hit);
+    jit_e_slli(e, R_A5, R_A5, MVPU64_JIT_PAGE_SHIFT);
+    jit_e_lui(e, R_A4, MVPU64_JIT_WARM_BASE >> 12);
+    jit_e_add(e, R_A5, R_A5, R_A4);
+    jit_e_add(e, R_A7, R_A7, R_A5);
+    jit_e_jalr(e, R_ZERO, R_A7, 0);
 
     // inline L1 VL_DR/VL_DW refill
     uint32_t vl_l1 = e->off;
