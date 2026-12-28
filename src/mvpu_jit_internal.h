@@ -72,10 +72,10 @@ static inline void jit_mark_hot_range_dirty(struct mvpu_jit_state *js, uint32_t 
 #define R_T5 30
 #define R_T6 31
 
-#define MAX_RCACHE 2
+#define MAX_RCACHE 3
 
-static const int g_rc_lo[MAX_RCACHE] = { R_T4, R_T6 };
-static const int g_rc_hi[MAX_RCACHE] = { R_T5, R_A3 };
+static const int g_rc_lo[MAX_RCACHE] = { R_T4, R_T6, R_S10 };
+static const int g_rc_hi[MAX_RCACHE] = { R_T5, R_A3, R_S11 };
 
 static inline int pin_find(int reg, int *lo, int *hi)
 {

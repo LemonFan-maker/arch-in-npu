@@ -279,10 +279,21 @@ int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
         if (e->score >= 4U) {
             uint32_t p0 = js->npatches;
             int want_hot = (e->score >= 16U) ? 1 : 0;
+            js->last_ret_pc = 0U;
+            js->last_cont_pc = 0U;
             int rc = mvpu_jit_compile_zone(js, ram, ram_size, pc, want_hot, free_slot);
             if (rc > 0) {
                 uint32_t rpc = js->last_ret_pc;
+                uint32_t cpc = js->last_cont_pc;
                 compiled++;
+                for (int cd = 0; cd < 4 && cpc && js->code_len < follow_limit &&
+                    js->cur_warm_page < MVPU64_JIT_MAX_PAGES - 1U; cd++) {
+                    js->last_cont_pc = 0U;
+                    if (mvpu_jit_compile_zone(js, ram, ram_size, cpc, 0, -1) <= 0)
+                        break;
+                    compiled++;
+                    cpc = js->last_cont_pc;
+                }
                 if (js->code_len < follow_limit) {
                     if (rpc && e->score >= 8U && js->cur_warm_page < MVPU64_JIT_MAX_PAGES - 1U) {
                         if (mvpu_jit_compile_zone(js, ram, ram_size, rpc, 0, -1) > 0)
@@ -294,8 +305,19 @@ int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
                     for (uint32_t p = p0; p < lim && js->code_len < follow_limit; p++) {
                         uint32_t tgt = js->patches[p].tgt_pc;
                         if (tgt && js->cur_warm_page < MVPU64_JIT_MAX_PAGES - 1U) {
-                            if (mvpu_jit_compile_zone(js, ram, ram_size, tgt, 0, -1) > 0)
+                            js->last_cont_pc = 0U;
+                            if (mvpu_jit_compile_zone(js, ram, ram_size, tgt, 0, -1) > 0) {
                                 compiled++;
+                                uint32_t tc = js->last_cont_pc;
+                                for (int cd = 0; cd < 3 && tc && js->code_len < follow_limit &&
+                                    js->cur_warm_page < MVPU64_JIT_MAX_PAGES - 1U; cd++) {
+                                    js->last_cont_pc = 0U;
+                                    if (mvpu_jit_compile_zone(js, ram, ram_size, tc, 0, -1) <= 0)
+                                        break;
+                                    compiled++;
+                                    tc = js->last_cont_pc;
+                                }
+                            }
                         }
                     }
                 }

@@ -385,10 +385,11 @@ hit_jit_call:
     sw s2, 0x200(s0)
     sw s3, 0x204(s0)
 1:
+    addi sp, sp, -16
     sw s7, 0(sp)
     sw s5, 4(sp)
-    mv s10, s1
-    mv s11, s4
+    sw s1, 8(sp)
+    sw s4, 12(sp)
     lui tp, 0xf
     addi tp, tp, -0x600
     mv s1, s8
@@ -416,8 +417,9 @@ hit_jit_call:
     mv s6, s3
     lw s7, 0(sp)
     lw s5, 4(sp)
-    mv s1, s10
-    mv s4, s11
+    lw s1, 8(sp)
+    lw s4, 12(sp)
+    addi sp, sp, 16
     lw s2, 0x200(s0)
     lw s3, 0x204(s0)
     lui t0, 0x1964f

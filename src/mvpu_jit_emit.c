@@ -580,6 +580,8 @@ void jit_build_trampoline(struct emit_buf *e, uint32_t text_lo, uint32_t text_hi
     jit_e_sw(e, R_SP, R_S8, 24);
     jit_e_sw(e, R_SP, R_S9, 20);
     jit_e_sw(e, R_SP, R_TP, 16);
+    jit_e_sw(e, R_SP, R_S10, 12);
+    jit_e_sw(e, R_SP, R_S11, 8);
     jit_e_li32(e, R_TP, MVPU64_JIT_BASE + 0x200U);
     jit_e_li32(e, R_S0, MVPU64_JIT_X_ADDR);
     jit_e_mv(e, R_S3, R_A0);
@@ -612,6 +614,8 @@ void jit_build_trampoline(struct emit_buf *e, uint32_t text_lo, uint32_t text_hi
     jit_e_lw(e, R_S8, R_SP, 24);
     jit_e_lw(e, R_S9, R_SP, 20);
     jit_e_lw(e, R_TP, R_SP, 16);
+    jit_e_lw(e, R_S10, R_SP, 12);
+    jit_e_lw(e, R_S11, R_SP, 8);
     jit_e_addi(e, R_SP, R_SP, 64);
     jit_e_ret(e);
 
@@ -762,6 +766,8 @@ void jit_build_trampoline(struct emit_buf *e, uint32_t text_lo, uint32_t text_hi
     jit_e_sw(e, R_A5, R_T6, 8);
     jit_e_sw(e, R_A5, R_A3, 12);
     jit_e_sw(e, R_A5, R_A2, 16);
+    jit_e_sw(e, R_A5, R_S10, 20);
+    jit_e_sw(e, R_A5, R_S11, 24);
     jit_e_lui(e, R_A7, 0x80000U);
     jit_e_or(e, R_S5, R_S5, R_A7);
     jit_e_ret(e);

@@ -64,10 +64,13 @@ static uint32_t jit_recover_miss(struct vm64_ctx *v, uint32_t miss_ra, const uin
             uint16_t info = tbl[mid].info;
             uint32_t rc0 = (info >> 6) & 31U;
             uint32_t rc1 = (info >> 11) & 31U;
+            uint32_t rc2 = tbl[mid].pad & 31U;
             if (rc0)
                 c->x[rc0] = (uint64_t)miss_rc[0] | ((uint64_t)miss_rc[1] << 32);
             if (rc1)
                 c->x[rc1] = (uint64_t)miss_rc[2] | ((uint64_t)miss_rc[3] << 32);
+            if (rc2)
+                c->x[rc2] = (uint64_t)miss_rc[4] | ((uint64_t)miss_rc[5] << 32);
             uint32_t plo = tbl[mid].pc_lo;
             if (plo >= 0x80000000U)
                 c->pc = 0xffffffff00000000ULL | (uint64_t)plo;
@@ -230,7 +233,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                 uint32_t fjit = fraw >> 31;
                 uint32_t fdone = fraw & 0x7fffffffU;
                 uint32_t f_miss_ra = fctx[36];
-                uint32_t f_miss_rc[4] = { fctx[32], fctx[33], fctx[34], fctx[35] };
+                uint32_t f_miss_rc[6] = { fctx[32], fctx[33], fctx[34], fctx[35], fctx[37], fctx[38] };
                 if (fdone) {
                     l0_pc_lo = fctx[4];
                     l0_pc_hi = fctx[5];
@@ -238,7 +241,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                 }
 #else
                 uint32_t dj_hits = 0U, dj_instrs = 0U, fl1_hits = 0U;
-                uint32_t f_miss[5] = { 0U, 0U, 0U, 0U, 0U };
+                uint32_t f_miss[7] = { 0U, 0U, 0U, 0U, 0U, 0U, 0U };
                 uint32_t fraw = mvpu_fast_sim_exec(&g_host_jit, c, v->vl_dr, v->vl_dw, v->vl_pc,
                     (uint32_t)sizeof(struct vl_entry), (uint32_t)offsetof(struct vl_entry, ptr),
                     v->cdata, CACHE_NUM_SETS * 2U * CACHE_LINE_SIZE,
@@ -263,7 +266,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                 }
                 uint32_t fjit = fraw >> 31;
                 uint32_t fdone = fraw & 0x7fffffffU;
-                uint32_t f_miss_ra = f_miss[4];
+                uint32_t f_miss_ra = f_miss[6];
                 uint32_t *f_miss_rc = f_miss;
 #endif
                 if (f_miss_ra) {
@@ -415,9 +418,9 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                             v->tlb_hits += fctx[19];
                         }
                         uint32_t j_miss_ra = fctx[36];
-                        uint32_t j_miss_rc[4] = { fctx[32], fctx[33], fctx[34], fctx[35] };
+                        uint32_t j_miss_rc[6] = { fctx[32], fctx[33], fctx[34], fctx[35], fctx[37], fctx[38] };
 #else
-                        uint32_t j_miss[5] = { 0U, 0U, 0U, 0U, 0U };
+                        uint32_t j_miss[7] = { 0U, 0U, 0U, 0U, 0U, 0U, 0U };
                         uint32_t jl1_hits = 0U;
                         uint32_t ran = mvpu_jit_sim_exec(&g_host_jit, c, v->vl_dr, v->vl_dw, v->vl_pc,
                             (uint32_t)sizeof(struct vl_entry), (uint32_t)offsetof(struct vl_entry, ptr),
@@ -432,7 +435,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                             v->hits += jl1_hits;
                             v->tlb_hits += jl1_hits;
                         }
-                        uint32_t j_miss_ra = j_miss[4];
+                        uint32_t j_miss_ra = j_miss[6];
                         uint32_t *j_miss_rc = j_miss;
 #endif
                         if (j_miss_ra) {
