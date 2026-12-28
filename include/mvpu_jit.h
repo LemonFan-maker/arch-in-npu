@@ -5,17 +5,34 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MVPU64_JIT_MAX_BLOCKS 800U
+#define MVPU64_JIT_MAX_BLOCKS 3600U
+#define MVPU64_JIT_MAX_PATCHES 8192U
 #define MVPU64_JIT_ENTRY_PC MVPU64_JIT_BASE
-#define MVPU64_JIT_CHAIN_OFF 0x80U
-#define MVPU64_JIT_CODE_OFF 0x100U
+#define MVPU64_JIT_CHAIN_OFF 0x100U
+#define MVPU64_JIT_EXIT_OFF 0x1e0U
+#define MVPU64_JIT_UEXIT_OFF 0x1f0U
+#define MVPU64_JIT_VL_DR_OFF 0x220U
+#define MVPU64_JIT_VL_DW_OFF 0x228U
+#define MVPU64_JIT_CODE_OFF 0x2a0U
 #define MVPU64_JIT_MAX_OPS 40U
 #define MVPU64_VL_MASK_JIT 0x1ff
-#define MVPU64_JIT_TBL_ADDR 0x19679000U
+#define MVPU64_JIT_TBL_ADDR 0x19670000U
 #define MVPU64_JIT_X_ADDR 0x19645400U
 #define MVPU64_JIT_PC_ADDR 0x19645600U
 #define MVPU64_JIT_VL_DR_ADDR 0x19648000U
 #define MVPU64_JIT_VL_DW_ADDR 0x1964a000U
+#define MVPU64_JIT_VL_PC_ADDR 0x1964c000U
+
+struct mvpu_jit_patch {
+    uint32_t site_off;
+    uint32_t tgt_pc;
+};
+
+struct mvpu_jit_prof {
+    uint32_t pc;
+    uint32_t score;
+    uint8_t bad;
+};
 
 struct mvpu_jit_state {
     uint8_t code[MVPU64_JIT_SIZE];
@@ -26,11 +43,21 @@ struct mvpu_jit_state {
     uint32_t text_hi;
     uint32_t dirty;
     uint32_t no_stores;
-    uint32_t seen_pc[4096];
-    uint32_t seen_cnt[4096];
+    uint32_t no_fence_nop;
+    uint32_t user_blocks;
+    uint32_t full_rejects;
+    uint32_t resets;
+    uint32_t npatches;
+    struct mvpu_jit_patch patches[MVPU64_JIT_MAX_PATCHES];
+    uint32_t user_fp[MVPU64_JIT_SLOTS];
+    uint16_t user_len[MVPU64_JIT_SLOTS];
+    struct mvpu_jit_prof prof[8192];
 };
 
 void mvpu_jit_init(struct mvpu_jit_state *js, uint32_t text_lo, uint32_t text_hi);
+void mvpu_jit_reset(struct mvpu_jit_state *js);
+void mvpu_jit_repack(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t ram_size);
+void mvpu_jit_check_smc(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t ram_size);
 int mvpu_jit_compile_block(struct mvpu_jit_state *js, const uint8_t *ram,
     uint32_t ram_size, uint32_t pc_lo);
 int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,

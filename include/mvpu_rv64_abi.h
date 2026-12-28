@@ -131,6 +131,11 @@ struct mvpu_mdla_mmio_state {
     uint32_t doorbell;
 };
 
+#define MVPU64_INV_RING_SIZE 512U
+#define MVPU64_INV_RING_MASK (MVPU64_INV_RING_SIZE - 1U)
+#define MVPU64_MBM_WORDS 512U
+#define MVPU64_MBM_MASK ((MVPU64_MBM_WORDS * 32U) - 1U)
+
 struct mvpu_smp_vlm_locks {
     volatile uint32_t flag[MVPU64_MAX_HARTS];
     volatile uint32_t turn;
@@ -141,6 +146,13 @@ struct mvpu_smp_vlm_locks {
     volatile uint32_t stop_req;
     volatile uint32_t l2_inv_req;
     volatile uint32_t active_mask;
+    volatile uint32_t hart_active[MVPU64_MAX_HARTS];
+    volatile uint32_t rfence_ack[MVPU64_MAX_HARTS];
+    volatile uint32_t wb_req[MVPU64_MAX_HARTS];
+    volatile uint32_t pl2_tail[MVPU64_MAX_HARTS];
+    volatile uint32_t m_bm[MVPU64_MAX_HARTS][MVPU64_MBM_WORDS];
+    volatile uint32_t inv_head[MVPU64_MAX_HARTS];
+    volatile uint32_t inv_ring[MVPU64_MAX_HARTS][MVPU64_INV_RING_SIZE];
 };
 
 struct mvpu_smp_shared {
@@ -153,6 +165,13 @@ struct mvpu_smp_shared {
     volatile uint32_t stop_req;
     volatile uint32_t l2_inv_req;
     volatile uint32_t active_mask;
+    volatile uint32_t hart_active[MVPU64_MAX_HARTS];
+    volatile uint32_t rfence_ack[MVPU64_MAX_HARTS];
+    volatile uint32_t wb_req[MVPU64_MAX_HARTS];
+    volatile uint32_t pl2_tail[MVPU64_MAX_HARTS];
+    volatile uint32_t m_bm[MVPU64_MAX_HARTS][MVPU64_MBM_WORDS];
+    volatile uint32_t inv_head[MVPU64_MAX_HARTS];
+    volatile uint32_t inv_ring[MVPU64_MAX_HARTS][MVPU64_INV_RING_SIZE];
     volatile uint32_t hsm_state[MVPU64_MAX_HARTS];
     volatile uint64_t timer_us;
     struct mvpu_plic_state plic;
@@ -162,11 +181,12 @@ struct mvpu_smp_shared {
     struct mvpu_mdla_mmio_state mdla;
 };
 
-#define MVPU64_JIT_BASE 0x00010000U
-#define MVPU64_JIT_SIZE 0x0000ff80U
-#define MVPU64_JIT_SLOTS 2048U
+#define MVPU64_JIT_BASE 0x0000f900U
+#define MVPU64_JIT_SIZE 0x00010680U
+#define MVPU64_JIT_SLOTS 4096U
 #define MVPU64_JIT_SLOT_MASK (MVPU64_JIT_SLOTS - 1U)
-#define MVPU64_JIT_HOT_N 32U
+#define MVPU64_JIT_HOT_N 256U
+#define MVPU64_DMA_INV_MAX 128U
 
 struct mvpu_jit_slot {
     uint32_t pc_lo;
@@ -199,6 +219,10 @@ struct mvpu_rv64_ctrl {
     uint32_t memset_pc;
     uint32_t memcpy_pc;
     uint32_t strlen_pc;
+    uint32_t memmove_pc;
+    uint32_t copy_user_pc;
+    uint32_t clear_user_pc;
+    uint32_t strcmp_pc;
     uint32_t fast_mem_calls;
     uint32_t hart_id;
     uint32_t smp_mode;
@@ -215,6 +239,9 @@ struct mvpu_rv64_ctrl {
     uint64_t sbi_req_a0;
     uint64_t sbi_req_a1;
     uint32_t jit_hot_pc[MVPU64_JIT_HOT_N];
+    uint32_t dma_inv_n;
+    uint32_t dma_inv_base[MVPU64_DMA_INV_MAX];
+    uint32_t dma_inv_end[MVPU64_DMA_INV_MAX];
     uint32_t pad0;
     struct mvpu_rv64_cpu cpu;
     struct mvpu_plic_state plic;
