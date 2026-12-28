@@ -1,5 +1,7 @@
 #include "mvpu_rv64_internal.h"
 
+COLD_FN
+COLD_FN
 uint64_t mmio_read(struct vm64_ctx *v, uint64_t addr, uint32_t size)
 {
     uint64_t res = 0ULL;
@@ -73,51 +75,38 @@ uint64_t mmio_read(struct vm64_ctx *v, uint64_t addr, uint32_t size)
         goto out;
     }
 
-    if (addr >= 0x10001000ULL && addr < 0x10002000ULL) {
+    if (addr >= 0x10001000ULL && addr < 0x10003000ULL) {
         struct mvpu_virtio_blk_state *b = v->vblk;
-        uint32_t off = (uint32_t)(addr - 0x10001000ULL);
+        struct mvpu_virtio_net_state *n = v->vnet;
+        int net = addr >= 0x10002000ULL;
+        uint32_t off = (uint32_t)addr & 0xfffU;
+        uint32_t qs = net ? n->queue_sel : b->queue_sel;
         switch (off) {
         case 0x000: res = 0x74726976ULL; break;
         case 0x004: res = 2ULL; break;
-        case 0x008: res = 2ULL; break;
+        case 0x008: res = net ? 1ULL : 2ULL; break;
         case 0x00c: res = 0x4d565055ULL; break;
-        case 0x010: res = (b->device_features_sel == 1U) ? 1ULL : 0ULL; break;
-        case 0x034: res = (b->queue_sel == 0U) ? 128ULL : 0ULL; break;
-        case 0x044: res = (b->queue_sel == 0U) ? b->queue_ready : 0ULL; break;
-        case 0x060: res = b->interrupt_status; break;
-        case 0x070: res = b->status; break;
-        case 0x0fc: res = 0ULL; break;
-        default:
-            if (off >= 0x100U && off < 0x108U)
-                res = b->disk_sectors >> ((off - 0x100U) * 8U);
+        case 0x010: {
+            uint32_t sel = net ? n->device_features_sel : b->device_features_sel;
+            if (sel == 1U) res = 1ULL;
+            else if (net && sel == 0U) res = 0x00010020ULL;
             break;
         }
-        goto out;
-    }
-
-    if (addr >= 0x10002000ULL && addr < 0x10003000ULL) {
-        struct mvpu_virtio_net_state *n = v->vnet;
-        uint32_t off = (uint32_t)(addr - 0x10002000ULL);
-        switch (off) {
-        case 0x000: res = 0x74726976ULL; break;
-        case 0x004: res = 2ULL; break;
-        case 0x008: res = 1ULL; break;
-        case 0x00c: res = 0x4d565055ULL; break;
-        case 0x010:
-            if (n->device_features_sel == 0U) res = 0x00010020ULL;
-            else if (n->device_features_sel == 1U) res = 1ULL;
+        case 0x034:
+            if (qs < (net ? 2U : 1U)) res = net ? 64ULL : 128ULL;
             break;
-        case 0x034: res = (n->queue_sel < 2U) ? 64ULL : 0ULL; break;
-        case 0x044: res = (n->queue_sel < 2U) ? n->q[n->queue_sel].ready : 0ULL; break;
-        case 0x060: res = n->interrupt_status; break;
-        case 0x070: res = n->status; break;
-        case 0x0fc: res = 0ULL; break;
+        case 0x044:
+            if (qs < (net ? 2U : 1U)) res = net ? n->q[qs].ready : b->queue_ready;
+            break;
+        case 0x060: res = net ? n->interrupt_status : b->interrupt_status; break;
+        case 0x070: res = net ? n->status : b->status; break;
         default:
             if (off >= 0x100U && off < 0x108U) {
-                uint64_t cfg = ((uint64_t)n->mac[0]) | ((uint64_t)n->mac[1] << 8) |
+                uint64_t cfg = net ?
+                    (uint64_t)n->mac[0] | ((uint64_t)n->mac[1] << 8) |
                     ((uint64_t)n->mac[2] << 16) | ((uint64_t)n->mac[3] << 24) |
                     ((uint64_t)n->mac[4] << 32) | ((uint64_t)n->mac[5] << 40) |
-                    ((uint64_t)n->link_status << 48);
+                    ((uint64_t)n->link_status << 48) : b->disk_sectors;
                 res = cfg >> ((off - 0x100U) * 8U);
             }
             break;
@@ -128,7 +117,11 @@ uint64_t mmio_read(struct vm64_ctx *v, uint64_t addr, uint32_t size)
     if (addr >= 0x10020000ULL && addr < 0x10021000ULL) {
         struct mvpu_mdla_mmio_state *m = v->mdla;
         uint32_t off = (uint32_t)(addr - 0x10020000ULL);
-        switch (off) {
+        uint64_t *gpas[3] = { &m->src_gpa, &m->wt_gpa, &m->dst_gpa };
+        if (off >= 0x20U && off < 0x38U) {
+            uint64_t gv = *gpas[(off - 0x20U) >> 3];
+            res = (off & 4U) ? (uint32_t)(gv >> 32) : ((size == 8U) ? gv : (uint32_t)gv);
+        } else switch (off) {
         case 0x00: res = 0x4d444c41ULL; break;
         case 0x04: res = 0x00050001ULL; break;
         case 0x08: res = v->ram_iova; break;
@@ -136,12 +129,6 @@ uint64_t mmio_read(struct vm64_ctx *v, uint64_t addr, uint32_t size)
         case 0x10: res = m->ip_us; break;
         case 0x14: res = m->cores; break;
         case 0x18: res = m->op; break;
-        case 0x20: res = (size == 8U) ? m->src_gpa : (uint32_t)m->src_gpa; break;
-        case 0x24: res = (uint32_t)(m->src_gpa >> 32); break;
-        case 0x28: res = (size == 8U) ? m->wt_gpa : (uint32_t)m->wt_gpa; break;
-        case 0x2c: res = (uint32_t)(m->wt_gpa >> 32); break;
-        case 0x30: res = (size == 8U) ? m->dst_gpa : (uint32_t)m->dst_gpa; break;
-        case 0x34: res = (uint32_t)(m->dst_gpa >> 32); break;
         case 0x38: res = m->dim_m; break;
         case 0x3c: res = m->dim_k; break;
         case 0x40: res = m->dim_n; break;
@@ -205,121 +192,85 @@ void mmio_write(struct vm64_ctx *v, uint64_t addr, uint64_t val, uint32_t size)
         goto out;
     }
 
-    if (addr >= 0x10001000ULL && addr < 0x10002000ULL) {
+    if (addr >= 0x10001000ULL && addr < 0x10003000ULL) {
         struct mvpu_virtio_blk_state *b = v->vblk;
-        uint32_t off = (uint32_t)(addr - 0x10001000ULL);
+        struct mvpu_virtio_net_state *n = v->vnet;
+        int net = addr >= 0x10002000ULL;
+        uint32_t off = (uint32_t)addr & 0xfffU;
+        uint32_t value = (uint32_t)val;
+        uint32_t qs = net ? n->queue_sel : b->queue_sel;
+        uint32_t *isr = net ? &n->interrupt_status : &b->interrupt_status;
         switch (off) {
-        case 0x014: b->device_features_sel = (uint32_t)val; break;
-        case 0x020:
-            if (b->driver_features_sel < 2U)
-                b->driver_features[b->driver_features_sel] = (uint32_t)val;
+        case 0x014: *(net ? &n->device_features_sel : &b->device_features_sel) = value; break;
+        case 0x020: {
+            uint32_t sel = net ? n->driver_features_sel : b->driver_features_sel;
+            if (sel < 2U)
+                (net ? n->driver_features : b->driver_features)[sel] = value;
             break;
-        case 0x024: b->driver_features_sel = (uint32_t)val; break;
-        case 0x030: b->queue_sel = (uint32_t)val; break;
-        case 0x038: if (b->queue_sel == 0U) b->queue_num = (uint32_t)val; break;
-        case 0x044: if (b->queue_sel == 0U) b->queue_ready = (uint32_t)val; break;
+        }
+        case 0x024: *(net ? &n->driver_features_sel : &b->driver_features_sel) = value; break;
+        case 0x030: *(net ? &n->queue_sel : &b->queue_sel) = value; break;
+        case 0x038:
+            if (qs < (net ? 2U : 1U)) *(net ? &n->q[qs].num : &b->queue_num) = value;
+            break;
+        case 0x044:
+            if (qs < (net ? 2U : 1U)) *(net ? &n->q[qs].ready : &b->queue_ready) = value;
+            break;
         case 0x050:
-            b->notify_pending = 1U;
-            v->exit_code = MVPU64_EXIT_VIRTIO_BLK;
+            if (!net) {
+                b->notify_pending = 1U;
+                v->exit_code = MVPU64_EXIT_VIRTIO_BLK;
+            } else if (value < 2U) {
+                n->notify_mask |= 1U << value;
+                if (value == 1U) v->exit_code = MVPU64_EXIT_VIRTIO_NET;
+            }
             break;
         case 0x064:
-            b->interrupt_status &= ~(uint32_t)val;
-            if (!b->interrupt_status) {
-                v->plic->pending &= ~(1U << 1);
-                plic_update_seip(v);
-            }
+            *isr &= ~value;
+            if (!*isr) goto clear_virtio_irq;
             break;
         case 0x070:
-            b->status = (uint32_t)val;
+            *(net ? &n->status : &b->status) = value;
             if (val == 0ULL) {
-                b->queue_ready = 0U;
-                b->interrupt_status = 0U;
-                b->last_avail_idx = 0U;
-                v->plic->pending &= ~(1U << 1);
-                plic_update_seip(v);
+                if (net) {
+                    n->q[0].ready = n->q[1].ready = 0U;
+                    n->q[0].last_avail_idx = n->q[1].last_avail_idx = 0U;
+                    n->notify_mask = 0U;
+                } else {
+                    b->queue_ready = 0U;
+                    b->last_avail_idx = 0U;
+                }
+                *isr = 0U;
+                goto clear_virtio_irq;
             }
             break;
-        case 0x080: b->queue_desc_lo = (uint32_t)val; break;
-        case 0x084: b->queue_desc_hi = (uint32_t)val; break;
-        case 0x090: b->queue_avail_lo = (uint32_t)val; break;
-        case 0x094: b->queue_avail_hi = (uint32_t)val; break;
-        case 0x0a0: b->queue_used_lo = (uint32_t)val; break;
-        case 0x0a4: b->queue_used_hi = (uint32_t)val; break;
+        case 0x080: case 0x084: case 0x090: case 0x094: case 0x0a0: case 0x0a4:
+            if (qs < (net ? 2U : 1U)) {
+                uint32_t word_off = ((off - 0x80U) >> 4) * 8U + (off & 4U);
+                uint8_t *queue = net ?
+                    (uint8_t *)&n->q[qs] + offsetof(struct mvpu_virtio_vq, desc_lo) :
+                    (uint8_t *)b + offsetof(struct mvpu_virtio_blk_state, queue_desc_lo);
+                *(uint32_t *)(queue + word_off) = value;
+            }
+            break;
         }
         goto out;
-    }
-
-    if (addr >= 0x10002000ULL && addr < 0x10003000ULL) {
-        struct mvpu_virtio_net_state *n = v->vnet;
-        uint32_t off = (uint32_t)(addr - 0x10002000ULL);
-        uint32_t qs = n->queue_sel;
-        switch (off) {
-        case 0x014: n->device_features_sel = (uint32_t)val; break;
-        case 0x020:
-            if (n->driver_features_sel < 2U)
-                n->driver_features[n->driver_features_sel] = (uint32_t)val;
-            break;
-        case 0x024: n->driver_features_sel = (uint32_t)val; break;
-        case 0x030: n->queue_sel = (uint32_t)val; break;
-        case 0x038: if (qs < 2U) n->q[qs].num = (uint32_t)val; break;
-        case 0x044: if (qs < 2U) n->q[qs].ready = (uint32_t)val; break;
-        case 0x050:
-            if ((uint32_t)val < 2U) {
-                n->notify_mask |= (1U << (uint32_t)val);
-                if ((uint32_t)val == 1U)
-                    v->exit_code = MVPU64_EXIT_VIRTIO_NET;
-            }
-            break;
-        case 0x064:
-            n->interrupt_status &= ~(uint32_t)val;
-            if (!n->interrupt_status) {
-                v->plic->pending &= ~(1U << 2);
-                plic_update_seip(v);
-            }
-            break;
-        case 0x070:
-            n->status = (uint32_t)val;
-            if (val == 0ULL) {
-                n->q[0].ready = 0U;
-                n->q[1].ready = 0U;
-                n->q[0].last_avail_idx = 0U;
-                n->q[1].last_avail_idx = 0U;
-                n->interrupt_status = 0U;
-                n->notify_mask = 0U;
-                v->plic->pending &= ~(1U << 2);
-                plic_update_seip(v);
-            }
-            break;
-        case 0x080: if (qs < 2U) n->q[qs].desc_lo = (uint32_t)val; break;
-        case 0x084: if (qs < 2U) n->q[qs].desc_hi = (uint32_t)val; break;
-        case 0x090: if (qs < 2U) n->q[qs].avail_lo = (uint32_t)val; break;
-        case 0x094: if (qs < 2U) n->q[qs].avail_hi = (uint32_t)val; break;
-        case 0x0a0: if (qs < 2U) n->q[qs].used_lo = (uint32_t)val; break;
-        case 0x0a4: if (qs < 2U) n->q[qs].used_hi = (uint32_t)val; break;
-        }
+clear_virtio_irq:
+        v->plic->pending &= ~(net ? (1U << 2) : (1U << 1));
+        plic_update_seip(v);
         goto out;
     }
 
     if (addr >= 0x10020000ULL && addr < 0x10021000ULL) {
         struct mvpu_mdla_mmio_state *m = v->mdla;
         uint32_t off = (uint32_t)(addr - 0x10020000ULL);
-        switch (off) {
+        uint64_t *gpas[3] = { &m->src_gpa, &m->wt_gpa, &m->dst_gpa };
+        if (off >= 0x20U && off < 0x38U) {
+            uint64_t *gp = gpas[(off - 0x20U) >> 3];
+            if (off & 4U) *gp = (*gp & 0xffffffffULL) | (val << 32);
+            else *gp = (size == 8U) ? val : ((*gp & 0xffffffff00000000ULL) | (uint32_t)val);
+        } else switch (off) {
         case 0x18: m->op = (uint32_t)val; break;
-        case 0x20:
-            if (size == 8U) m->src_gpa = val;
-            else m->src_gpa = (m->src_gpa & 0xffffffff00000000ULL) | (uint32_t)val;
-            break;
-        case 0x24: m->src_gpa = (m->src_gpa & 0xffffffffULL) | (val << 32); break;
-        case 0x28:
-            if (size == 8U) m->wt_gpa = val;
-            else m->wt_gpa = (m->wt_gpa & 0xffffffff00000000ULL) | (uint32_t)val;
-            break;
-        case 0x2c: m->wt_gpa = (m->wt_gpa & 0xffffffffULL) | (val << 32); break;
-        case 0x30:
-            if (size == 8U) m->dst_gpa = val;
-            else m->dst_gpa = (m->dst_gpa & 0xffffffff00000000ULL) | (uint32_t)val;
-            break;
-        case 0x34: m->dst_gpa = (m->dst_gpa & 0xffffffffULL) | (val << 32); break;
         case 0x38: m->dim_m = (uint32_t)val; break;
         case 0x3c: m->dim_k = (uint32_t)val; break;
         case 0x40: m->dim_n = (uint32_t)val; break;

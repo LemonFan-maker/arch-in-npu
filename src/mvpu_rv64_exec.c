@@ -4,6 +4,7 @@
 #endif
 #include "softfp.h"
 
+COLD_FN
 uint32_t expand_rvc(uint16_t c)
 {
     uint32_t q = c & 3U;
@@ -267,6 +268,31 @@ int exec_m32(uint32_t f3, uint32_t a, uint32_t b, uint32_t *out)
     }
 }
 
+static COLD_FN int amo_compute(uint32_t amo, uint32_t size, uint64_t src,
+    uint64_t *old_value, uint64_t *new_value)
+{
+    uint64_t old = *old_value;
+    if (size == 4U) {
+        // Sign extension preserves unsigned order.
+        old = (uint64_t)(int64_t)(int32_t)old;
+        src = (uint64_t)(int64_t)(int32_t)src;
+        *old_value = old;
+    }
+    switch (amo) {
+    case 1: *new_value = src; break;
+    case 0: *new_value = old + src; break;
+    case 4: *new_value = old ^ src; break;
+    case 12: *new_value = old & src; break;
+    case 8: *new_value = old | src; break;
+    case 16: *new_value = (int64_t)old < (int64_t)src ? old : src; break;
+    case 20: *new_value = (int64_t)old > (int64_t)src ? old : src; break;
+    case 24: *new_value = old < src ? old : src; break;
+    case 28: *new_value = old > src ? old : src; break;
+    default: return 0;
+    }
+    return 1;
+}
+
 COLD_FN
 int exec_amo(struct vm64_ctx *v, uint32_t ir)
 {
@@ -281,65 +307,26 @@ int exec_amo(struct vm64_ctx *v, uint32_t ir)
     uint32_t amo = ir >> 27;
 
     if (v->smp_mode && v->vlm_locks) {
-        uint64_t pa = 0ULL;
-        int acc = (amo == 2U) ? 1 : 2;
-        int err = sv39_translate(v, va, acc, &pa);
+        uint64_t pa;
+        int err = sv39_translate(v, va, amo == 2U ? 1 : 2, &pa);
         if (err) { raise_s_trap(v, (uint64_t)err, va); return 1; }
         if (pa >= MVPU64_RAM_BASE && pa - MVPU64_RAM_BASE <= (uint64_t)v->ram_size - sz) {
             uint32_t ofs = (uint32_t)(pa - MVPU64_RAM_BASE);
             uint32_t line_ofs = ofs & ~CACHE_LINE_MASK;
-            int hit = -1;
-            int in_m = 0;
-            if (amo != 2U && amo != 3U) {
+            int lr_or_sc = (amo == 2U || amo == 3U);
+            if (!lr_or_sc) {
                 if (ir & (1U << 25)) smp_pub_flush(v);
                 if (ir & (1U << 26)) smp_sync_peer(v);
-                hit = smp_dc_find(v, line_ofs);
-                if (hit >= 0 && (v->smp_dc_tags[hit] & SMP_DC_DIRTY))
-                    in_m = 1;
-            } else {
-                hit = smp_dc_find(v, line_ofs);
-                if (hit >= 0 && (v->smp_dc_tags[hit] & SMP_DC_DIRTY))
-                    smp_wb_flush_one(v, (uint32_t)hit);
             }
-            if (amo == 2U) {
-                for (;;) {
-                    smp_wb_wait_peer(v, line_ofs);
-                    smp_amo_acquire(v);
-                    if (!smp_peer_has_m(v, line_ofs)) break;
-                    smp_amo_release(v);
-                }
-                volatile uint32_t *wptr = (volatile uint32_t *)(v->ram + ofs);
-                uint64_t val = (sz == 4U) ? (uint64_t)wptr[0] :
-                    ((uint64_t)wptr[0] | ((uint64_t)wptr[1] << 32));
-                smp_amo_release(v);
-                smp_sync_peer(v);
-                c->lr_addr = va;
-                c->lr_valid = 1U;
-                if (rd) x[rd] = (sz == 4U) ? (uint64_t)(int64_t)(int32_t)val : val;
-                return 0;
+            int hit = smp_dc_find(v, line_ofs);
+            int in_m = hit >= 0 && (v->smp_dc_tags[hit] & SMP_DC_DIRTY);
+            if (lr_or_sc && in_m) {
+                smp_wb_flush_one(v, (uint32_t)hit);
+                in_m = 0;
             }
-            if (amo == 3U) {
-                if (c->lr_valid && c->lr_addr == va) {
-                    for (;;) {
-                        smp_wb_wait_peer(v, line_ofs);
-                        smp_amo_acquire(v);
-                        if (!smp_peer_has_m(v, line_ofs)) break;
-                        smp_amo_release(v);
-                    }
-                    volatile uint32_t *wptr = (volatile uint32_t *)(v->ram + ofs);
-                    if (sz == 4U) wptr[0] = (uint32_t)x[rs2];
-                    else { wptr[0] = (uint32_t)x[rs2]; wptr[1] = (uint32_t)(x[rs2] >> 32); }
-                    smp_inv_line(v, ofs);
-                    smp_pub_line(v, line_ofs);
-                    smp_pub_flush(v);
-                    smp_amo_release(v);
-                    smp_sync_peer(v);
-                    c->lr_valid = 0U;
-                    if (rd) x[rd] = 0ULL;
-                } else {
-                    c->lr_valid = 0U;
-                    if (rd) x[rd] = 1ULL;
-                }
+            if (amo == 3U && (!c->lr_valid || c->lr_addr != va)) {
+                c->lr_valid = 0U;
+                if (rd) x[rd] = 1ULL;
                 return 0;
             }
             volatile uint32_t *wptr;
@@ -355,132 +342,74 @@ int exec_amo(struct vm64_ctx *v, uint32_t ir)
                 }
                 wptr = (volatile uint32_t *)(v->ram + ofs);
             }
-            uint64_t oldv = (sz == 4U) ? (uint64_t)wptr[0] :
-                ((uint64_t)wptr[0] | ((uint64_t)wptr[1] << 32));
-            uint64_t src = x[rs2];
-            uint64_t newv = src;
-            int bad = 0;
-            if (sz == 4U) {
-                uint32_t o32 = (uint32_t)oldv, s32 = (uint32_t)src;
-                switch (amo) {
-                case 1: newv = s32; break;
-                case 0: newv = o32 + s32; break;
-                case 4: newv = o32 ^ s32; break;
-                case 12: newv = o32 & s32; break;
-                case 8: newv = o32 | s32; break;
-                case 16: newv = ((int32_t)o32 < (int32_t)s32) ? o32 : s32; break;
-                case 20: newv = ((int32_t)o32 > (int32_t)s32) ? o32 : s32; break;
-                case 24: newv = (o32 < s32) ? o32 : s32; break;
-                case 28: newv = (o32 > s32) ? o32 : s32; break;
-                default: bad = 1; break;
-                }
-                if (!bad) {
-                    wptr[0] = (uint32_t)newv;
-                    if (!in_m) {
-                        smp_inv_line(v, ofs);
-                        smp_pub_line(v, line_ofs);
-                    }
-                }
-                if (!in_m) {
-                    smp_pub_flush(v);
-                    smp_amo_release(v);
-                    smp_sync_peer(v);
-                }
-                if (bad) { raise_s_trap(v, 2ULL, ir); return 1; }
-                if (rd) x[rd] = (uint64_t)(int64_t)(int32_t)o32;
-            } else {
-                switch (amo) {
-                case 1: newv = src; break;
-                case 0: newv = oldv + src; break;
-                case 4: newv = oldv ^ src; break;
-                case 12: newv = oldv & src; break;
-                case 8: newv = oldv | src; break;
-                case 16: newv = ((int64_t)oldv < (int64_t)src) ? oldv : src; break;
-                case 20: newv = ((int64_t)oldv > (int64_t)src) ? oldv : src; break;
-                case 24: newv = (oldv < src) ? oldv : src; break;
-                case 28: newv = (oldv > src) ? oldv : src; break;
-                default: bad = 1; break;
-                }
-                if (!bad) {
-                    wptr[0] = (uint32_t)newv;
-                    wptr[1] = (uint32_t)(newv >> 32);
-                    if (!in_m) {
-                        smp_inv_line(v, ofs);
-                        smp_pub_line(v, line_ofs);
-                    }
-                }
-                if (!in_m) {
-                    smp_pub_flush(v);
-                    smp_amo_release(v);
-                    smp_sync_peer(v);
-                }
-                if (bad) { raise_s_trap(v, 2ULL, ir); return 1; }
-                if (rd) x[rd] = oldv;
+
+            uint64_t old = 0ULL;
+            uint64_t value = x[rs2];
+            int valid = 1;
+            if (amo != 3U) {
+                if (sz == 4U)
+                    old = (uint64_t)(int64_t)(int32_t)wptr[0];
+                else
+                    old = (uint64_t)wptr[0] | ((uint64_t)wptr[1] << 32);
+                if (amo != 2U)
+                    valid = amo_compute(amo, sz, value, &old, &value);
             }
+            if (valid && amo != 2U) {
+                wptr[0] = (uint32_t)value;
+                if (sz == 8U)
+                    wptr[1] = (uint32_t)(value >> 32);
+                if (!in_m) {
+                    smp_inv_line(v, ofs);
+                    smp_pub_line(v, line_ofs);
+                }
+            }
+            if (!in_m) {
+                if (amo != 2U) smp_pub_flush(v);
+                smp_amo_release(v);
+                smp_sync_peer(v);
+            }
+            if (!valid) { raise_s_trap(v, 2ULL, ir); return 1; }
+
+            if (amo == 2U) {
+                c->lr_addr = va;
+                c->lr_valid = 1U;
+            } else if (amo == 3U) {
+                c->lr_valid = 0U;
+            }
+            if (rd) x[rd] = old;
             return 0;
         }
     }
 
-    if (amo == 2U) {
-        uint64_t val = 0ULL;
-        int err = vmem_read(v, va, sz, &val);
-        if (err) { raise_s_trap(v, (uint64_t)err, va); return 1; }
-        c->lr_addr = va;
-        c->lr_valid = 1U;
-        if (rd) x[rd] = (sz == 4U) ? (uint64_t)(int64_t)(int32_t)val : val;
-        return 0;
-    }
     if (amo == 3U) {
+        uint64_t result = 1ULL;
         if (c->lr_valid && c->lr_addr == va) {
             int err = vmem_write(v, va, sz, x[rs2]);
             if (err) { raise_s_trap(v, (uint64_t)err, va); return 1; }
-            c->lr_valid = 0U;
-            if (rd) x[rd] = 0ULL;
-        } else {
-            c->lr_valid = 0U;
-            if (rd) x[rd] = 1ULL;
+            result = 0ULL;
         }
+        c->lr_valid = 0U;
+        if (rd) x[rd] = result;
         return 0;
     }
-    uint64_t oldv = 0ULL;
-    int err = vmem_read(v, va, sz, &oldv);
+
+    uint64_t old;
+    int err = vmem_read(v, va, sz, &old);
     if (err) { raise_s_trap(v, (uint64_t)err, va); return 1; }
-    uint64_t src = x[rs2];
-    uint64_t newv = src;
-    if (sz == 4U) {
-        uint32_t o32 = (uint32_t)oldv, s32 = (uint32_t)src;
-        switch (amo) {
-        case 1: newv = s32; break;
-        case 0: newv = o32 + s32; break;
-        case 4: newv = o32 ^ s32; break;
-        case 12: newv = o32 & s32; break;
-        case 8: newv = o32 | s32; break;
-        case 16: newv = ((int32_t)o32 < (int32_t)s32) ? o32 : s32; break;
-        case 20: newv = ((int32_t)o32 > (int32_t)s32) ? o32 : s32; break;
-        case 24: newv = (o32 < s32) ? o32 : s32; break;
-        case 28: newv = (o32 > s32) ? o32 : s32; break;
-        default: raise_s_trap(v, 2ULL, ir); return 1;
-        }
-        err = vmem_write(v, va, 4U, newv);
-        if (err) { raise_s_trap(v, (uint64_t)err, va); return 1; }
-        if (rd) x[rd] = (uint64_t)(int64_t)(int32_t)o32;
+    if (amo == 2U) {
+        c->lr_addr = va;
+        c->lr_valid = 1U;
+        if (sz == 4U) old = (uint64_t)(int64_t)(int32_t)old;
     } else {
-        switch (amo) {
-        case 1: newv = src; break;
-        case 0: newv = oldv + src; break;
-        case 4: newv = oldv ^ src; break;
-        case 12: newv = oldv & src; break;
-        case 8: newv = oldv | src; break;
-        case 16: newv = ((int64_t)oldv < (int64_t)src) ? oldv : src; break;
-        case 20: newv = ((int64_t)oldv > (int64_t)src) ? oldv : src; break;
-        case 24: newv = (oldv < src) ? oldv : src; break;
-        case 28: newv = (oldv > src) ? oldv : src; break;
-        default: raise_s_trap(v, 2ULL, ir); return 1;
+        uint64_t value;
+        if (!amo_compute(amo, sz, x[rs2], &old, &value)) {
+            raise_s_trap(v, 2ULL, ir);
+            return 1;
         }
-        err = vmem_write(v, va, 8U, newv);
+        err = vmem_write(v, va, sz, value);
         if (err) { raise_s_trap(v, (uint64_t)err, va); return 1; }
-        if (rd) x[rd] = oldv;
     }
+    if (rd) x[rd] = old;
     return 0;
 }
 

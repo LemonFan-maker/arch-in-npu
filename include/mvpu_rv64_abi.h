@@ -191,8 +191,8 @@ struct mvpu_smp_shared {
     struct mvpu_mdla_mmio_state mdla;
 };
 
-#define MVPU64_JIT_BASE 0x0000ee00U
-#define MVPU64_JIT_SIZE 0x00011180U
+#define MVPU64_JIT_BASE 0x0000ea00U
+#define MVPU64_JIT_SIZE 0x00011580U
 #define MVPU64_JIT_SLOTS 4096U
 #define MVPU64_JIT_SLOT_MASK (MVPU64_JIT_SLOTS - 1U)
 #define MVPU64_JIT_HOT_N 256U

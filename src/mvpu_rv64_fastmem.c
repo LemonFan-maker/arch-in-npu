@@ -16,6 +16,39 @@ static void fast_copy_bytes(uint8_t *dst, const uint8_t *src, uint32_t n)
     }
 }
 
+static COLD_FN void fast_fill_bytes(uint8_t *dp, uint8_t byte, uint32_t pat, uint32_t n)
+{
+    while (n > 0U && ((uintptr_t)dp & 3U) != 0U) {
+        *dp++ = byte;
+        n--;
+    }
+    while (n >= 4U) {
+        *(uint32_t *)dp = pat;
+        dp += 4;
+        n -= 4U;
+    }
+    while (n > 0U) {
+        *dp++ = byte;
+        n--;
+    }
+}
+
+static COLD_FN int check_ram_pages(struct vm64_ctx *v, uint64_t va, uint32_t len, int acc)
+{
+    uint32_t pages = (len + ((uint32_t)va & 0xfffU) + 0xfffU) >> 12;
+    if (v->ram_size < 0x1000U)
+        return 0;
+    va &= ~0xfffULL;
+    for (; pages > 0U; pages--, va += 0x1000ULL) {
+        uint64_t pa;
+        if (sv39_translate(v, va, acc, &pa) || pa < MVPU64_RAM_BASE ||
+            pa - MVPU64_RAM_BASE > v->ram_size - 0x1000U)
+            return 0;
+    }
+    return 1;
+}
+
+COLD_FN
 int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
 {
     struct mvpu_rv64_cpu *c = SRAM_CPU(v);
@@ -37,21 +70,15 @@ int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
         }
         uint64_t saved_ss = c->sstatus;
         if (is_user) c->sstatus |= (1ULL << 18);
-        uint64_t p = dst & ~0xfffULL;
-        uint64_t end = dst + len;
-        uint64_t pa = 0ULL;
-        while (p < end) {
-            if (sv39_translate(v, p, 2, &pa) ||
-                pa < MVPU64_RAM_BASE || pa - MVPU64_RAM_BASE > (uint64_t)v->ram_size - 0x1000ULL) {
-                c->sstatus = saved_ss;
-                return 0;
-            }
-            p += 0x1000ULL;
+        if (!check_ram_pages(v, dst, len, 2)) {
+            c->sstatus = saved_ss;
+            return 0;
         }
         uint32_t pat = (uint32_t)byte * 0x01010101U;
         uint32_t rem = len;
         uint64_t cur = dst;
         while (rem > 0U) {
+            uint64_t pa;
             if (sv39_translate(v, cur, 2, &pa)) { c->sstatus = saved_ss; return 0; }
             uint32_t ofs = (uint32_t)(pa - MVPU64_RAM_BASE);
             uint32_t lo = ofs & CACHE_LINE_MASK;
@@ -60,43 +87,23 @@ int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
             if (v->smp_mode) {
                 smp_sync_peer(v);
                 uint32_t line_ofs = ofs & ~CACHE_LINE_MASK;
+                uint8_t *dp;
                 if (v->use_cache) {
                     int full = (lo == 0U && chunk == CACHE_LINE_SIZE);
-                    uint8_t *dp = smp_claim_m_line(v, line_ofs, full) + lo;
-                    uint32_t n = chunk;
-                    while (n > 0U && (((uintptr_t)dp & 3U) != 0U)) { *dp++ = byte; n--; }
-                    while (n >= 4U) { *(uint32_t *)dp = pat; dp += 4; n -= 4U; }
-                    while (n > 0U) { *dp++ = byte; n--; }
-                    smp_inv_i_line(v, ofs);
+                    dp = smp_claim_m_line(v, line_ofs, full) + lo;
                 } else {
                     smp_wb_wait_peer(v, line_ofs);
                     smp_amo_acquire(v);
-                    uint8_t *dp = v->ram + ofs;
-                    uint32_t n = chunk;
-                    while (n > 0U && (((uintptr_t)dp & 3U) != 0U)) { *dp++ = byte; n--; }
-                    while (n >= 4U) { *(uint32_t *)dp = pat; dp += 4; n -= 4U; }
-                    while (n > 0U) { *dp++ = byte; n--; }
-                    smp_pub_line(v, line_ofs);
-                    smp_inv_i_line(v, ofs);
+                    dp = v->ram + ofs;
                 }
+                fast_fill_bytes(dp, byte, pat, chunk);
+                if (!v->use_cache)
+                    smp_pub_line(v, line_ofs);
+                smp_inv_i_line(v, ofs);
             } else if (byte == 0U && lo == 0U && chunk == CACHE_LINE_SIZE) {
                 cache_zero_line(v, ofs);
             } else {
-                uint8_t *dp = cache_lookup(v, ofs, 1);
-                uint32_t n = chunk;
-                while (n > 0U && (((uintptr_t)dp & 3U) != 0U)) {
-                    *dp++ = byte;
-                    n--;
-                }
-                while (n >= 4U) {
-                    *(uint32_t *)dp = pat;
-                    dp += 4;
-                    n -= 4U;
-                }
-                while (n > 0U) {
-                    *dp++ = byte;
-                    n--;
-                }
+                fast_fill_bytes(cache_lookup(v, ofs, 1), byte, pat, chunk);
             }
             cur += chunk;
             rem -= chunk;
@@ -131,20 +138,9 @@ int try_fast_mem(struct vm64_ctx *v, uint32_t plo)
         }
         uint64_t saved_ss = c->sstatus;
         if (is_user) c->sstatus |= (1ULL << 18);
-        uint64_t pa = 0ULL;
-        for (uint64_t p = src & ~0xfffULL; p < src + len; p += 0x1000ULL) {
-            if (sv39_translate(v, p, 1, &pa) ||
-                pa < MVPU64_RAM_BASE || pa - MVPU64_RAM_BASE > (uint64_t)v->ram_size - 0x1000ULL) {
-                c->sstatus = saved_ss;
-                return 0;
-            }
-        }
-        for (uint64_t p = dst & ~0xfffULL; p < dst + len; p += 0x1000ULL) {
-            if (sv39_translate(v, p, 2, &pa) ||
-                pa < MVPU64_RAM_BASE || pa - MVPU64_RAM_BASE > (uint64_t)v->ram_size - 0x1000ULL) {
-                c->sstatus = saved_ss;
-                return 0;
-            }
+        if (!check_ram_pages(v, src, len, 1) || !check_ram_pages(v, dst, len, 2)) {
+            c->sstatus = saved_ss;
+            return 0;
         }
         uint32_t rem = len;
         uint64_t s = src, d = dst;

@@ -141,8 +141,8 @@ static int mvpu25_exec(struct apu_ctx *ctx, const uint8_t *code, size_t code_len
     sc.num_cmdbufs = 2;
     sc.cmdbufs = (uint64_t)(uintptr_t)cbs;
 
-    struct mdw_cmd_exec_info cinfo;
-    struct mdw_subcmd_exec_info scinfo;
+    struct mdw_cmd_exec_info cinfo = {0};
+    struct mdw_subcmd_exec_info scinfo = {0};
     ret = apu_cmd_run_single(ctx, &sc, &cinfo, &scinfo, timeout_ms);
     if (out_ip_us) *out_ip_us = scinfo.ip_time;
     if (out_cores) *out_cores = scinfo.executed_core_bitmap;
@@ -809,6 +809,210 @@ static int test_jit_and_bigmem(struct apu_ctx *ctx)
     return r;
 }
 
+static int test_imem_self_write(struct apu_ctx *ctx)
+{
+    const char *src =
+        "{ u.ld4 u0, [arg_base + 0].arg ; u.movi u31, 0x0000 }\n"
+        "u.movi u30, 0x0fec\n"
+        "u.st1 u31, [u30 + 0]\n"
+        ".word 0x00008913\n"
+        "rv.u2x a0, u0\n"
+        "rv.lui t0, 0x1960f\n"
+        "rv.addi t0, t0, -0x200\n"
+        "rv.lui t2, 0x12345\n"
+        "rv.addi t2, t2, 0x5b7\n"
+        ".word 0x0072a023\n"
+        "rv.lui t2, 0x67858\n"
+        "rv.addi t2, t2, 0x593\n"
+        ".word 0x0072a223\n"
+        "rv.lui t2, 0x8\n"
+        "rv.addi t2, t2, 0x67\n"
+        ".word 0x0072a423\n"
+        ".word 0x0000100f\n"
+        "rv.lui t3, 0xf\n"
+        "rv.addi t3, t3, -0x200\n"
+        ".word 0x000e00e7\n"
+        ".word 0x00b52023\n"
+        "rv.lui t2, 0x55aa0\n"
+        "rv.addi t2, t2, 0x5b7\n"
+        ".word 0x0072a023\n"
+        "rv.lui t2, 0x12358\n"
+        "rv.addi t2, t2, 0x593\n"
+        ".word 0x0072a223\n"
+        ".word 0x0000100f\n"
+        ".word 0x000e00e7\n"
+        ".word 0x00b52223\n"
+        "rv.lui t0, 0x2000\n"
+        "rv.lui t2, 0x77889\n"
+        "rv.addi t2, t2, 0x5b7\n"
+        ".word 0x0072a023\n"
+        "rv.lui t2, 0x11158\n"
+        "rv.addi t2, t2, 0x593\n"
+        ".word 0x0072a223\n"
+        "rv.lui t2, 0x8\n"
+        "rv.addi t2, t2, 0x67\n"
+        ".word 0x0072a423\n"
+        "{ u.movi u13, 0x0000 ; u.movi u11, 0x0000 }\n"
+        "{ u.movhi u13, 0x0200 ; u.movi u12, 0xef00 }\n"
+        "u.movhi u12, 0x1960\n"
+        "v.ld1d.u32 v2:v3, [u13 + u11]\n"
+        "v.st1d.u32 v2:v3, [u12 + u11]\n"
+        "u.barrier 0x3\n"
+        ".word 0x0000100f\n"
+        "rv.lui t3, 0xf\n"
+        "rv.addi t3, t3, -0x100\n"
+        ".word 0x000e00e7\n"
+        ".word 0x00b52423\n"
+        "rv.lui t0, 0x1960f\n"
+        "rv.addi t0, t0, -0x100\n"
+        ".word 0x0002a583\n"
+        ".word 0x00b52623\n"
+        ".word 0x00090093\n"
+        "u.eop\n"
+        "rv.ret\n";
+
+    uint8_t code[4096];
+    size_t clen = 0;
+    char err[256];
+    if (mvpu25_assemble(src, code, sizeof(code), &clen, err, sizeof(err)) < 0) {
+        fprintf(stderr, "imem_write asm err: %s\n", err);
+        return -1;
+    }
+
+    struct apu_buf bo;
+    if (apu_buf_alloc(ctx, 4096, 0x100, 0x3, &bo) < 0)
+        return -1;
+    memset(bo.vaddr, 0, 4096);
+    apu_buf_sync(&bo, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+
+    uint32_t args[4] = { (uint32_t)bo.iova, 0, 0, 0 };
+    uint32_t ip_us = 0, cores = 0;
+    int r = mvpu25_exec(ctx, code, clen, 1, 64, args, 7U * 1024U * 1024U, &ip_us, &cores, 1500);
+    apu_buf_sync(&bo, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+    uint32_t *out = (uint32_t *)bo.vaddr;
+    printf("[imem_write] ret=%d ip=%uus cores=0x%x sw1=0x%08x sw2=0x%08x simd=0x%08x rd=0x%08x\n",
+        r, ip_us, cores, out[0], out[1], out[2], out[3]);
+    apu_buf_free(ctx, &bo);
+    return r;
+}
+
+static int test_runtime_imem_write(struct apu_ctx *ctx)
+{
+    enum { STUB_SIZE = 256, IMEM_PC = 0xee00, IMEM_OFFSET = IMEM_PC - 0x4000 };
+    const uint32_t first_word = 0x12345537U;
+    const uint32_t expected = 0x12345678U;
+    const uint32_t unset = UINT32_MAX;
+    static const char stage[] =
+        "{ u.ld4 u0, [arg_base + 0].arg ; u.movi u31, 0x0000 }\n"
+        "u.movi u30, 0x0fec\n"
+        "u.st1 u31, [u30 + 0]\n"
+        "u.movi u4, 0\n"
+        "v.ld1d.u32 v2:v3, [u0 + u4]\n"
+        "v.st1d.u32 v2:v3, [u2 + u4]\n"
+        "u.barrier 0x3\n"
+        "v.ld1d.u32 v4:v5, [u2 + u4]\n"
+        "v.red.or.u16 u5, v4\n"
+        "rv.u2x t6, u5\n";
+    static const char scalar[] =
+        "rv.u2x t0, u2\n"
+        "rv.u2x t1, u3\n"
+        "rv.addi t2, zero, 64\n"
+        "copy_words:\n"
+        ".word 0x0002ae03\n" // lw t3, 0(t0)
+        ".word 0x01c32023\n" // sw t3, 0(t1)
+        "rv.addi t0, t0, 4\n"
+        "rv.addi t1, t1, 4\n"
+        "rv.addi t2, t2, -1\n"
+        "rv.bne t2, zero, copy_words\n";
+    static const char simd[] =
+        "v.st1d.u32 v4:v5, [u3 + u4]\n"
+        "u.barrier 0x3\n"
+        // Drain through VLM.
+        "v.st1d.u32 v4:v5, [u2 + u4]\n"
+        "u.barrier 0x3\n"
+        "v.ld1d.u32 v6:v7, [u2 + u4]\n"
+        "v.red.or.u16 u5, v6\n"
+        "rv.u2x t6, u5\n";
+    static const char call[] =
+        "rv.addi s2, ra, 0\n"
+        "rv.u2x t4, u1\n"
+        "rv.lui t0, 0xf\n"
+        "rv.addi t0, t0, -512\n"
+        ".word 0x0000100f\n" // fence.i
+        ".word 0x000280e7\n" // jalr ra, 0(t0)
+        ".word 0x00aea023\n" // sw a0, 0(t4)
+        ".word 0x0330000f\n" // fence rw, rw
+        "rv.u2x t1, u3\n"
+        ".word 0x00032e03\n" // lw t3, 0(t1)
+        ".word 0x01cea223\n" // sw t3, 4(t4)
+        "rv.addi ra, s2, 0\n"
+        "u.eop\n"
+        "rv.ret\n";
+
+    struct apu_buf buf;
+    if (apu_buf_alloc(ctx, 4096, 0x100, 0x3, &buf) < 0)
+        return -1;
+    uint8_t *code = calloc(1, IMEM_OFFSET + STUB_SIZE);
+    if (!code) {
+        apu_buf_free(ctx, &buf);
+        return -1;
+    }
+    uint32_t *result = (uint32_t *)((uint8_t *)buf.vaddr + STUB_SIZE);
+    uint32_t args[4] = {
+        (uint32_t)buf.iova, (uint32_t)buf.iova + STUB_SIZE, 0x02000000U, 0x19600000U + IMEM_PC
+    };
+    int failed = 0;
+    for (int use_simd = 0; use_simd <= 1; use_simd++) {
+        const char *method = use_simd ? "simd" : "sw";
+        char src[2048], err[256];
+        size_t code_len;
+        snprintf(src, sizeof(src), "%s%s%s", stage, use_simd ? simd : scalar, call);
+        memset(code, 0, IMEM_OFFSET + STUB_SIZE);
+        if (mvpu25_assemble(src, code, IMEM_OFFSET, &code_len, err, sizeof(err)) < 0) {
+            fprintf(stderr, "[imem-write %s] asm err: %s\n", method, err);
+            failed = 1;
+            continue;
+        }
+        // Seed each run independently.
+        wr32(code + IMEM_OFFSET, 0x00000513U);
+        wr32(code + IMEM_OFFSET + 4, 0x00008067U);
+        if (apu_buf_sync(&buf, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) < 0) {
+            fprintf(stderr, "[imem-write %s] DMA write sync failed\n", method);
+            failed = 1;
+            continue;
+        }
+        memset(buf.vaddr, 0, STUB_SIZE);
+        wr32(buf.vaddr, first_word);
+        wr32((uint8_t *)buf.vaddr + 4, 0x67850513U);
+        wr32((uint8_t *)buf.vaddr + 8, 0x00008067U);
+        result[0] = result[1] = unset;
+        if (apu_buf_sync(&buf, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) < 0) {
+            fprintf(stderr, "[imem-write %s] DMA write sync failed\n", method);
+            failed = 1;
+            continue;
+        }
+
+        uint32_t ip_us = 0, cores = 0;
+        int ret = mvpu25_exec(ctx, code, IMEM_OFFSET + STUB_SIZE, 1, 64, args,
+            0x700000U, &ip_us, &cores, 1500);
+        if (apu_buf_sync(&buf, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) < 0) {
+            fprintf(stderr, "[imem-write %s] DMA read sync failed\n", method);
+            failed = 1;
+            continue;
+        }
+        printf("[imem-write %s] ret=%d ip=%uus cores=0x%x return=0x%08x (%s) readback=0x%08x (%s)\n",
+            method, ret, ip_us, cores, result[0],
+            result[0] == expected ? "ok" : result[0] == unset ? "unavailable" : "mismatch",
+            result[1], result[1] == first_word ? "ok" : result[1] == unset ? "unavailable" : "mismatch");
+        if (ret || result[0] != expected || result[1] != first_word)
+            failed = 1;
+        apu_buf_sync(&buf, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+    }
+    free(code);
+    apu_buf_free(ctx, &buf);
+    return failed ? -1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     struct apu_ctx ctx;
@@ -818,12 +1022,18 @@ int main(int argc, char **argv)
     }
 
     const char *mode = (argc > 1) ? argv[1] : "basic";
-    if (!strcmp(mode, "basic")) {
+    if (!strcmp(mode, "--imem-write")) {
+        int ret = test_runtime_imem_write(&ctx);
+        apu_close(&ctx);
+        return ret != 0;
+    } else if (!strcmp(mode, "basic")) {
         test_baseline_sram(&ctx);
         test_rv32_c_dram(&ctx);
         test_loop_bench(&ctx, 1000000U);
     } else if (!strcmp(mode, "jit_mem")) {
         test_jit_and_bigmem(&ctx);
+    } else if (!strcmp(mode, "imem_write") || !strcmp(mode, "--imem-write")) {
+        test_imem_self_write(&ctx);
     } else if (!strcmp(mode, "simd_burst")) {
         test_simd_sram_burst(&ctx);
     } else if (!strcmp(mode, "sram_map")) {
@@ -864,7 +1074,7 @@ int main(int argc, char **argv)
         uint32_t iters = (argc > 2) ? (uint32_t)strtoul(argv[2], NULL, 0) : 10000000U;
         test_loop_bench(&ctx, iters);
     } else {
-        fprintf(stderr, "usage: %s [basic|imem <kb>|exec_dram|csr|loop <iters>]\n", argv[0]);
+        fprintf(stderr, "usage: %s [basic|imem <kb>|--imem-write|exec_dram|csr|loop <iters>]\n", argv[0]);
     }
 
     apu_close(&ctx);
