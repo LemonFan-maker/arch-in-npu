@@ -308,6 +308,8 @@ int exec_amo(struct vm64_ctx *v, uint32_t ir)
     }
 
     if (v->smp_mode && v->vlm_locks) {
+        if (v->vlm_locks->wb_req[v->hart_id])
+            smp_wb_service_req(v);
         uint64_t pa;
         int err = sv39_translate(v, va, amo == 2U ? 1 : 2, &pa);
         if (err) { raise_s_trap(v, (uint64_t)err, va); return 1; }

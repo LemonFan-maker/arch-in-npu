@@ -126,6 +126,7 @@ int main(int argc, char **argv)
     const char *auto_cmd = NULL;
     uint32_t ram_mb = 256U;
     uint32_t budget = 500000U;
+    int user_budget = 0;
     uint32_t batch = 16384U;
     uint32_t use_cache = 1U;
     uint32_t use_jit = 1U;
@@ -147,7 +148,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--attach") && i + 1 < argc) attach_path = argv[++i];
         else if (!strcmp(argv[i], "--daemon")) daemon_mode = 1;
         else if (!strcmp(argv[i], "-m") && i + 1 < argc) ram_mb = (uint32_t)strtoul(argv[++i], NULL, 0);
-        else if (!strcmp(argv[i], "-s") && i + 1 < argc) budget = (uint32_t)strtoul(argv[++i], NULL, 0);
+        else if (!strcmp(argv[i], "-s") && i + 1 < argc) { budget = (uint32_t)strtoul(argv[++i], NULL, 0); user_budget = 1; }
         else if (!strcmp(argv[i], "-n") && i + 1 < argc) max_slices = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--smp") && i + 1 < argc) num_harts = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--vlm-l2")) use_vlm_l2 = 1U;
@@ -477,6 +478,7 @@ int main(int argc, char **argv)
 #if !defined(HOST_SIM) || defined(HOST_JIT_SIM)
     uint64_t jit_win_instrs = 0;
 #endif
+    int prev_jit_compiled = 0;
     uint64_t io_reads = 0, io_writes = 0, mdla_calls = 0;
     uint64_t net_tx = 0, net_rx = 0;
     uint32_t slices = 0, core_mask = 0, solo_slices = 0;
@@ -501,7 +503,12 @@ int main(int argc, char **argv)
         if (dt > 50000U) dt = 50000U;
         t_prev = t_now;
 
-        uint32_t eff_budget = (use_jit && slices < 16U && budget > 200000U) ? 200000U : budget;
+        uint32_t eff_budget = budget;
+        if (!user_budget && !smp_mode) {
+            eff_budget = (use_jit && slices < 12U) ? 250000U : 1000000U;
+        } else if (use_jit && slices < 12U && budget > 250000U) {
+            eff_budget = 250000U;
+        }
         for (uint32_t h = 0; h < num_harts; h++) {
             ctrls[h]->elapsed_us = smp_mode ? 0U : (uint32_t)dt;
             ctrls[h]->bench_wall_us = t_now - t_boot;
@@ -553,10 +560,9 @@ int main(int argc, char **argv)
             smp->timer_us = smp_vtime_us;
             int p0 = hart_is_parked(0U, ctrls[0], smp, smp->timer_us) && !(ctrls[0]->vlm_l2_flags & 128U);
             int p1 = hart_is_parked(1U, ctrls[1], smp, smp->timer_us) && !(ctrls[1]->vlm_l2_flags & 128U);
-            int cold_solo = (use_jit && (slices < 16U ||
-                (ctrls[0]->instrs_done > 0U && ctrls[0]->jit_instrs < (ctrls[0]->instrs_done >> 1))));
-            uint32_t solo_budget = cold_solo ? 250000U :
-                ((budget < 2000000U) ? 2000000U : budget);
+            int cold_solo = (use_jit && (slices < 12U || prev_jit_compiled >= 8));
+            uint32_t solo_budget = cold_solo ? 400000U :
+                ((budget < 1000000U) ? 1000000U : budget);
             if (!p0 && !p1) {
                 int need_solo_fl = 0;
                 for (uint32_t h = 0; h < num_harts; h++) {
@@ -693,6 +699,7 @@ int main(int argc, char **argv)
                 all_wfi = 0;
         }
 #ifndef HOST_SIM
+        prev_jit_compiled = 0;
         if (use_jit) {
             int smc_hit = 0;
             for (uint32_t h = 0; h < num_harts; h++) {
@@ -705,7 +712,7 @@ int main(int argc, char **argv)
                 mvpu_jit_check_smc(&mr.jit, ram, ram_size);
             for (uint32_t h = 0; h < num_harts; h++) {
                 if (ctrls[h]->jit_enable)
-                    mvpu_jit_record_hot(&mr.jit, ram, ram_size, ctrls[h]->jit_hot_pc, MVPU64_JIT_HOT_N);
+                    prev_jit_compiled += mvpu_jit_record_hot(&mr.jit, ram, ram_size, ctrls[h]->jit_hot_pc, MVPU64_JIT_HOT_N);
             }
             if ((mr.jit.full_rejects >= 32U && jit_win_instrs >= 16000000ULL) ||
                 (mr.jit.warm_hot_cnt >= 96U && jit_win_instrs >= 16000000ULL)) {
@@ -714,6 +721,7 @@ int main(int argc, char **argv)
             }
         }
 #elif defined(HOST_JIT_SIM)
+        prev_jit_compiled = 0;
         if (use_jit) {
             for (uint32_t h = 0; h < num_harts; h++) {
                 if (ctrls[h]->vlm_l2_flags & 32U) {
@@ -721,7 +729,7 @@ int main(int argc, char **argv)
                     mvpu_jit_check_smc(&g_host_jit, ram, ram_size);
                 }
                 if (ctrls[h]->jit_enable)
-                    mvpu_jit_record_hot(&g_host_jit, ram, ram_size, ctrls[h]->jit_hot_pc, MVPU64_JIT_HOT_N);
+                    prev_jit_compiled += mvpu_jit_record_hot(&g_host_jit, ram, ram_size, ctrls[h]->jit_hot_pc, MVPU64_JIT_HOT_N);
             }
             if ((g_host_jit.full_rejects >= 32U && jit_win_instrs >= 16000000ULL) ||
                 (g_host_jit.warm_hot_cnt >= 96U && jit_win_instrs >= 16000000ULL)) {

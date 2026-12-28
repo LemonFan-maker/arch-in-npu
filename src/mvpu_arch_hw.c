@@ -331,7 +331,6 @@ int mvpu_runner_step(struct mvpu_arch_runner *mr, uint32_t *out_ip_us, uint32_t 
     if (!flush_only && mr->jit.dirty) {
         uint32_t jtbl_bytes = MVPU64_JIT_SLOTS * (uint32_t)sizeof(struct mvpu_jit_slot);
         mvpu_jit_sort_misses(&mr->jit);
-        memcpy(mr->m_jit.vaddr, mr->jit.resident, MVPU64_JIT_RESIDENT_SIZE);
         memcpy(mr->m_jtbl.vaddr, mr->jit.table, jtbl_bytes);
         if (mr->jit.nmisses) {
             size_t mlen = mr->jit.nmisses * sizeof(struct mvpu_jit_miss_ent);
@@ -356,7 +355,6 @@ int mvpu_runner_step(struct mvpu_arch_runner *mr, uint32_t *out_ip_us, uint32_t 
         } else {
             wlo = 0U; whi = 0U;
         }
-        ram_cache_sync(mr->m_jit.vaddr, MVPU64_JIT_RESIDENT_SIZE);
         ram_cache_sync(mr->m_jtbl.vaddr, jtbl_bytes);
         mr->jit.gen++;
         uint32_t syn_h = 0U;

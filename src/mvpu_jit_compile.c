@@ -205,12 +205,13 @@ static int op_supported(const struct mvpu_jit_state *js, int is_user, uint32_t i
         if (f3 == 7U && rs1 == 2U) return 1; // csrrci rd, sstatus, 2
         if (f3 == 6U && rd == 0U && rs1 == 2U) return 1; // csrsi sstatus, 2
         if (f3 == 2U && (rd == 0U || rs1 == 0U)) return 1; // csrs/csrr sstatus
+        if ((f3 == 1U || f3 == 3U) && rd == 0U) return 1; // csrw/csrc sstatus
         return 0;
     }
     case 0x1bU:
         return (f3 == 0U || f3 == 1U || f3 == 5U);
     case 0x33U:
-        return (f7 != 1U || f3 == 0U);
+        return (f7 != 1U || f3 == 0U || ((f3 == 4U || f3 == 5U) && ((ir >> 20) & 0x1fU) == 0U));
     case 0x3bU:
         return ((f7 != 1U && (f3 == 0U || f3 == 1U || f3 == 5U)) || (f7 == 1U && f3 == 0U));
     case 0x63U:
@@ -238,7 +239,7 @@ static void tally_reg_use(uint32_t ir, uint32_t *uses, uint32_t *writes, uint8_t
     case 0x23U: case 0x63U: has_rs1 = 1; has_rs2 = 1; break;
     case 0x73U: {
         uint32_t cf3 = (ir >> 12) & 7U;
-        if (cf3 == 1U || cf3 == 2U) has_rs1 = 1;
+        if (cf3 == 1U || cf3 == 2U || cf3 == 3U) has_rs1 = 1;
         has_rd = 1;
         break;
     }
@@ -338,6 +339,51 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
                 hi_k[rd] = 0U;
                 if ((int)rd == vm->base_reg) vm->mode = 0;
             }
+            return 0;
+        }
+        if (f3 == 1U) { // csrw sstatus, rs1 (rd==0)
+            jit_e_load_x32(e, rc, (int)rs1, R_A0);
+            jit_e_li32(e, R_A1, 0x000de762U);
+            jit_e_and(e, R_A0, R_A0, R_A1);
+            jit_e_lui(e, R_A1, 6U);
+            jit_e_or(e, R_A0, R_A0, R_A1);
+            jit_e_lw(e, R_A1, R_S0, 0x208);
+            jit_e_xor(e, R_A1, R_A1, R_A0);
+            jit_e_lui(e, R_A2, 0xc0U);
+            jit_e_and(e, R_A1, R_A1, R_A2);
+            jit_e_c_beqz6(e, R_A1);
+            jit_emit_jal_off(e, R_A2, MVPU64_JIT_MISS_OFF);
+            jit_record_miss(js, e, rc, cur_pc, done_so_far);
+            jit_e_andi(e, R_A1, R_A0, 2);
+            uint32_t b_nosie = jit_e_br_ph(e);
+            jit_e_lw(e, R_A1, R_S0, 0x210);
+            jit_e_lw(e, R_A2, R_S0, 0x218);
+            jit_e_and(e, R_A1, R_A1, R_A2);
+            jit_e_c_beqz6(e, R_A1);
+            jit_emit_jal_off(e, R_A2, MVPU64_JIT_MISS_OFF);
+            jit_record_miss(js, e, rc, cur_pc, done_so_far);
+            jit_patch_b(e, b_nosie, 0, R_A1, R_ZERO, e->off);
+            jit_e_sw(e, R_S0, R_A0, 0x208);
+            jit_e_addi(e, R_A1, R_ZERO, 2);
+            jit_e_sw(e, R_S0, R_A1, 0x20c);
+            return 0;
+        }
+        if (f3 == 3U) { // csrc sstatus, rs1 (rd==0)
+            jit_e_load_x32(e, rc, (int)rs1, R_A0);
+            jit_e_lw(e, R_A1, R_S0, 0x208);
+            jit_e_and(e, R_A2, R_A0, R_A1);
+            jit_e_lui(e, R_T0, 0xc0U);
+            jit_e_and(e, R_A2, R_A2, R_T0);
+            jit_e_c_beqz6(e, R_A2);
+            jit_emit_jal_off(e, R_A2, MVPU64_JIT_MISS_OFF);
+            jit_record_miss(js, e, rc, cur_pc, done_so_far);
+            jit_e_li32(e, R_T0, 0x000de762U);
+            jit_e_and(e, R_A0, R_A0, R_T0);
+            jit_e_xori(e, R_A0, R_A0, -1);
+            jit_e_and(e, R_A1, R_A1, R_A0);
+            jit_e_lui(e, R_T0, 6U);
+            jit_e_or(e, R_A1, R_A1, R_T0);
+            jit_e_sw(e, R_S0, R_A1, 0x208);
             return 0;
         }
         if (f3 == 2U) { // csrs sstatus, rs1 (rd==0)
@@ -742,6 +788,13 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
     }
     case 0x33U: {
         if (!rd) return 0;
+        if (f7 == 1U && (f3 == 4U || f3 == 5U)) {
+            jit_e_addi(e, R_A0, R_ZERO, -1);
+            jit_e_store_x64(e, rc, (int)rd, R_A0, R_A0);
+            hi_k[rd] = HI_S | HI_N1;
+            if ((int)rd == vm->base_reg) vm->mode = 0;
+            return 0;
+        }
         if (f7 != 1U && (f3 == 0U || f3 == 4U || f3 == 6U || f3 == 7U)) {
             int dlo = R_A0, dhi = R_A1, dslot = -1;
             int s1lo = R_A0, s1hi = R_A1, s1slot = -1;
