@@ -182,13 +182,11 @@ static int op_supported(const struct mvpu_jit_state *js, int is_user, uint32_t i
     case 0x0fU:
         return (f3 == 0U);
     case 0x2fU: {
-        if (js->no_stores)
+        if (js->no_stores || js->no_fence_nop)
             return 0;
         if (f3 != 2U && f3 != 3U)
             return 0;
         uint32_t f5 = ir >> 27;
-        if (js->no_fence_nop && (f5 == 0x02U || f5 == 0x03U))
-            return 0;
         return (f5 == 0x00U || f5 == 0x01U || f5 == 0x02U || f5 == 0x03U ||
             f5 == 0x04U || f5 == 0x08U || f5 == 0x0cU);
     }
@@ -1123,7 +1121,17 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
         if (tgt_pc == start_pc) {
             br_skip = jit_e_br_ph(e);
             uint32_t blen = done_so_far + 1U;
-            jit_e_addi(e, R_S5, R_S5, (int32_t)blen);
+            if (js->no_fence_nop && rc->has_load && !rc->has_store && blen <= 8U) {
+                jit_e_addi(e, R_A0, R_S5, (int32_t)blen);
+                jit_e_xor(e, R_A1, R_A0, R_S5);
+                jit_e_mv(e, R_S5, R_A0);
+                jit_e_andi(e, R_A1, R_A1, 64);
+                uint32_t b_nosync = jit_e_br_ph(e);
+                jit_emit_jal_off(e, R_A2, MVPU64_JIT_SMP_CHK_OFF);
+                jit_patch_b(e, b_nosync, 0, R_A1, R_ZERO, e->off);
+            } else {
+                jit_e_addi(e, R_S5, R_S5, (int32_t)blen);
+            }
             jit_e_li32(e, R_T0, blen * 2U);
             uint32_t b_exit = jit_e_br_ph(e);
             jit_e_addi(e, R_S4, R_S4, -(int32_t)blen);
@@ -1338,6 +1346,11 @@ static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
             if (pcs[nops - 1U] + (uint32_t)bimm == pc_lo)
                 rc.self_loop = 1;
         }
+    }
+    for (uint32_t i = 0; i < nops; i++) {
+        uint32_t op = irs[i] & 0x7fU;
+        if (op == 0x03U || op == 0x2fU) rc.has_load = 1;
+        if (op == 0x23U || op == 0x2fU) rc.has_store = 1;
     }
     if (!ended_term && nops < 2U)
         return -1;

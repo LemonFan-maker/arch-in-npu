@@ -379,6 +379,9 @@ void ram_st_n(struct vm64_ctx *v, uint32_t ofs, uint32_t sz, uint64_t val);
 int sv39_walk_slow(struct vm64_ctx *v, uint64_t va, int access, uint64_t *pa_out);
 int vmem_read_slow(struct vm64_ctx *v, uint64_t va, uint32_t size, uint64_t *out);
 int vmem_write_slow(struct vm64_ctx *v, uint64_t va, uint32_t size, uint64_t val);
+#ifndef HOST_SIM
+uint32_t mvpu_jit_vl_refill(struct vm64_ctx *v, uint32_t va_lo, uint32_t va_hi, uint32_t is_write);
+#endif
 int fetch_inst_slow(struct vm64_ctx *v, uint64_t pc, uint32_t *ir_out, uint32_t *ilen_out);
 void raise_s_trap(struct vm64_ctx *v, uint64_t cause, uint64_t tval);
 

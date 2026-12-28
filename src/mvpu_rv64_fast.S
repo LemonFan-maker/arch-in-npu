@@ -495,6 +495,7 @@ hit_jit_call:
     addi t2, t2, 1
     sw t2, 28(t0)
 2:
+    lui s5, 0xdead
     li s10, 0x80
     li tp, 0
     bgeu a0, s7, 3f

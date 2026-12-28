@@ -91,6 +91,8 @@ struct rcache {
     int dirty[MAX_RCACHE];
     int any_dirty[MAX_RCACHE];
     int self_loop;
+    int has_load;
+    int has_store;
 };
 
 struct vl_memo {

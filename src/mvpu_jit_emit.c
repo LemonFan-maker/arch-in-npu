@@ -1059,18 +1059,59 @@ void jit_build_trampoline(struct emit_buf *e, uint32_t text_lo, uint32_t text_hi
     jit_e_add(e, R_A5, R_A5, R_A4);
     jit_e_jalr(e, R_ZERO, R_A2, 0);
 
+    uint32_t vl_c_refill = e->off;
+    jit_e_srli(e, R_A7, R_A6, 13);
+    jit_e_andi(e, R_A7, R_A7, 1);
+    uint32_t vl_c_common = e->off;
+    jit_e_addi(e, R_SP, R_SP, -48);
+    jit_e_sw(e, R_SP, R_RA, 44);
+    jit_e_sw(e, R_SP, R_TP, 40);
+    jit_e_sw(e, R_SP, R_GP, 36);
+    jit_e_sw(e, R_SP, R_T0, 32);
+    jit_e_sw(e, R_SP, R_T1, 28);
+    jit_e_sw(e, R_SP, R_T4, 24);
+    jit_e_sw(e, R_SP, R_T5, 20);
+    jit_e_sw(e, R_SP, R_T6, 16);
+    jit_e_sw(e, R_SP, R_A2, 12);
+    jit_e_sw(e, R_SP, R_A3, 8);
+    jit_e_lw(e, R_A0, R_T2, 116);
+    jit_e_mv(e, R_A1, R_T0);
+    jit_e_mv(e, R_A2, R_T1);
+    jit_e_mv(e, R_A3, R_A7);
+    jit_e_lw(e, R_T3, R_T2, 120);
+    jit_e_jalr(e, R_RA, R_T3, 0);
+    jit_e_mv(e, R_A5, R_A0);
+    jit_e_lw(e, R_RA, R_SP, 44);
+    jit_e_lw(e, R_TP, R_SP, 40);
+    jit_e_lw(e, R_GP, R_SP, 36);
+    jit_e_lw(e, R_T0, R_SP, 32);
+    jit_e_lw(e, R_T1, R_SP, 28);
+    jit_e_lw(e, R_T4, R_SP, 24);
+    jit_e_lw(e, R_T5, R_SP, 20);
+    jit_e_lw(e, R_T6, R_SP, 16);
+    jit_e_lw(e, R_A2, R_SP, 12);
+    jit_e_lw(e, R_A3, R_SP, 8);
+    jit_e_addi(e, R_SP, R_SP, 48);
+    jit_e_lui(e, R_T2, 0x1964fU);
+    jit_e_addi(e, R_T2, R_T2, -0x400);
+    jit_e_lw(e, R_S3, R_T2, 124);
+    uint32_t r_cfail = jit_e_br_ph(e);
+    jit_e_andi(e, R_A4, R_T0, 0xff);
+    jit_e_jalr(e, R_ZERO, R_A2, 0);
+    jit_patch_b(e, r_cfail, 0, R_A5, R_ZERO, vl_miss);
+
     jit_patch_b(e, r_m0, 1, R_A7, R_ZERO, vl_miss);
     jit_patch_b(e, r_m1, 1, R_A7, R_ZERO, vl_miss);
-    jit_patch_b(e, r_m2, 1, R_A7, R_A4, vl_miss);
-    jit_patch_b(e, r_m3, 1, R_A7, R_ZERO, vl_miss);
-    jit_patch_b(e, r_m4, 1, R_A7, R_ZERO, vl_miss);
-    jit_patch_b(e, r_m5, 1, R_T3, R_ZERO, vl_miss);
+    jit_patch_b(e, r_m2, 1, R_A7, R_A4, vl_c_refill);
+    jit_patch_b(e, r_m3, 1, R_A7, R_ZERO, vl_c_refill);
+    jit_patch_b(e, r_m4, 1, R_A7, R_ZERO, vl_c_refill);
+    jit_patch_b(e, r_m5, 1, R_T3, R_ZERO, vl_c_refill);
     jit_patch_b(e, r_m6, 0, R_T3, R_ZERO, vl_miss);
-    jit_patch_b(e, r_m7, 1, R_A7, R_A0, vl_miss);
-    jit_patch_b(e, r_m8, 1, R_A7, R_A1, vl_miss);
+    jit_patch_b(e, r_m7, 1, R_A7, R_A0, vl_c_refill);
+    jit_patch_b(e, r_m8, 1, R_A7, R_A1, vl_c_refill);
     jit_patch_b(e, r_m9, 7, R_A0, R_A7, vl_miss);
-    jit_patch_b(e, r_m10, 1, R_A0, R_A1, vl_miss);
-    jit_patch_b(e, r_m11, 1, R_T3, R_A1, vl_miss);
+    jit_patch_b(e, r_m10, 1, R_A0, R_A1, vl_c_refill);
+    jit_patch_b(e, r_m11, 1, R_T3, R_A1, vl_c_refill);
 
     // SMP acquire/fence coherence check
     e->off = MVPU64_JIT_SMP_CHK_OFF;
@@ -1098,6 +1139,8 @@ void jit_build_trampoline(struct emit_buf *e, uint32_t text_lo, uint32_t text_hi
     jit_patch_b(e, s_m1, 1, R_T2, R_ZERO, s_bail);
     jit_patch_b(e, s_m2, 1, R_T2, R_T3, s_bail);
     jit_patch_b(e, s_m3, 1, R_T2, R_T3, s_bail);
-    jit_emit_j_imem(e, MVPU64_JIT_BASE + vl_miss);
+    jit_e_mv(e, R_T2, R_A0);
+    jit_e_addi(e, R_A7, R_ZERO, 2);
+    jit_emit_j_imem(e, MVPU64_JIT_BASE + vl_c_common);
 }
 
