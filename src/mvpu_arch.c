@@ -559,8 +559,10 @@ int main(int argc, char **argv)
 
         if (smp_mode) {
             smp->timer_us = smp_vtime_us;
-            int p0 = hart_is_parked(0U, ctrls[0], smp, smp->timer_us) && !(ctrls[0]->vlm_l2_flags & 128U);
-            int p1 = hart_is_parked(1U, ctrls[1], smp, smp->timer_us) && !(ctrls[1]->vlm_l2_flags & 128U);
+            int park0 = hart_is_parked(0U, ctrls[0], smp, smp->timer_us);
+            int park1 = hart_is_parked(1U, ctrls[1], smp, smp->timer_us);
+            int p0 = park0 && !(ctrls[0]->vlm_l2_flags & 128U);
+            int p1 = park1 && !(ctrls[1]->vlm_l2_flags & 128U);
             int cold_solo = (use_jit && (slices < 12U || prev_jit_compiled >= 8));
             uint32_t solo_budget = cold_solo ? 400000U :
                 ((budget < 1000000U) ? 1000000U : budget);
@@ -570,6 +572,10 @@ int main(int argc, char **argv)
                     if (ctrls[h]->vlm_l2_flags & 512U)
                         need_solo_fl = 1;
                 }
+                if (!need_solo_fl && park0 != park1 &&
+                    ((park0 && (ctrls[0]->vlm_l2_flags & 128U)) ||
+                    (park1 && (ctrls[1]->vlm_l2_flags & 128U))))
+                    need_solo_fl = 1;
                 if (need_solo_fl) {
                     for (uint32_t h = 0; h < num_harts; h++) {
                         if (ctrls[h]->vlm_l2_flags & 128U)
@@ -590,6 +596,8 @@ int main(int argc, char **argv)
                         tot_wbs += ctrls[h]->cache_writebacks;
                         ctrls[h]->vlm_l2_flags &= ~(16U | 256U | 512U);
                     }
+                    p0 = park0 && !(ctrls[0]->vlm_l2_flags & 128U);
+                    p1 = park1 && !(ctrls[1]->vlm_l2_flags & 128U);
                 }
             }
             if (!p0 && p1) {
