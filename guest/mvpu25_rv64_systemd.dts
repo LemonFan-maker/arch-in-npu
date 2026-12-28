@@ -17,6 +17,19 @@
 		reg = <0x0 0x80000000 0x0 0x10000000>;
 	};
 
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		mdla_dma: mdla-dma-pool {
+			compatible = "shared-dma-pool";
+			size = <0x0 0x02000000>;
+			alignment = <0x0 0x02000000>;
+			no-map;
+		};
+	};
+
 	cpus {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -97,6 +110,7 @@
 		mdla5@10020000 {
 			compatible = "mediatek,mt6989-mdla5-virt";
 			reg = <0x0 0x10020000 0x0 0x1000>;
+			memory-region = <&mdla_dma>;
 		};
 	};
 };

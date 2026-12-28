@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-only OR MIT
+config MTK_MDLA_VIRT
+	tristate "MediaTek MDLA virtual accelerator"
+	depends on OF_RESERVED_MEM && HAS_DMA && HAS_IOMEM
+	help
+	  Expose the virtual MDLA 5.1 accelerator as /dev/mdla0.

@@ -234,10 +234,12 @@ void _start(void)
     sys_mkdir("/run/sshd", 0755);
     sys_sethostname("arch-mvpu", 9);
 
-    long mfd = sys_open("/lib/modules/7.4.0/mtk_mdla_virt.ko", O_RDONLY, 0);
-    if (mfd >= 0) {
-        sys_finit_module(mfd, "", 0);
-        sys_close(mfd);
+    if (sys_access("/dev/mdla0", 0) != 0) {
+        long mfd = sys_open("/lib/modules/7.4.0/mtk_mdla_virt.ko", O_RDONLY, 0);
+        if (mfd >= 0) {
+            sys_finit_module(mfd, "", 0);
+            sys_close(mfd);
+        }
     }
 
     setup_net();
@@ -262,6 +264,8 @@ void _start(void)
                 if (devnull > 2) sys_close(devnull);
             }
             static char *const ssh_av[] = { "/usr/bin/sshd", "-E", "/run/sshd.log", 0 };
+            const struct { long sec, nsec; } delay = { 0, 300000000 };
+            sc6(101, (long)&delay, 0, 0, 0, 0, 0);
             sys_execve("/usr/bin/sshd", ssh_av, envp);
             sys_exit(1);
         }

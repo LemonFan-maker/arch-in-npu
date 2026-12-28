@@ -7,6 +7,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -302,6 +303,12 @@ static int mtk_mdla_probe(struct platform_device *pdev)
     ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
     if (ret)
         return ret;
+
+    if (of_property_present(pdev->dev.of_node, "memory-region")) {
+        ret = devm_of_reserved_mem_device_init(&pdev->dev);
+        if (ret)
+            return dev_err_probe(&pdev->dev, ret, "cannot attach DMA pool\n");
+    }
 
     mdev->miscdev.minor = MISC_DYNAMIC_MINOR;
     mdev->miscdev.name = "mdla0";
