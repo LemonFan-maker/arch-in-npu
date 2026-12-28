@@ -175,6 +175,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
     fctx[29] = (uint32_t)(uintptr_t)v;
     fctx[30] = (uint32_t)(uintptr_t)&mvpu_jit_vl_refill;
     fctx[31] = v->vl_cur_gen;
+    fctx[40] = 0U;
 #endif
     for (; rem > 0U; rem--) {
         if ((rem & 4095U) == 0U && v->smp_mode) {
@@ -224,6 +225,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                 fctx[25] = (v->smp_mode && v->vlm_locks) ? (uint32_t)(uintptr_t)&v->vlm_locks->rfence_gen : 0U;
                 uint32_t fraw = mvpu_fast_interp(vl_gen, frem, l0_pc_ptr,
                     l0_pc_lo, l0_pc_hi, v->jit_enable);
+                vl_sync_gen(v);
                 vl_gen = v->vl_cur_gen;
                 v->jit_hot_idx = fctx[7];
                 uint32_t f_jhits = fctx[8];
@@ -420,6 +422,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                         fctx[19] = 0U;
                         fctx[36] = 0U;
                         uint32_t ran = mvpu_jit_tramp(v->vl_cur_gen, jrem, js->entry);
+                        vl_sync_gen(v);
                         vl_gen = v->vl_cur_gen;
                         if (fctx[19]) {
                             v->hits += fctx[19];

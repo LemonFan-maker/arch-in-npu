@@ -529,6 +529,9 @@ hit_jit_call:
     li tp, 0
     bgeu a0, s7, 3f
     sub s7, s7, a0
+    lw t2, 0x27c(s0)
+    lw t3, 12(t0)
+    beq t2, t3, exit_done
     j fetch_loop
 hit_jit_miss:
     beqz a0, exit_done

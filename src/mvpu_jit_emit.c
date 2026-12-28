@@ -366,16 +366,31 @@ int jit_rc_find(const struct rcache *rc, int reg)
     return -1;
 }
 
+static void jit_e_restore_borrowed(struct emit_buf *e, const struct rcache *rc)
+{
+    if (!rc->borrow_desc)
+        return;
+    jit_e_lui(e, R_A0, 0x1964fU);
+    jit_e_sw(e, R_A0, R_ZERO, -0x360);
+    for (int p = 0; p < 3; p++) {
+        if ((rc->borrow_desc >> (p * 5)) & 31U) {
+            jit_e_lw(e, g_pin_lo[p], R_S0, g_pin_guest[p] * 8);
+            jit_e_lw(e, g_pin_hi[p], R_S0, g_pin_guest[p] * 8 + 4);
+        }
+    }
+}
+
 void jit_e_flush_rc(struct emit_buf *e, const struct rcache *rc, int use_any)
 {
     int all = use_any || rc->self_loop;
     for (int i = 0; i < rc->n; i++) {
         if (all ? rc->any_dirty[i] : rc->dirty[i]) {
             int g = rc->guest[i];
-            jit_e_sw(e, R_S0, g_rc_lo[i], g * 8);
-            jit_e_sw(e, R_S0, g_rc_hi[i], g * 8 + 4);
+            jit_e_sw(e, R_S0, rc->lo[i], g * 8);
+            jit_e_sw(e, R_S0, rc->hi[i], g * 8 + 4);
         }
     }
+    jit_e_restore_borrowed(e, rc);
 }
 
 void jit_e_flush_rc_mask(struct emit_buf *e, const struct rcache *rc, uint8_t mask)
@@ -383,10 +398,11 @@ void jit_e_flush_rc_mask(struct emit_buf *e, const struct rcache *rc, uint8_t ma
     for (int i = 0; i < rc->n; i++) {
         if (mask & (1U << i)) {
             int g = rc->guest[i];
-            jit_e_sw(e, R_S0, g_rc_lo[i], g * 8);
-            jit_e_sw(e, R_S0, g_rc_hi[i], g * 8 + 4);
+            jit_e_sw(e, R_S0, rc->lo[i], g * 8);
+            jit_e_sw(e, R_S0, rc->hi[i], g * 8 + 4);
         }
     }
+    jit_e_restore_borrowed(e, rc);
 }
 
 void jit_e_load_x64(struct emit_buf *e, const struct rcache *rc, int reg, int lo, int hi)
@@ -396,16 +412,16 @@ void jit_e_load_x64(struct emit_buf *e, const struct rcache *rc, int reg, int lo
         jit_e_mv(e, hi, R_ZERO);
         return;
     }
+    int slot = jit_rc_find(rc, reg);
+    if (slot >= 0) {
+        jit_e_mv(e, lo, rc->lo[slot]);
+        jit_e_mv(e, hi, rc->hi[slot]);
+        return;
+    }
     int plo, phi;
     if (pin_find(reg, &plo, &phi)) {
         jit_e_mv(e, lo, plo);
         jit_e_mv(e, hi, phi);
-        return;
-    }
-    int slot = jit_rc_find(rc, reg);
-    if (slot >= 0) {
-        jit_e_mv(e, lo, g_rc_lo[slot]);
-        jit_e_mv(e, hi, g_rc_hi[slot]);
         return;
     }
     jit_e_lw(e, lo, R_S0, reg * 8);
@@ -416,17 +432,17 @@ void jit_e_store_x64(struct emit_buf *e, struct rcache *rc, int reg, int lo, int
 {
     if (reg == 0)
         return;
+    int slot = jit_rc_find(rc, reg);
+    if (slot >= 0) {
+        jit_e_mv(e, rc->lo[slot], lo);
+        jit_e_mv(e, rc->hi[slot], hi);
+        rc->dirty[slot] = 1;
+        return;
+    }
     int plo, phi;
     if (pin_find(reg, &plo, &phi)) {
         jit_e_mv(e, plo, lo);
         jit_e_mv(e, phi, hi);
-        return;
-    }
-    int slot = jit_rc_find(rc, reg);
-    if (slot >= 0) {
-        jit_e_mv(e, g_rc_lo[slot], lo);
-        jit_e_mv(e, g_rc_hi[slot], hi);
-        rc->dirty[slot] = 1;
         return;
     }
     jit_e_sw(e, R_S0, lo, reg * 8);
@@ -439,14 +455,14 @@ void jit_e_load_x32(struct emit_buf *e, const struct rcache *rc, int reg, int lo
         jit_e_mv(e, lo, R_ZERO);
         return;
     }
+    int slot = jit_rc_find(rc, reg);
+    if (slot >= 0) {
+        jit_e_mv(e, lo, rc->lo[slot]);
+        return;
+    }
     int plo, phi;
     if (pin_find(reg, &plo, &phi)) {
         jit_e_mv(e, lo, plo);
-        return;
-    }
-    int slot = jit_rc_find(rc, reg);
-    if (slot >= 0) {
-        jit_e_mv(e, lo, g_rc_lo[slot]);
         return;
     }
     jit_e_lw(e, lo, R_S0, reg * 8);
@@ -769,6 +785,9 @@ void jit_build_trampoline(struct emit_buf *e, uint32_t text_lo, uint32_t text_hi
     jit_e_sw(e, R_A5, R_A2, 16);
     jit_e_sw(e, R_A5, R_S10, 20);
     jit_e_sw(e, R_A5, R_S11, 24);
+    jit_e_lw(e, R_A7, R_A5, 32);
+    uint32_t b_brest = jit_e_br_ph(e);
+    uint32_t miss_ret = e->off;
     jit_e_lui(e, R_A7, 0x80000U);
     jit_e_or(e, R_S5, R_S5, R_A7);
     jit_e_ret(e);
@@ -1112,6 +1131,24 @@ void jit_build_trampoline(struct emit_buf *e, uint32_t text_lo, uint32_t text_hi
     jit_patch_b(e, r_m9, 7, R_A0, R_A7, vl_miss);
     jit_patch_b(e, r_m10, 1, R_A0, R_A1, vl_c_refill);
     jit_patch_b(e, r_m11, 1, R_T3, R_A1, vl_c_refill);
+
+    uint32_t borrow_restore = e->off;
+    jit_patch_b(e, b_brest, 1, R_A7, R_ZERO, borrow_restore);
+    jit_e_sw(e, R_A5, R_ZERO, 32);
+    for (int p = 0; p < 3; p++) {
+        if (p > 0)
+            jit_e_srli(e, R_A7, R_A7, 5);
+        jit_e_andi(e, R_A4, R_A7, 31);
+        uint32_t b_skip = jit_e_br_ph(e);
+        jit_e_slli(e, R_A4, R_A4, 3);
+        jit_e_add(e, R_A4, R_A4, R_S0);
+        jit_e_sw(e, R_A4, g_pin_lo[p], 0);
+        jit_e_sw(e, R_A4, g_pin_hi[p], 4);
+        jit_e_lw(e, g_pin_lo[p], R_S0, g_pin_guest[p] * 8);
+        jit_e_lw(e, g_pin_hi[p], R_S0, g_pin_guest[p] * 8 + 4);
+        jit_patch_b(e, b_skip, 0, R_A4, R_ZERO, e->off);
+    }
+    jit_emit_j_imem(e, MVPU64_JIT_BASE + miss_ret);
 
     // SMP acquire/fence coherence check
     e->off = MVPU64_JIT_SMP_CHK_OFF;

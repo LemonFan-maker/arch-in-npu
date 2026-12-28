@@ -81,6 +81,8 @@ struct mvpu_jit_state {
 void mvpu_jit_init(struct mvpu_jit_state *js, uint32_t text_lo, uint32_t text_hi);
 void mvpu_jit_reset(struct mvpu_jit_state *js);
 void mvpu_jit_repack(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t ram_size);
+int mvpu_jit_seed_hot(struct mvpu_jit_state *js, const uint8_t *ram,
+    uint32_t ram_size, uint32_t pc_lo);
 void mvpu_jit_check_smc(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t ram_size);
 void mvpu_jit_sort_misses(struct mvpu_jit_state *js);
 int mvpu_jit_compile_block(struct mvpu_jit_state *js, const uint8_t *ram,

@@ -329,6 +329,7 @@ COLD_FN
 uint32_t mvpu_jit_vl_refill(struct vm64_ctx *v, uint32_t va_lo, uint32_t va_hi, uint32_t mode)
 {
     uint32_t ret = 0U;
+    vl_sync_gen(v);
     if (v->smp_mode && v->vlm_locks && v->vlm_locks->wb_req[v->hart_id])
         smp_wb_service_req(v);
     if (mode == 2U) {

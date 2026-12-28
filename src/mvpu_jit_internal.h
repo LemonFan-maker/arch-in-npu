@@ -72,10 +72,13 @@ static inline void jit_mark_hot_range_dirty(struct mvpu_jit_state *js, uint32_t 
 #define R_T5 30
 #define R_T6 31
 
-#define MAX_RCACHE 3
+#define MAX_RCACHE 6
 
-static const int g_rc_lo[MAX_RCACHE] = { R_T4, R_T6, R_S10 };
-static const int g_rc_hi[MAX_RCACHE] = { R_T5, R_A3, R_S11 };
+static const int g_rc_lo[3] = { R_T4, R_T6, R_S10 };
+static const int g_rc_hi[3] = { R_T5, R_A3, R_S11 };
+static const int g_pin_guest[3] = { 2, 10, 11 };
+static const int g_pin_lo[3] = { R_S1, R_S6, R_S8 };
+static const int g_pin_hi[3] = { R_S2, R_S7, R_S9 };
 
 static inline int pin_find(int reg, int *lo, int *hi)
 {
@@ -88,8 +91,11 @@ static inline int pin_find(int reg, int *lo, int *hi)
 struct rcache {
     int n;
     int guest[MAX_RCACHE];
+    int lo[MAX_RCACHE];
+    int hi[MAX_RCACHE];
     int dirty[MAX_RCACHE];
     int any_dirty[MAX_RCACHE];
+    uint32_t borrow_desc;
     int self_loop;
     int has_load;
     int has_store;
@@ -100,6 +106,7 @@ struct vl_memo {
     int base_reg;
     int32_t base_imm;
     uint32_t aligned_sz;
+    uint32_t checked_hi;
 };
 
 struct emit_buf {
@@ -167,15 +174,15 @@ uint32_t jit_e_br_ph(struct emit_buf *e);
 int jit_rc_find(const struct rcache *rc, int reg);
 static inline int jit_reg_live(const struct rcache *rc, int reg, int *lo, int *hi, int *rc_slot)
 {
-    if (pin_find(reg, lo, hi)) {
-        *rc_slot = -1;
-        return 1;
-    }
     int s = jit_rc_find(rc, reg);
     if (s >= 0) {
-        *lo = g_rc_lo[s];
-        *hi = g_rc_hi[s];
+        *lo = rc->lo[s];
+        *hi = rc->hi[s];
         *rc_slot = s;
+        return 1;
+    }
+    if (pin_find(reg, lo, hi)) {
+        *rc_slot = -1;
         return 1;
     }
     return 0;

@@ -256,6 +256,49 @@ void mvpu_jit_repack(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t ram
         js->prof[i].score >>= 1;
 }
 
+int mvpu_jit_seed_hot(struct mvpu_jit_state *js, const uint8_t *ram,
+    uint32_t ram_size, uint32_t pc_lo)
+{
+    uint32_t q[16];
+    uint32_t qh = 0U, qt = 0U;
+    int compiled = 0;
+    if (pc_lo < js->text_lo || pc_lo >= js->text_hi)
+        return 0;
+    q[qt++] = pc_lo;
+    while (qh < qt && compiled < 12 && js->cur_hot_off + 256U <= MVPU64_JIT_HOT_SIZE) {
+        uint32_t pc = q[qh++];
+        if (jit_table_find(js, pc) >= 0)
+            continue;
+        struct mvpu_jit_prof *e = prof_find(js, pc);
+        if (e->score < 256U) e->score = 256U;
+        uint32_t p0 = js->npatches;
+        js->last_ret_pc = 0U;
+        js->last_cont_pc = 0U;
+        if (mvpu_jit_compile_zone(js, ram, ram_size, pc, 1, -1) <= 0)
+            continue;
+        compiled++;
+        uint32_t nexts[6];
+        uint32_t nn = 0U;
+        if (js->last_cont_pc) nexts[nn++] = js->last_cont_pc;
+        if (js->last_ret_pc) nexts[nn++] = js->last_ret_pc;
+        for (uint32_t p = p0; p < js->npatches && nn < 6U; p++) {
+            uint32_t tgt = js->patches[p].tgt_pc;
+            if (tgt >= js->text_lo && tgt < js->text_hi)
+                nexts[nn++] = tgt;
+        }
+        for (uint32_t i = 0; i < nn && qt < 16U; i++) {
+            int dup = 0;
+            for (uint32_t k = 0; k < qt; k++) {
+                if (q[k] == nexts[i]) { dup = 1; break; }
+            }
+            if (!dup) q[qt++] = nexts[i];
+        }
+    }
+    if (js->misses_dirty)
+        mvpu_jit_sort_misses(js);
+    return compiled;
+}
+
 int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
     uint32_t ram_size, const uint32_t *pcs, uint32_t n)
 {
@@ -321,7 +364,7 @@ int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
                 uint32_t rpc = js->last_ret_pc;
                 uint32_t cpc = js->last_cont_pc;
                 compiled++;
-                for (int cd = 0; cd < 2 && cpc && e->score >= 16U && js->code_len < follow_limit &&
+                for (int cd = 0; cd < 4 && cpc && (pc < 0x80000000U || e->score >= 16U) && js->code_len < follow_limit &&
                     js->cur_warm_page < MVPU64_JIT_MAX_PAGES - 1U; cd++) {
                     int fhot = (cpc >= 0x80000000U) ? 1 : 0;
                     if (fhot && js->cur_hot_off + 256U > MVPU64_JIT_HOT_SIZE)

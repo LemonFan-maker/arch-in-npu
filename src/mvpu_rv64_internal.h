@@ -335,14 +335,7 @@ static inline void l0_clear_all(struct vm64_ctx *v)
     v->l0_pc_ptr = NULL;
 }
 
-static inline void vl_sync_gen(struct vm64_ctx *v)
-{
-    struct mvpu_rv64_cpu *c = SRAM_CPU(v);
-    uint32_t p = c->priv & 1U;
-    v->vl_cur_gen = v->vl_gen | p;
-    v->vl_cur_pc_gen = v->vl_pc_gen | p;
-    v->smode_fast = (p == 1U && (c->satp >> 60) == 8ULL && v->use_cache) ? 1U : 0U;
-}
+void vl_sync_gen(struct vm64_ctx *v);
 
 
 

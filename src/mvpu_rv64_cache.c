@@ -5,6 +5,16 @@ extern uint32_t g_host_l2_tags[L2_LINES];
 extern uint8_t g_host_l2_data[L2_LINES * CACHE_LINE_SIZE];
 #endif
 
+COLD_FN
+void vl_sync_gen(struct vm64_ctx *v)
+{
+    struct mvpu_rv64_cpu *c = SRAM_CPU(v);
+    uint32_t p = c->priv & 1U;
+    v->vl_cur_gen = v->vl_gen | p;
+    v->vl_cur_pc_gen = v->vl_pc_gen | p;
+    v->smode_fast = (p == 1U && (c->satp >> 60) == 8ULL && v->use_cache) ? 1U : 0U;
+}
+
 __attribute__((noinline))
 void vl_bump_data_pc(struct vm64_ctx *v, int do_data)
 {

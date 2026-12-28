@@ -477,6 +477,7 @@ int main(int argc, char **argv)
     uint64_t tot_jit_hits = 0, tot_jit_instrs = 0, tot_fmem = 0;
 #if !defined(HOST_SIM) || defined(HOST_JIT_SIM)
     uint64_t jit_win_instrs = 0;
+    uint32_t jit_stvec_seeded = 0U;
 #endif
     int prev_jit_compiled = 0;
     uint64_t io_reads = 0, io_writes = 0, mdla_calls = 0;
@@ -710,6 +711,13 @@ int main(int argc, char **argv)
             }
             if (smc_hit)
                 mvpu_jit_check_smc(&mr.jit, ram, ram_size);
+            if ((ctrls[0]->cpu.stvec >> 32) == 0xffffffffULL) {
+                uint32_t stv = (uint32_t)ctrls[0]->cpu.stvec & ~3U;
+                if (stv != jit_stvec_seeded && stv >= mr.jit.text_lo && stv < mr.jit.text_hi) {
+                    prev_jit_compiled += mvpu_jit_seed_hot(&mr.jit, ram, ram_size, stv);
+                    jit_stvec_seeded = stv;
+                }
+            }
             for (uint32_t h = 0; h < num_harts; h++) {
                 if (ctrls[h]->jit_enable)
                     prev_jit_compiled += mvpu_jit_record_hot(&mr.jit, ram, ram_size, ctrls[h]->jit_hot_pc, MVPU64_JIT_HOT_N);
