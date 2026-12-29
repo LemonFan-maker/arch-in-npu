@@ -373,8 +373,7 @@ jit_probe_tbl:
     li t3, 224
     bgeu t2, t3, fetch_loop
     slli t3, t2, 2
-    lui t5, 0x1964f
-    addi t5, t5, -0x300
+    addi t5, t0, 0x100
     add t5, t5, t3
     sw t4, 0(t5)
     addi t2, t2, 1
@@ -407,6 +406,24 @@ jit_probe_back_user:
     j jit_probe_tbl
 
 hit_jit_call:
+    srli a0, a2, 17
+    li a1, 113
+    bltu a0, a1, hit_jit_tramp
+    addi a1, t0, 0x600
+    add a1, a1, a0
+    lbu a3, 0(a1)
+    bnez a3, hit_jit_tramp
+    lui a1, 0x19650
+    lw a3, -0xe0(a1)
+    li a0, 23
+    bltu a3, a0, hit_jit_tramp
+    lw a3, -0xdc(a1)
+    addi a3, a3, 1
+    sw a3, -0xdc(a1)
+    andi a0, s7, 15
+    bnez a0, fetch_loop
+    j 4f
+hit_jit_tramp:
     sw s2, 0x200(s0)
     sw s3, 0x204(s0)
     addi sp, sp, -16
@@ -451,9 +468,10 @@ hit_jit_call:
     lw t2, 144(t0)
     bnez t2, hit_jit_miss
     bnez a0, 7f
+    li tp, 0
     andi t2, s7, 15
     beqz t2, 4f
-    j 2f
+    j fetch_loop
 7:
     lw t1, 32(t0)
     addi t1, t1, 1
@@ -508,8 +526,7 @@ hit_jit_call:
     li t3, 224
     bgeu t2, t3, 2f
     slli t3, t2, 2
-    lui t5, 0x1964f
-    addi t5, t5, -0x300
+    addi t5, t0, 0x100
     add t5, t5, t3
     sw t4, 0(t5)
     addi t2, t2, 1
@@ -521,13 +538,13 @@ hit_jit_call:
     bgeu t2, t3, 2f
     ori t4, t4, 1
     slli t3, t2, 2
-    lui t5, 0x1964f
-    addi t5, t5, -0x300
+    addi t5, t0, 0x100
     add t5, t5, t3
     sw t4, 0(t5)
     addi t2, t2, 1
     sw t2, 28(t0)
 2:
+    beqz a0, fetch_loop
     lui s5, 0xdead
     li s10, 0x80
     li tp, 0
