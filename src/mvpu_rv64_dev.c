@@ -352,6 +352,8 @@ void handle_sbi(struct vm64_ctx *v)
         return;
     }
     if (eid == 0x52464e43ULL) {
+        if (fid == 0ULL)
+            v->ctrl->vlm_l2_flags |= 32U;
         tlb_flush(v);
         if (v->smp_guest && v->vlm_locks) {
             if (v->smp_mode) {

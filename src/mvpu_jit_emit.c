@@ -825,31 +825,13 @@ void jit_build_trampoline(struct emit_buf *e, uint32_t text_lo, uint32_t text_hi
     jit_e_jalr(e, R_ZERO, R_A7, 0);
 
     jit_patch_b(e, b_miss, 0, R_A5, R_ZERO, e->off);
-    jit_e_lw(e, R_T2, R_S0, 0x27c);
-    uint32_t b_rkern = jit_e_br_ph(e);
-    jit_e_lui(e, R_A4, 0x19650U);
-    jit_e_addi(e, R_A4, R_A4, -0xdc);
-    jit_e_lw(e, R_A5, R_A4, 0);
-    jit_e_addi(e, R_T2, R_ZERO, 12);
-    uint32_t b_uspill = jit_e_br_ph(e);
-    jit_e_addi(e, R_T2, R_A5, 1);
-    jit_e_sw(e, R_A4, R_T2, 0);
-    jit_e_addi(e, R_A5, R_A5, (int32_t)(MVPU64_JIT_WARM_SLOTS - 12U));
-    uint32_t j_got_slot = jit_e_br_ph(e);
-
-    uint32_t k_alloc = e->off;
-    jit_patch_b(e, b_rkern, 1, R_T2, R_ZERO, k_alloc);
-    jit_patch_b(e, b_uspill, 7, R_A5, R_T2, k_alloc);
     jit_e_lui(e, R_A4, 0x19650U);
     jit_e_addi(e, R_A4, R_A4, -0xe0);
     jit_e_lw(e, R_A5, R_A4, 0);
-    jit_e_addi(e, R_T2, R_ZERO, (int32_t)(MVPU64_JIT_WARM_SLOTS - 12U));
+    jit_e_addi(e, R_T2, R_ZERO, (int32_t)MVPU64_JIT_WARM_SLOTS);
     uint32_t b_full = jit_e_br_ph(e);
     jit_e_addi(e, R_T2, R_A5, 1);
     jit_e_sw(e, R_A4, R_T2, 0);
-
-    jit_patch_j(e, j_got_slot, e->off);
-    jit_e_addi(e, R_T2, R_A5, 1);
     jit_e_sb(e, R_A0, R_T2, 0);
     jit_e_lui(e, R_T2, 0x19650U);
     jit_e_addi(e, R_T2, R_T2, -0x200);
@@ -889,6 +871,9 @@ void jit_build_trampoline(struct emit_buf *e, uint32_t text_lo, uint32_t text_hi
     jit_e_jalr(e, R_ZERO, R_T3, 0);
 
     jit_patch_b(e, b_full, 7, R_A5, R_T2, e->off);
+    jit_e_lw(e, R_T2, R_A4, 4);
+    jit_e_addi(e, R_T2, R_T2, 1);
+    jit_e_sw(e, R_A4, R_T2, 4);
     jit_e_mv(e, R_S4, R_ZERO);
     jit_e_jalr(e, R_ZERO, R_A1, 0);
 

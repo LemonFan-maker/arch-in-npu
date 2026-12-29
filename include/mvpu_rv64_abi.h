@@ -287,6 +287,7 @@ struct mvpu_rv64_ctrl {
     uint32_t vlm_l2_flags; // bit0=init, bit1=flush_all
     uint32_t vlm_l2_hits;
     uint32_t vlm_l2_misses;
+    uint32_t jit_warm_full;
     uint64_t sbi_req_a0;
     uint64_t sbi_req_a1;
     uint32_t jit_hot_pc[MVPU64_JIT_HOT_N];

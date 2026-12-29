@@ -450,7 +450,11 @@ hit_jit_call:
     addi t0, t0, -0x400
     lw t2, 144(t0)
     bnez t2, hit_jit_miss
-    beqz a0, 2f
+    bnez a0, 7f
+    andi t2, s7, 15
+    beqz t2, 4f
+    j 2f
+7:
     lw t1, 32(t0)
     addi t1, t1, 1
     sw t1, 32(t0)

@@ -1555,6 +1555,8 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
         if (rd) {
             if (is_user) {
                 jit_e_u_pc_add(e, (int32_t)(next_pc - (start_pc & ~0xfffU)), R_T0, R_T1);
+                if (rd == 1U && ((next_pc ^ start_pc) & ~0xfffU) == 0U)
+                    js->last_ret_pc = next_pc;
             } else {
                 jit_e_li32(e, R_T0, next_pc);
                 jit_e_addi(e, R_T1, R_ZERO, -1);
@@ -1581,6 +1583,8 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
         if (rd) {
             if (is_user) {
                 jit_e_u_pc_add(e, (int32_t)(next_pc - (start_pc & ~0xfffU)), R_T2, R_T3);
+                if (rd == 1U && ((next_pc ^ start_pc) & ~0xfffU) == 0U)
+                    js->last_ret_pc = next_pc;
             } else {
                 jit_e_li32(e, R_T2, next_pc);
                 jit_e_addi(e, R_T3, R_ZERO, -1);
@@ -1994,16 +1998,21 @@ static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
     if (js->nmisses > saved_nmisses)
         js->misses_dirty = 1U;
     int was_empty = (js->table[slot].entry == 0U);
+    int was_user = (!was_empty && js->table[slot].pc_lo < 0x80000000U);
     js->table[slot].pc_lo = pc_lo;
     js->table[slot].entry = packed;
+    uint32_t blen = cur_pc - pc_lo;
+    uint32_t bofs = is_user ? pc_lo : ((pc_lo - 0x80000000U) + 0x200000U);
+    js->user_fp[slot] = jit_hash_ram_bytes(ram, bofs, blen);
+    js->user_len[slot] = (uint16_t)blen;
     if (!promoting) {
-        uint32_t blen = cur_pc - pc_lo;
-        uint32_t bofs = is_user ? pc_lo : ((pc_lo - 0x80000000U) + 0x200000U);
-        js->user_fp[slot] = jit_hash_ram_bytes(ram, bofs, blen);
-        js->user_len[slot] = (uint16_t)blen;
-        if (is_user && was_empty)
-            js->user_blocks++;
-        if (was_empty) js->blocks++;
+        if (was_empty) {
+            if (is_user) js->user_blocks++;
+            js->blocks++;
+        } else if (was_user != is_user) {
+            if (is_user) js->user_blocks++;
+            else if (js->user_blocks) js->user_blocks--;
+        }
     }
     for (uint32_t i = 0; i < js->npatches; i++) {
         if (js->patches[i].tgt_pc == pc_lo) {

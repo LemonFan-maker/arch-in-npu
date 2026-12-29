@@ -55,6 +55,8 @@ struct mvpu_jit_state {
     uint32_t gen;
     uint32_t misses_dirty;
     uint32_t warm_hot_cnt;
+    uint32_t warm_full_slices;
+    uint32_t hot_dead;
     uint16_t warm_off[MVPU64_JIT_MAX_PAGES];
     struct mvpu_jit_slot table[MVPU64_JIT_SLOTS];
     uint32_t blocks;
@@ -80,6 +82,7 @@ struct mvpu_jit_state {
 
 void mvpu_jit_init(struct mvpu_jit_state *js, uint32_t text_lo, uint32_t text_hi);
 void mvpu_jit_reset(struct mvpu_jit_state *js);
+void mvpu_jit_decay_prof(struct mvpu_jit_state *js);
 void mvpu_jit_repack(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t ram_size);
 int mvpu_jit_seed_hot(struct mvpu_jit_state *js, const uint8_t *ram,
     uint32_t ram_size, uint32_t pc_lo);

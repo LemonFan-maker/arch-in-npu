@@ -477,6 +477,7 @@ int main(int argc, char **argv)
     uint64_t tot_jit_hits = 0, tot_jit_instrs = 0, tot_fmem = 0;
 #if !defined(HOST_SIM) || defined(HOST_JIT_SIM)
     uint64_t jit_win_instrs = 0;
+    uint64_t jit_decay_instrs = 0;
     uint32_t jit_stvec_seeded = 0U;
 #endif
     int prev_jit_compiled = 0;
@@ -700,6 +701,7 @@ int main(int argc, char **argv)
             tot_jit_instrs += ch->jit_instrs;
 #if !defined(HOST_SIM) || defined(HOST_JIT_SIM)
             jit_win_instrs += ch->instrs_done;
+            jit_decay_instrs += ch->instrs_done;
 #endif
             tot_fmem += ch->fast_mem_calls;
             drain_tx(ch, stop_str, &hit_stop);
@@ -750,12 +752,19 @@ int main(int argc, char **argv)
                     jit_stvec_seeded = stv;
                 }
             }
+            if (tot_instrs >= 16000000ULL && jit_decay_instrs >= 8000000ULL) {
+                mvpu_jit_decay_prof(&mr.jit);
+                jit_decay_instrs = 0ULL;
+            }
             for (uint32_t h = 0; h < num_harts; h++) {
+                if (ctrls[h]->jit_warm_full)
+                    mr.jit.warm_full_slices++;
                 if (ctrls[h]->jit_enable)
                     prev_jit_compiled += mvpu_jit_record_hot(&mr.jit, ram, ram_size, ctrls[h]->jit_hot_pc, MVPU64_JIT_HOT_N);
             }
             if ((mr.jit.full_rejects >= 32U && jit_win_instrs >= 16000000ULL) ||
-                (mr.jit.warm_hot_cnt >= 96U && jit_win_instrs >= 16000000ULL)) {
+                (mr.jit.warm_hot_cnt >= 96U && jit_win_instrs >= 16000000ULL) ||
+                (mr.jit.warm_full_slices >= 4U && jit_win_instrs >= 8000000ULL)) {
                 mvpu_jit_repack(&mr.jit, ram, ram_size);
                 jit_win_instrs = 0ULL;
             }
@@ -763,16 +772,23 @@ int main(int argc, char **argv)
 #elif defined(HOST_JIT_SIM)
         prev_jit_compiled = 0;
         if (use_jit) {
+            if (tot_instrs >= 16000000ULL && jit_decay_instrs >= 8000000ULL) {
+                mvpu_jit_decay_prof(&g_host_jit);
+                jit_decay_instrs = 0ULL;
+            }
             for (uint32_t h = 0; h < num_harts; h++) {
                 if (ctrls[h]->vlm_l2_flags & 32U) {
                     ctrls[h]->vlm_l2_flags &= ~32U;
                     mvpu_jit_check_smc(&g_host_jit, ram, ram_size);
                 }
+                if (ctrls[h]->jit_warm_full)
+                    g_host_jit.warm_full_slices++;
                 if (ctrls[h]->jit_enable)
                     prev_jit_compiled += mvpu_jit_record_hot(&g_host_jit, ram, ram_size, ctrls[h]->jit_hot_pc, MVPU64_JIT_HOT_N);
             }
             if ((g_host_jit.full_rejects >= 32U && jit_win_instrs >= 16000000ULL) ||
-                (g_host_jit.warm_hot_cnt >= 96U && jit_win_instrs >= 16000000ULL)) {
+                (g_host_jit.warm_hot_cnt >= 96U && jit_win_instrs >= 16000000ULL) ||
+                (g_host_jit.warm_full_slices >= 4U && jit_win_instrs >= 8000000ULL)) {
                 mvpu_jit_repack(&g_host_jit, ram, ram_size);
                 jit_win_instrs = 0ULL;
             }

@@ -483,14 +483,20 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                         if (j_miss_ra) {
                             pc = c->pc;
                             skip_jit_once = 0;
+                        } else {
+                            jkey |= 1U;
+                            goto sample_jit_pc;
                         }
-                    } else if ((v->jit_sample_cnt++ & 7U) == 0U && v->jit_hot_idx < MVPU64_JIT_HOT_N) {
+                    } else {
+                    sample_jit_pc:
+                        if ((v->jit_sample_cnt++ & 7U) == 0U && v->jit_hot_idx < MVPU64_JIT_HOT_N) {
 #ifndef HOST_SIM
-                        uint32_t *hbuf = (uint32_t *)(uintptr_t)SRAM_JIT_HOT_CNT;
+                            uint32_t *hbuf = (uint32_t *)(uintptr_t)SRAM_JIT_HOT_CNT;
 #else
-                        uint32_t *hbuf = g_host_jit_hot[v->hart_id];
+                            uint32_t *hbuf = g_host_jit_hot[v->hart_id];
 #endif
-                        hbuf[v->jit_hot_idx++] = jkey;
+                            hbuf[v->jit_hot_idx++] = jkey;
+                        }
                     }
                 }
             }
@@ -1698,6 +1704,11 @@ void mvpu_vm_main(uint32_t ctrl_iova)
     ctrl->fast_mem_calls = v.fast_mem_calls;
     ctrl->vlm_l2_hits = v.l2_hits;
     ctrl->vlm_l2_misses = v.l2_misses;
+#ifndef HOST_SIM
+    ctrl->jit_warm_full = *(volatile uint32_t *)(uintptr_t)(SRAM_JIT_IMEM_TAGS + MVPU64_JIT_NEXT_SLOT_OFF + 4U);
+#else
+    ctrl->jit_warm_full = 0U;
+#endif
 #if !defined(HOST_SIM) || defined(HOST_JIT_SIM)
 #ifndef HOST_SIM
     uint32_t *hbuf = (uint32_t *)(uintptr_t)SRAM_JIT_HOT_CNT;
