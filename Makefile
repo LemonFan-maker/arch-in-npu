@@ -8,7 +8,7 @@ CFLAGS = -O2 -Wall -Wextra -Werror -std=c11 -Iinclude -Ibuild
 LDFLAGS = -static
 BUILD = build
 
-.PHONY: all clean test-host arch
+.PHONY: all clean test-host arch apk apk-test
 
 all: $(BUILD)/mvpu25.dtb $(BUILD)/mvpu_linux $(BUILD)/mvpu_linux_host $(BUILD)/mvpu_rv_probe arch
 
@@ -140,6 +140,12 @@ push: $(BUILD)/mvpu_linux $(BUILD)/mvpu25.dtb guest/Image
 
 demo: push
 	adb shell "su -c '/data/local/tmp/mvpu_linux/mvpu_linux -f /data/local/tmp/mvpu_linux/Image -b /data/local/tmp/mvpu_linux/mvpu25.dtb -s 2000000 --demo'"
+
+apk: arch
+	cd android && gradle :app:assembleDebug
+
+apk-test:
+	cd android && gradle :app:testDebugUnitTest
 
 clean:
 	rm -rf $(BUILD)
