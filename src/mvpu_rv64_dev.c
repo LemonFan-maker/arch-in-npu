@@ -4,25 +4,40 @@ _Static_assert(offsetof(struct mvpu_virtio_blk_state, queue_used_hi) ==
     offsetof(struct mvpu_virtio_blk_state, queue_desc_lo) + 20U, "virtio-blk queue address layout");
 _Static_assert(offsetof(struct mvpu_virtio_vq, used_hi) ==
     offsetof(struct mvpu_virtio_vq, desc_lo) + 20U, "virtio-net queue address layout");
+_Static_assert(offsetof(struct mvpu_mdla_mmio_state, op) ==
+    offsetof(struct mvpu_mdla_mmio_state, status) + 12U, "mdla header layout");
+_Static_assert(offsetof(struct mvpu_mdla_mmio_state, dst_gpa) ==
+    offsetof(struct mvpu_mdla_mmio_state, src_gpa) + 16U, "mdla gpa layout");
+_Static_assert(offsetof(struct mvpu_mdla_mmio_state, doorbell) ==
+    offsetof(struct mvpu_mdla_mmio_state, dim_m) + 20U, "mdla dims layout");
+
+static COLD_FN void mmio_smp_enter(struct vm64_ctx *v, uint32_t a)
+{
+#ifdef HOST_SIM
+    if (a >= 0x10001000U && a < 0x10021000U) {
+        smp_wb_flush_all(v);
+        smp_wb_flush_peer(v, 1U);
+    }
+#else
+    (void)a;
+#endif
+    smp_pub_flush(v);
+    smp_amo_release(v);
+    smp_dev_lock(v->vlm_locks, v->hart_id);
+}
 
 COLD_FN
 uint64_t mmio_read(struct vm64_ctx *v, uint64_t addr, uint32_t size)
 {
+    if ((uint32_t)(addr >> 32) != 0U)
+        return 0ULL;
+    uint32_t a = (uint32_t)addr;
     uint64_t res = 0ULL;
-    if (v->smp_mode) {
-#ifdef HOST_SIM
-        if (addr >= 0x10001000ULL && addr < 0x10021000ULL) {
-            smp_wb_flush_all(v);
-            smp_wb_flush_peer(v, 1U);
-        }
-#endif
-        smp_pub_flush(v);
-        smp_amo_release(v);
-        smp_dev_lock(v->vlm_locks, v->hart_id);
-    }
-    if (addr >= 0x0c000000ULL && addr < 0x10000000ULL) {
+    if (v->smp_mode)
+        mmio_smp_enter(v, a);
+    if (a >= 0x0c000000U && a < 0x10000000U) {
         struct mvpu_plic_state *pl = v->plic;
-        uint32_t off = (uint32_t)(addr - 0x0c000000ULL);
+        uint32_t off = a - 0x0c000000U;
         if (off < 0x80U) res = pl->prio[off >> 2];
         else if (off == 0x1000U) res = pl->pending;
         else if (off == 0x2080U) res = pl->enable; // s-mode ctx1
@@ -48,9 +63,9 @@ uint64_t mmio_read(struct vm64_ctx *v, uint64_t addr, uint32_t size)
         goto out;
     }
 
-    if (addr >= 0x10000000ULL && addr < 0x10000100ULL) {
+    if (a >= 0x10000000U && a < 0x10000100U) {
         struct mvpu_uart_state *u = v->uart;
-        uint32_t reg = (uint32_t)(addr & 7U);
+        uint32_t reg = a & 7U;
         if (u->lcr & 0x80U) {
             if (reg == 0U) { res = u->dll; goto out; }
             if (reg == 1U) { res = u->dlm; goto out; }
@@ -79,12 +94,13 @@ uint64_t mmio_read(struct vm64_ctx *v, uint64_t addr, uint32_t size)
         goto out;
     }
 
-    if (addr >= 0x10001000ULL && addr < 0x10003000ULL) {
+    if (a >= 0x10001000U && a < 0x10003000U) {
         struct mvpu_virtio_blk_state *b = v->vblk;
         struct mvpu_virtio_net_state *n = v->vnet;
-        int net = addr >= 0x10002000ULL;
-        uint32_t off = (uint32_t)addr & 0xfffU;
+        int net = a >= 0x10002000U;
+        uint32_t off = a & 0xfffU;
         uint32_t qs = net ? n->queue_sel : b->queue_sel;
+        uint32_t max_q = net ? 2U : 1U;
         switch (off) {
         case 0x000: res = 0x74726976ULL; break;
         case 0x004: res = 2ULL; break;
@@ -97,10 +113,10 @@ uint64_t mmio_read(struct vm64_ctx *v, uint64_t addr, uint32_t size)
             break;
         }
         case 0x034:
-            if (qs < (net ? 2U : 1U)) res = 128ULL;
+            if (qs < max_q) res = 128ULL;
             break;
         case 0x044:
-            if (qs < (net ? 2U : 1U)) res = net ? n->q[qs].ready : b->queue_ready;
+            if (qs < max_q) res = net ? n->q[qs].ready : b->queue_ready;
             break;
         case 0x060: res = net ? n->interrupt_status : b->interrupt_status; break;
         case 0x070: res = net ? n->status : b->status; break;
@@ -118,27 +134,22 @@ uint64_t mmio_read(struct vm64_ctx *v, uint64_t addr, uint32_t size)
         goto out;
     }
 
-    if (addr >= 0x10020000ULL && addr < 0x10021000ULL) {
+    if (a >= 0x10020000U && a < 0x10021000U) {
         struct mvpu_mdla_mmio_state *m = v->mdla;
-        uint32_t off = (uint32_t)(addr - 0x10020000ULL);
-        uint64_t *gpas[3] = { &m->src_gpa, &m->wt_gpa, &m->dst_gpa };
+        uint32_t off = a - 0x10020000U;
         if (off >= 0x20U && off < 0x38U) {
-            uint64_t gv = *gpas[(off - 0x20U) >> 3];
+            uint64_t gv = (&m->src_gpa)[(off - 0x20U) >> 3];
             res = (off & 4U) ? (uint32_t)(gv >> 32) : ((size == 8U) ? gv : (uint32_t)gv);
-        } else switch (off) {
-        case 0x00: res = 0x4d444c41ULL; break;
-        case 0x04: res = 0x00050001ULL; break;
-        case 0x08: res = v->ram_iova; break;
-        case 0x0c: res = m->status; break;
-        case 0x10: res = m->ip_us; break;
-        case 0x14: res = m->cores; break;
-        case 0x18: res = m->op; break;
-        case 0x38: res = m->dim_m; break;
-        case 0x3c: res = m->dim_k; break;
-        case 0x40: res = m->dim_n; break;
-        case 0x44: res = m->shift; break;
-        case 0x48: res = m->mult; break;
-        default: break;
+        } else if (off >= 0x0cU && off <= 0x18U && !(off & 3U)) {
+            res = ((uint32_t *)&m->status)[(off - 0x0cU) >> 2];
+        } else if (off >= 0x38U && off <= 0x48U && !(off & 3U)) {
+            res = ((uint32_t *)&m->dim_m)[(off - 0x38U) >> 2];
+        } else if (off == 0x00U) {
+            res = 0x4d444c41ULL;
+        } else if (off == 0x04U) {
+            res = 0x00050001ULL;
+        } else if (off == 0x08U) {
+            res = v->ram_iova;
         }
     }
 out:
@@ -152,57 +163,51 @@ out:
 COLD_FN
 void mmio_write(struct vm64_ctx *v, uint64_t addr, uint64_t val, uint32_t size)
 {
-    if (v->smp_mode) {
-#ifdef HOST_SIM
-        if (addr >= 0x10001000ULL && addr < 0x10021000ULL) {
-            smp_wb_flush_all(v);
-            smp_wb_flush_peer(v, 1U);
-        }
-#endif
-        smp_pub_flush(v);
-        smp_amo_release(v);
-        smp_dev_lock(v->vlm_locks, v->hart_id);
-    }
-    if (addr >= 0x0c000000ULL && addr < 0x10000000ULL) {
+    if ((uint32_t)(addr >> 32) != 0U)
+        return;
+    uint32_t a = (uint32_t)addr;
+    if (v->smp_mode)
+        mmio_smp_enter(v, a);
+    if (a >= 0x0c000000U && a < 0x10000000U) {
         struct mvpu_plic_state *pl = v->plic;
-        uint32_t off = (uint32_t)(addr - 0x0c000000ULL);
-        if (off < 0x80U) pl->prio[off >> 2] = (uint32_t)val & 7U;
-        else if (off == 0x2080U) pl->enable = (uint32_t)val;
-        else if (off == 0x2180U) pl->enable1 = (uint32_t)val;
-        else if (off == 0x201000U) pl->threshold = (uint32_t)val & 7U;
-        else if (off == 0x203000U) pl->threshold1 = (uint32_t)val & 7U;
-        else if (off == 0x201004U) {
-            uint32_t irq = (uint32_t)val;
-            if (irq < 32U) pl->claimed &= ~(1U << irq);
-        }
+        uint32_t off = a - 0x0c000000U;
+        uint32_t v32 = (uint32_t)val;
+        if (off < 0x80U) pl->prio[off >> 2] = v32 & 7U;
+        else if (off == 0x2080U) pl->enable = v32;
+        else if (off == 0x2180U) pl->enable1 = v32;
+        else if (off == 0x201000U) pl->threshold = v32 & 7U;
+        else if (off == 0x203000U) pl->threshold1 = v32 & 7U;
+        else if (off == 0x201004U && v32 < 32U) pl->claimed &= ~(1U << v32);
         plic_update_seip(v);
         goto out;
     }
 
-    if (addr >= 0x10000000ULL && addr < 0x10000100ULL) {
+    if (a >= 0x10000000U && a < 0x10000100U) {
         struct mvpu_uart_state *u = v->uart;
-        uint32_t reg = (uint32_t)(addr & 7U);
+        uint32_t reg = a & 7U;
+        uint8_t b8 = (uint8_t)val;
         if (u->lcr & 0x80U) {
-            if (reg == 0U) { u->dll = (uint8_t)val; goto out; }
-            if (reg == 1U) { u->dlm = (uint8_t)val; goto out; }
+            if (reg == 0U) { u->dll = b8; goto out; }
+            if (reg == 1U) { u->dlm = b8; goto out; }
         }
         switch (reg) {
-        case 0: uart_putc(v, (uint8_t)val); break;
-        case 1: u->ier = (uint8_t)val; plic_update_seip(v); break;
-        case 3: u->lcr = (uint8_t)val; break;
-        case 4: u->mcr = (uint8_t)val; break;
-        case 7: u->scr = (uint8_t)val; break;
+        case 0: uart_putc(v, b8); break;
+        case 1: u->ier = b8; plic_update_seip(v); break;
+        case 3: u->lcr = b8; break;
+        case 4: u->mcr = b8; break;
+        case 7: u->scr = b8; break;
         }
         goto out;
     }
 
-    if (addr >= 0x10001000ULL && addr < 0x10003000ULL) {
+    if (a >= 0x10001000U && a < 0x10003000U) {
         struct mvpu_virtio_blk_state *b = v->vblk;
         struct mvpu_virtio_net_state *n = v->vnet;
-        int net = addr >= 0x10002000ULL;
-        uint32_t off = (uint32_t)addr & 0xfffU;
+        int net = a >= 0x10002000U;
+        uint32_t off = a & 0xfffU;
         uint32_t value = (uint32_t)val;
         uint32_t qs = net ? n->queue_sel : b->queue_sel;
+        uint32_t max_q = net ? 2U : 1U;
         uint32_t *isr = net ? &n->interrupt_status : &b->interrupt_status;
         switch (off) {
         case 0x014: *(net ? &n->device_features_sel : &b->device_features_sel) = value; break;
@@ -215,10 +220,10 @@ void mmio_write(struct vm64_ctx *v, uint64_t addr, uint64_t val, uint32_t size)
         case 0x024: *(net ? &n->driver_features_sel : &b->driver_features_sel) = value; break;
         case 0x030: *(net ? &n->queue_sel : &b->queue_sel) = value; break;
         case 0x038:
-            if (qs < (net ? 2U : 1U)) *(net ? &n->q[qs].num : &b->queue_num) = value;
+            if (qs < max_q) *(net ? &n->q[qs].num : &b->queue_num) = value;
             break;
         case 0x044:
-            if (qs < (net ? 2U : 1U)) *(net ? &n->q[qs].ready : &b->queue_ready) = value;
+            if (qs < max_q) *(net ? &n->q[qs].ready : &b->queue_ready) = value;
             break;
         case 0x050:
             if (!net) {
@@ -249,7 +254,7 @@ void mmio_write(struct vm64_ctx *v, uint64_t addr, uint64_t val, uint32_t size)
             }
             break;
         case 0x080: case 0x084: case 0x090: case 0x094: case 0x0a0: case 0x0a4:
-            if (!net || qs < 2U) {
+            if (qs < max_q) {
                 uint32_t word_off = ((off - 0x80U) >> 4) * 8U + (off & 4U);
                 uint8_t *queue = net ?
                     (uint8_t *)&n->q[qs] + offsetof(struct mvpu_virtio_vq, desc_lo) :
@@ -265,25 +270,19 @@ clear_virtio_irq:
         goto out;
     }
 
-    if (addr >= 0x10020000ULL && addr < 0x10021000ULL) {
+    if (a >= 0x10020000U && a < 0x10021000U) {
         struct mvpu_mdla_mmio_state *m = v->mdla;
-        uint32_t off = (uint32_t)(addr - 0x10020000ULL);
-        uint64_t *gpas[3] = { &m->src_gpa, &m->wt_gpa, &m->dst_gpa };
+        uint32_t off = a - 0x10020000U;
         if (off >= 0x20U && off < 0x38U) {
-            uint64_t *gp = gpas[(off - 0x20U) >> 3];
+            uint64_t *gp = &(&m->src_gpa)[(off - 0x20U) >> 3];
             if (off & 4U) *gp = (*gp & 0xffffffffULL) | (val << 32);
             else *gp = (size == 8U) ? val : ((*gp & 0xffffffff00000000ULL) | (uint32_t)val);
-        } else switch (off) {
-        case 0x18: m->op = (uint32_t)val; break;
-        case 0x38: m->dim_m = (uint32_t)val; break;
-        case 0x3c: m->dim_k = (uint32_t)val; break;
-        case 0x40: m->dim_n = (uint32_t)val; break;
-        case 0x44: m->shift = (uint32_t)val; break;
-        case 0x48: m->mult = (uint32_t)val; break;
-        case 0x4c:
-            m->doorbell = (uint32_t)val;
-            v->exit_code = MVPU64_EXIT_MDLA;
-            break;
+        } else if (off == 0x18U) {
+            m->op = (uint32_t)val;
+        } else if (off >= 0x38U && off <= 0x4cU && !(off & 3U)) {
+            ((uint32_t *)&m->dim_m)[(off - 0x38U) >> 2] = (uint32_t)val;
+            if (off == 0x4cU)
+                v->exit_code = MVPU64_EXIT_MDLA;
         }
     }
 out:
@@ -291,27 +290,30 @@ out:
 }
 
 COLD_FN
-
 void handle_sbi(struct vm64_ctx *v)
 {
     struct mvpu_rv64_cpu *c = &v->s->cpu;
-    uint64_t eid = c->x[17];
-    uint64_t fid = c->x[16];
     uint64_t a0 = c->x[10];
+    int64_t err = 0;
+    uint64_t val = 0ULL;
+    if ((uint32_t)(c->x[17] >> 32) != 0U)
+        goto unsup;
+    uint32_t eid = (uint32_t)c->x[17];
+    uint32_t fid = ((uint32_t)(c->x[16] >> 32) != 0U) ? 0xffffffffU : (uint32_t)c->x[16];
 
-    if (eid == 0ULL || eid == 0x54494d45ULL) {
+    if (eid == 0U || eid == 0x54494d45U) {
         c->stimecmp = a0;
         c->sip &= ~(1ULL << 5);
         c->x[10] = 0ULL;
         if (eid) c->x[11] = 0ULL;
         return;
     }
-    if (eid == 0x01ULL) {
+    if (eid == 0x01U) {
         uart_putc(v, (uint8_t)a0);
         c->x[10] = 0ULL;
         return;
     }
-    if (eid == 0x02ULL) {
+    if (eid == 0x02U) {
         if (v->rx_head != v->rx_tail) {
             c->x[10] = v->ctrl->rx_buf[v->rx_tail];
             v->rx_tail = (v->rx_tail + 1U) & MVPU64_RX_MASK;
@@ -320,51 +322,45 @@ void handle_sbi(struct vm64_ctx *v)
         }
         return;
     }
-    if (eid == 0x08ULL) {
+    if (eid == 0x08U) {
         v->exit_code = MVPU64_EXIT_POWEROFF;
         return;
     }
-    if (eid >= 0x03ULL && eid <= 0x07ULL) {
+    if (eid >= 0x03U && eid <= 0x07U) {
         tlb_flush(v);
         c->x[10] = 0ULL;
         return;
     }
-    if (eid == 0x10ULL) {
-        c->x[10] = 0ULL;
-        if (fid == 0ULL) c->x[11] = 0x00000002ULL;
-        else if (fid == 1ULL) c->x[11] = 0x4d565055ULL;
-        else if (fid == 2ULL) c->x[11] = 1ULL;
-        else if (fid == 3ULL) {
-            if (a0 == 0x10ULL || a0 == 0x54494d45ULL || a0 == 0x53525354ULL ||
-                a0 == 0x52464e43ULL || a0 == 0x48534dULL || a0 == 0x735049ULL || a0 <= 0x08ULL)
-                c->x[11] = 1ULL;
-            else
-                c->x[11] = 0ULL;
-        } else {
-            c->x[11] = 0ULL;
+    if (eid == 0x10U) {
+        if (fid == 0U) val = 0x00000002ULL;
+        else if (fid == 1U) val = 0x4d565055ULL;
+        else if (fid == 2U) val = 1ULL;
+        else if (fid == 3U && (uint32_t)(a0 >> 32) == 0U) {
+            uint32_t p = (uint32_t)a0;
+            if (p <= 0x08U || p == 0x10U || p == 0x54494d45U || p == 0x53525354U ||
+                p == 0x52464e43U || p == 0x48534dU || p == 0x735049U)
+                val = 1ULL;
         }
-        return;
+        goto ret_sbi;
     }
-    if (eid == 0x53525354ULL) {
+    if (eid == 0x53525354U) {
         v->exit_code = (a0 == 0ULL) ? MVPU64_EXIT_POWEROFF : MVPU64_EXIT_REBOOT;
-        c->x[10] = 0ULL;
-        c->x[11] = 0ULL;
-        return;
+        goto ret_sbi;
     }
-    if (eid == 0x52464e43ULL) {
-        if (fid == 0ULL)
+    if (eid == 0x52464e43U) {
+        if (fid == 0U)
             v->ctrl->vlm_l2_flags |= 32U;
         tlb_flush(v);
         if (v->smp_guest && v->vlm_locks) {
             if (v->smp_mode) {
-                if (fid == 0ULL) {
+                if (fid == 0U) {
                     smp_wb_flush_all(v);
                     smp_inv_l1(v);
                 }
                 smp_pub_flush(v);
                 smp_amo_release(v);
                 smp_dev_lock(v->vlm_locks, v->hart_id);
-                if (fid == 0ULL) {
+                if (fid == 0U) {
                     v->vlm_locks->ifence_gen++;
                     v->ifence_gen = v->vlm_locks->ifence_gen;
                 }
@@ -402,90 +398,71 @@ void handle_sbi(struct vm64_ctx *v)
                 v->ctrl->rfence_gen = ng;
             }
         }
-        c->x[10] = 0ULL;
-        c->x[11] = 0ULL;
-        return;
+        goto ret_sbi;
     }
-    if (eid == 0x735049ULL) {
-        if (fid == 0ULL) {
-            uint64_t a1 = c->x[11];
-            uint32_t mask = (a1 == ~0ULL) ? ((1U << MVPU64_MAX_HARTS) - 1U) :
-                ((a1 < 32ULL) ? (uint32_t)(a0 << a1) & ((1U << MVPU64_MAX_HARTS) - 1U) : 0U);
-            if (v->smp_guest && v->vlm_locks) {
-                if (v->smp_mode) { smp_pub_flush(v); smp_amo_release(v); }
-                int need_exit = !v->smp_mode;
-                for (uint32_t h = 0; h < MVPU64_MAX_HARTS; h++) {
-                    if (mask & (1U << h))
-                        v->vlm_locks->ipi_pending[h] = 1U;
-                }
-#ifndef HOST_SIM
-                __asm__ volatile("fence rw,rw" ::: "memory");
-#else
-                __sync_synchronize();
-#endif
-                for (uint32_t h = 0; h < MVPU64_MAX_HARTS; h++) {
-                    if ((mask & (1U << h)) && h != v->hart_id && !v->vlm_locks->hart_active[h])
-                        need_exit = 1;
-                }
-                if (need_exit) {
-                    v->ctrl->sbi_req_mask = mask;
-                    v->exit_code = MVPU64_EXIT_SBI_IPI;
-                }
+    if (eid == 0x735049U) {
+        if (fid != 0U)
+            goto unsup;
+        uint64_t a1 = c->x[11];
+        uint32_t mask = (a1 == ~0ULL) ? ((1U << MVPU64_MAX_HARTS) - 1U) :
+            ((a1 < 32ULL) ? (uint32_t)(a0 << a1) & ((1U << MVPU64_MAX_HARTS) - 1U) : 0U);
+        if (v->smp_guest && v->vlm_locks) {
+            if (v->smp_mode) { smp_pub_flush(v); smp_amo_release(v); }
+            int need_exit = !v->smp_mode;
+            for (uint32_t h = 0; h < MVPU64_MAX_HARTS; h++) {
+                if (mask & (1U << h))
+                    v->vlm_locks->ipi_pending[h] = 1U;
             }
-            if (mask & (1U << v->hart_id))
-                c->sip |= (1ULL << 1);
-            c->x[10] = 0ULL;
-            c->x[11] = 0ULL;
-            return;
+#ifndef HOST_SIM
+            __asm__ volatile("fence rw,rw" ::: "memory");
+#else
+            __sync_synchronize();
+#endif
+            for (uint32_t h = 0; h < MVPU64_MAX_HARTS; h++) {
+                if ((mask & (1U << h)) && h != v->hart_id && !v->vlm_locks->hart_active[h])
+                    need_exit = 1;
+            }
+            if (need_exit) {
+                v->ctrl->sbi_req_mask = mask;
+                v->exit_code = MVPU64_EXIT_SBI_IPI;
+            }
         }
-        c->x[10] = (uint64_t)-2LL;
-        c->x[11] = 0ULL;
-        return;
+        if (mask & (1U << v->hart_id))
+            c->sip |= (1ULL << 1);
+        goto ret_sbi;
     }
-    if (eid == 0x48534dULL) {
-        if (fid == 0ULL) {
+    if (eid == 0x48534dU) {
+        if (fid == 0U) {
             if (v->smp_guest && v->amo_lock && a0 < MVPU64_MAX_HARTS) {
                 v->ctrl->sbi_req_hart = (uint32_t)a0;
                 v->ctrl->sbi_req_a0 = c->x[11];
                 v->ctrl->sbi_req_a1 = c->x[12];
                 v->exit_code = MVPU64_EXIT_SBI_HSM;
-                c->x[10] = 0ULL;
-                c->x[11] = 0ULL;
             } else {
-                c->x[10] = (uint64_t)-3LL;
-                c->x[11] = 0ULL;
+                err = -3;
             }
-            return;
+            goto ret_sbi;
         }
-        if (fid == 1ULL) {
+        if (fid == 1U) {
             if (v->smp_guest && v->amo_lock) {
                 v->amo_lock->hsm_state[v->hart_id] = 0U;
                 v->exit_code = MVPU64_EXIT_SBI_HSM;
-                c->x[10] = 0ULL;
-                c->x[11] = 0ULL;
             } else {
-                c->x[10] = (uint64_t)-2LL;
-                c->x[11] = 0ULL;
+                err = -2;
             }
-            return;
+            goto ret_sbi;
         }
-        if (fid == 2ULL) {
-            if (a0 >= MVPU64_MAX_HARTS || (!v->smp_guest && a0 != 0ULL)) {
-                c->x[10] = (uint64_t)-3LL;
-                c->x[11] = 0ULL;
-            } else if (v->smp_guest && v->amo_lock) {
-                c->x[10] = 0ULL;
-                c->x[11] = v->amo_lock->hsm_state[a0] ? 0ULL : 1ULL; // STARTED=0 STOPPED=1
-            } else {
-                c->x[10] = 0ULL;
-                c->x[11] = 0ULL;
-            }
-            return;
+        if (fid == 2U) {
+            if (a0 >= MVPU64_MAX_HARTS || (!v->smp_guest && a0 != 0ULL))
+                err = -3;
+            else if (v->smp_guest && v->amo_lock)
+                val = v->amo_lock->hsm_state[a0] ? 0ULL : 1ULL; // STARTED=0 STOPPED=1
+            goto ret_sbi;
         }
-        c->x[10] = (uint64_t)-2LL;
-        c->x[11] = 0ULL;
-        return;
     }
-    c->x[10] = (uint64_t)-2LL;
-    c->x[11] = 0ULL;
+unsup:
+    err = -2;
+ret_sbi:
+    c->x[10] = (uint64_t)err;
+    c->x[11] = val;
 }

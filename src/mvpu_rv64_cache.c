@@ -15,7 +15,7 @@ void vl_sync_gen(struct vm64_ctx *v)
     v->smode_fast = (p == 1U && (c->satp >> 60) == 8ULL && v->use_cache) ? 1U : 0U;
 }
 
-__attribute__((noinline))
+COLD_FN
 void vl_bump_data_pc(struct vm64_ctx *v, int do_data)
 {
     if (do_data) {
@@ -41,7 +41,7 @@ void vl_bump_data_pc(struct vm64_ctx *v, int do_data)
 }
 
 
-__attribute__((noinline))
+COLD_FN
 void smp_pub_push(struct vm64_ctx *v, uint32_t line_ofs)
 {
     if (!v->vlm_locks) return;
@@ -58,7 +58,7 @@ void smp_pub_push(struct vm64_ctx *v, uint32_t line_ofs)
 }
 
 
-__attribute__((noinline))
+COLD_FN
 void smp_pub_flush(struct vm64_ctx *v)
 {
     if (v->last_inv_dirty) {
@@ -69,7 +69,27 @@ void smp_pub_flush(struct vm64_ctx *v)
 }
 
 
-void l2_writeback_dirty(struct vm64_ctx *v)
+static COLD_FN void vl_drop_rev(struct vl_entry *tbl, uint16_t *rev,
+    uint32_t slot, const uint8_t *line)
+{
+    uint16_t r = rev[slot];
+    if (r < VL_SIZE) {
+        if (tbl[r].ptr == line)
+            tbl[r].tag0 = 0U;
+        rev[slot] = 0xffffU;
+    }
+}
+
+static COLD_FN void cache_inv_slot_vl(struct vm64_ctx *v, uint32_t slot, const uint8_t *line)
+{
+    if (line == v->l0_pc_ptr)
+        l0_clear_all(v);
+    vl_drop_rev(VL_PC_TBL(v), v->rev_pc, slot, line);
+    vl_drop_rev(VL_DR_TBL(v), v->rev_dr, slot, line);
+    vl_drop_rev(VL_DW_TBL(v), v->rev_dw, slot, line);
+}
+
+static COLD_FN void l2_flush_mode(struct vm64_ctx *v, int clear)
 {
     for (uint32_t idx = 0; idx < L2_LINES; idx++) {
         uint32_t cur = v->l2_tags[idx];
@@ -84,25 +104,21 @@ void l2_writeback_dirty(struct vm64_ctx *v)
 #endif
             v->l2_tags[idx] = cur & ~CACHE_TAG_DIRTY;
         }
+        if (clear)
+            v->l2_tags[idx] = 0U;
     }
 }
 
+COLD_FN
+void l2_writeback_dirty(struct vm64_ctx *v)
+{
+    l2_flush_mode(v, 0);
+}
+
+COLD_FN
 void l2_flush_all(struct vm64_ctx *v)
 {
-    for (uint32_t idx = 0; idx < L2_LINES; idx++) {
-        uint32_t cur = v->l2_tags[idx];
-        if ((cur & (CACHE_TAG_VALID | CACHE_TAG_DIRTY)) == (CACHE_TAG_VALID | CACHE_TAG_DIRTY)) {
-            uint32_t ev_ofs = ((cur & CACHE_TAG_MASK) << L2_TAG_SHIFT) | (idx << CACHE_LINE_SHIFT);
-            uint8_t *l2_line = v->l2_data + (idx << CACHE_LINE_SHIFT);
-            v->wbs++;
-#ifndef HOST_SIM
-            mvpu_simd_copy256(v->ram_iova + ev_ofs, (uint32_t)(uintptr_t)l2_line);
-#else
-            mvpu_simd_copy256(v->ram + ev_ofs, l2_line);
-#endif
-        }
-        v->l2_tags[idx] = 0U;
-    }
+    l2_flush_mode(v, 1);
 }
 
 #ifdef HOST_SIM
@@ -113,7 +129,7 @@ void mvpu_rv64_host_smp_l2_flush(uint8_t *ram_ptr)
 #endif
 
 
-__attribute__((noinline))
+COLD_FN
 void smp_inv_l1(struct vm64_ctx *v)
 {
     if (v->smp_mode && v->ndirty)
@@ -136,7 +152,7 @@ void smp_inv_l1(struct vm64_ctx *v)
     l0_clear_all(v);
 }
 
-__attribute__((noinline))
+COLD_FN
 void smp_inv_dr(struct vm64_ctx *v)
 {
     pl2_flush_all(v);
@@ -178,12 +194,13 @@ static COLD_FN void pl2_drop(struct vm64_ctx *v, uint32_t line_ofs, int discard_
         v->pl2_tags[idx] &= 1U;
 }
 
+COLD_FN
 void pl2_inv(struct vm64_ctx *v, uint32_t line_ofs)
 {
     pl2_drop(v, line_ofs, 0);
 }
 
-static void pl2_touch(struct vm64_ctx *v, uint32_t idx)
+static COLD_FN void pl2_touch(struct vm64_ctx *v, uint32_t idx)
 {
     // Even tag holds PLRU.
     uint32_t *tag = &v->pl2_tags[idx & ~1U];
@@ -223,19 +240,13 @@ static COLD_FN void smp_inv_fetch(struct vm64_ctx *v, uint32_t ofs)
         uint32_t slot = s0 + w;
         if ((v->tags[slot] & (CACHE_TAG_VALID | CACHE_TAG_MASK)) == want) {
             uint8_t *line = v->cdata + (slot << CACHE_LINE_SHIFT);
-            uint16_t r;
             v->tags[slot] = 0U;
-            if (line == v->l0_pc_ptr) l0_clear_all(v);
-            r = v->rev_pc[slot];
-            if (r < VL_SIZE) { if (VL_PC_TBL(v)[r].ptr == line) VL_PC_TBL(v)[r].tag0 = 0U; v->rev_pc[slot] = 0xffffU; }
-            r = v->rev_dr[slot];
-            if (r < VL_SIZE) { if (VL_DR_TBL(v)[r].ptr == line) VL_DR_TBL(v)[r].tag0 = 0U; v->rev_dr[slot] = 0xffffU; }
-            r = v->rev_dw[slot];
-            if (r < VL_SIZE) { if (VL_DW_TBL(v)[r].ptr == line) VL_DW_TBL(v)[r].tag0 = 0U; v->rev_dw[slot] = 0xffffU; }
+            cache_inv_slot_vl(v, slot, line);
         }
     }
 }
 
+COLD_FN
 void smp_inv_i_line(struct vm64_ctx *v, uint32_t ofs)
 {
     pl2_inv(v, ofs);
@@ -265,12 +276,7 @@ static COLD_FN uint32_t smp_writeback(struct vm64_ctx *v, uint32_t didx, uint32_
     uint8_t *base = v->smp_dc_data + (didx << CACHE_LINE_SHIFT);
     writeback_line(v, ofs, base, 1);
     v->smp_dc_tags[didx] = tag & ~SMP_DC_DIRTY;
-    uint16_t dw = v->smp_dc_rev_dw[didx];
-    if (dw < VL_SIZE) {
-        if (VL_DW_TBL(v)[dw].ptr == base)
-            VL_DW_TBL(v)[dw].tag0 = 0U;
-        v->smp_dc_rev_dw[didx] = 0xffffU;
-    }
+    vl_drop_rev(VL_DW_TBL(v), v->smp_dc_rev_dw, didx, base);
     return ofs;
 }
 
@@ -309,6 +315,7 @@ static COLD_FN void smp_clear_m_bit(struct vm64_ctx *v, uint32_t bit)
         v->vlm_locks->m_bm[v->hart_id][w] = v->my_m_bm[w];
 }
 
+COLD_FN
 void smp_wb_flush_one(struct vm64_ctx *v, uint32_t didx)
 {
     uint32_t tag = v->smp_dc_tags[didx];
@@ -342,6 +349,7 @@ static COLD_FN void pl2_flush_one(struct vm64_ctx *v, uint32_t idx)
     }
 }
 
+COLD_FN
 void pl2_flush_line(struct vm64_ctx *v, uint32_t line_ofs)
 {
     int idx = pl2_find(v, line_ofs);
@@ -349,6 +357,7 @@ void pl2_flush_line(struct vm64_ctx *v, uint32_t line_ofs)
         pl2_flush_one(v, (uint32_t)idx);
 }
 
+COLD_FN
 int pl2_has_dirty(struct vm64_ctx *v, uint32_t line_ofs)
 {
     int idx = pl2_find(v, line_ofs);
@@ -412,7 +421,7 @@ static COLD_FN void pl2_store(struct vm64_ctx *v, uint32_t ofs, uint8_t *src, ui
         v->pl2_dirty_slots[v->npl2_dirty++] = (uint16_t)idx;
 }
 
-__attribute__((noinline))
+COLD_FN
 void smp_wb_evict_to_pl2(struct vm64_ctx *v, uint32_t didx)
 {
     uint32_t tag = v->smp_dc_tags[didx];
@@ -425,22 +434,12 @@ void smp_wb_evict_to_pl2(struct vm64_ctx *v, uint32_t didx)
     uint8_t *base = v->smp_dc_data + (didx << CACHE_LINE_SHIFT);
     pl2_store(v, tag & ~CACHE_LINE_MASK, base, CACHE_TAG_DIRTY);
     v->smp_dc_tags[didx] = 0U;
-    uint16_t dr = v->smp_dc_rev[didx];
-    if (dr < VL_SIZE) {
-        if (VL_DR_TBL(v)[dr].ptr == base)
-            VL_DR_TBL(v)[dr].tag0 = 0U;
-        v->smp_dc_rev[didx] = 0xffffU;
-    }
-    uint16_t dw = v->smp_dc_rev_dw[didx];
-    if (dw < VL_SIZE) {
-        if (VL_DW_TBL(v)[dw].ptr == base)
-            VL_DW_TBL(v)[dw].tag0 = 0U;
-        v->smp_dc_rev_dw[didx] = 0xffffU;
-    }
+    vl_drop_rev(VL_DR_TBL(v), v->smp_dc_rev, didx, base);
+    vl_drop_rev(VL_DW_TBL(v), v->smp_dc_rev_dw, didx, base);
     smp_remove_dirty(v, didx);
 }
 
-__attribute__((noinline))
+COLD_FN
 void smp_evict_l1_to_pl2(struct vm64_ctx *v)
 {
     while (v->ndirty > 0U) {
@@ -452,7 +451,7 @@ void smp_evict_l1_to_pl2(struct vm64_ctx *v)
     }
 }
 
-static void pl2_store_dirty_solo(struct vm64_ctx *v, uint32_t old_ofs, uint8_t *line)
+static COLD_FN void pl2_store_dirty_solo(struct vm64_ctx *v, uint32_t old_ofs, uint8_t *line)
 {
     pl2_store(v, old_ofs, line, CACHE_TAG_DIRTY);
     if (v->vlm_locks) {
@@ -461,7 +460,17 @@ static void pl2_store_dirty_solo(struct vm64_ctx *v, uint32_t old_ofs, uint8_t *
     }
 }
 
-__attribute__((noinline))
+static COLD_FN void cache_evict_dirty(struct vm64_ctx *v, uint32_t old_ofs, uint8_t *line)
+{
+    if (v->vlm_l2_base)
+        l2_store_victim(v, old_ofs, line);
+    else if (v->pl2_tags)
+        pl2_store_dirty_solo(v, old_ofs, line);
+    else
+        writeback_line(v, old_ofs, line, 0);
+}
+
+COLD_FN
 void smp_wb_flush_all(struct vm64_ctx *v)
 {
     if (!v->vlm_locks) {
@@ -504,7 +513,26 @@ void smp_wb_flush_all(struct vm64_ctx *v)
 }
 
 
-__attribute__((noinline))
+static COLD_FN int smp_check_rfence(struct vm64_ctx *v, int rel_amo)
+{
+    uint32_t rg = v->vlm_locks->rfence_gen;
+    if (rg == v->ctrl->rfence_gen)
+        return 0;
+    tlb_flush(v);
+    if (v->vlm_locks->ifence_gen != v->ifence_gen) {
+        v->ifence_gen = v->vlm_locks->ifence_gen;
+        smp_wb_flush_all(v);
+        if (rel_amo)
+            smp_amo_release(v);
+        smp_inv_l1(v);
+        v->peer_inv_tail = v->vlm_locks->inv_head[v->hart_id ^ 1U];
+    }
+    v->ctrl->rfence_gen = rg;
+    v->vlm_locks->rfence_ack[v->hart_id] = rg;
+    return 1;
+}
+
+COLD_FN
 void smp_wb_service_req(struct vm64_ctx *v)
 {
     if (!v->vlm_locks) return;
@@ -558,7 +586,7 @@ void smp_wb_service_req(struct vm64_ctx *v)
     v->vlm_locks->wb_req[me] = 0U;
 }
 
-__attribute__((noinline))
+COLD_FN
 void smp_wb_flush_peer(struct vm64_ctx *v, uint32_t req_val)
 {
     if (!v->vlm_locks) return;
@@ -574,22 +602,11 @@ void smp_wb_flush_peer(struct vm64_ctx *v, uint32_t req_val)
     while (v->vlm_locks->wb_req[other] && v->vlm_locks->hart_active[other]) {
         if (v->vlm_locks->wb_req[me])
             smp_wb_service_req(v);
-        uint32_t rg = v->vlm_locks->rfence_gen;
-        if (rg != v->ctrl->rfence_gen) {
-            tlb_flush(v);
-            if (v->vlm_locks->ifence_gen != v->ifence_gen) {
-                v->ifence_gen = v->vlm_locks->ifence_gen;
-                smp_wb_flush_all(v);
-                smp_inv_l1(v);
-                v->peer_inv_tail = v->vlm_locks->inv_head[other];
-            }
-            v->ctrl->rfence_gen = rg;
-            v->vlm_locks->rfence_ack[me] = rg;
-        }
+        smp_check_rfence(v, 0);
     }
 }
 
-__attribute__((noinline))
+COLD_FN
 void smp_wb_wait_peer(struct vm64_ctx *v, uint32_t line_ofs)
 {
     pl2_flush_line(v, line_ofs);
@@ -598,6 +615,23 @@ void smp_wb_wait_peer(struct vm64_ctx *v, uint32_t line_ofs)
     uint32_t other = v->hart_id ^ 1U;
     while (smp_peer_has_m(v, line_ofs) && v->vlm_locks->hart_active[other])
         smp_wb_flush_peer(v, line_ofs | 2U);
+}
+
+static COLD_FN void smp_evict_dirty_batch(struct vm64_ctx *v)
+{
+    for (uint32_t k = 0; k < 64U && v->ndirty; k++)
+        smp_wb_evict_to_pl2(v, v->dirty_slots[v->ndirty - 1U]);
+}
+
+static COLD_FN uint8_t *smp_dc_prep_slot(struct vm64_ctx *v, uint32_t didx, uint32_t line_ofs)
+{
+    uint8_t *base = v->smp_dc_data + (didx << CACHE_LINE_SHIFT);
+    uint32_t ev_tag = v->smp_dc_tags[didx];
+    if ((ev_tag & 0xfeU) == v->dc_gen && !(ev_tag & SMP_DC_DIRTY) &&
+        (ev_tag & ~0xffU) != line_ofs)
+        pl2_store_clean_smp(v, ev_tag & ~0xffU, base);
+    vl_drop_rev(VL_DR_TBL(v), v->smp_dc_rev, didx, base);
+    return base;
 }
 
 void smp_sync_peer(struct vm64_ctx *v);
@@ -620,10 +654,8 @@ uint8_t *smp_claim_m_line(struct vm64_ctx *v, uint32_t line_ofs, int no_read)
     if (v->pl2_tags) {
         int pidx = pl2_find(v, line_ofs);
         if (pidx >= 0 && (v->pl2_tags[pidx] & CACHE_TAG_DIRTY)) {
-            if (v->ndirty >= SMP_WB_MAX) {
-                for (uint32_t k = 0; k < 64U && v->ndirty; k++)
-                    smp_wb_evict_to_pl2(v, v->dirty_slots[v->ndirty - 1U]);
-            }
+            if (v->ndirty >= SMP_WB_MAX)
+                smp_evict_dirty_batch(v);
             pidx = pl2_find(v, line_ofs);
             if (pidx >= 0 && (v->pl2_tags[pidx] & CACHE_TAG_DIRTY)) {
                 uint32_t didx = smp_dc_pick_victim(v, set);
@@ -633,17 +665,7 @@ uint8_t *smp_claim_m_line(struct vm64_ctx *v, uint32_t line_ofs, int no_read)
                     else
                         smp_wb_evict_to_pl2(v, didx);
                 }
-                uint8_t *base = v->smp_dc_data + (didx << CACHE_LINE_SHIFT);
-                uint32_t ev_tag = v->smp_dc_tags[didx];
-                if ((ev_tag & 0xfeU) == v->dc_gen && !(ev_tag & SMP_DC_DIRTY) &&
-                    (ev_tag & ~0xffU) != line_ofs)
-                    pl2_store_clean_smp(v, ev_tag & ~0xffU, base);
-                uint16_t old_r = v->smp_dc_rev[didx];
-                if (old_r < VL_SIZE) {
-                    if (VL_DR_TBL(v)[old_r].ptr == base)
-                        VL_DR_TBL(v)[old_r].tag0 = 0U;
-                    v->smp_dc_rev[didx] = 0xffffU;
-                }
+                uint8_t *base = smp_dc_prep_slot(v, didx, line_ofs);
                 pl2_take(v, (uint32_t)pidx, no_read ? NULL : base);
                 v->l2_hits++;
                 v->smp_dc_tags[didx] = want_m;
@@ -654,12 +676,10 @@ uint8_t *smp_claim_m_line(struct vm64_ctx *v, uint32_t line_ofs, int no_read)
         }
     }
     if (v->ndirty >= SMP_WB_MAX) {
-        if (v->pl2_tags) {
-            for (uint32_t k = 0; k < 64U && v->ndirty; k++)
-                smp_wb_evict_to_pl2(v, v->dirty_slots[v->ndirty - 1U]);
-        } else {
+        if (v->pl2_tags)
+            smp_evict_dirty_batch(v);
+        else
             smp_wb_flush_all(v);
-        }
     }
     uint32_t want_s = line_ofs | v->dc_gen;
     if (v->smp_dc_tags[s0] != want_s && v->smp_dc_tags[s0 + 1U] != want_s) {
@@ -703,17 +723,7 @@ uint8_t *smp_claim_m_line(struct vm64_ctx *v, uint32_t line_ofs, int no_read)
         if (v->smp_dc_tags[didx] & SMP_DC_DIRTY)
             smp_wb_evict_to_pl2(v, didx);
     }
-    uint8_t *base = v->smp_dc_data + (didx << CACHE_LINE_SHIFT);
-    uint32_t ev_tag = v->smp_dc_tags[didx];
-    if ((ev_tag & 0xfeU) == v->dc_gen && !(ev_tag & SMP_DC_DIRTY) &&
-        (ev_tag & ~0xffU) != line_ofs)
-        pl2_store_clean_smp(v, ev_tag & ~0xffU, base);
-    uint16_t old_r = v->smp_dc_rev[didx];
-    if (old_r < VL_SIZE) {
-        if (VL_DR_TBL(v)[old_r].ptr == base)
-            VL_DR_TBL(v)[old_r].tag0 = 0U;
-        v->smp_dc_rev[didx] = 0xffffU;
-    }
+    uint8_t *base = smp_dc_prep_slot(v, didx, line_ofs);
     int pl2_ok = already_clean || (!no_read && pl2_lookup_smp(v, line_ofs, base));
     pl2_inv(v, line_ofs);
 #ifndef HOST_SIM
@@ -730,7 +740,7 @@ uint8_t *smp_claim_m_line(struct vm64_ctx *v, uint32_t line_ofs, int no_read)
     return base;
 }
 
-__attribute__((noinline))
+COLD_FN
 void smp_sync_peer(struct vm64_ctx *v)
 {
     if (!v->vlm_locks) {
@@ -738,18 +748,7 @@ void smp_sync_peer(struct vm64_ctx *v)
         return;
     }
     uint32_t other = v->hart_id ^ 1U;
-    uint32_t rg = v->vlm_locks->rfence_gen;
-    if (rg != v->ctrl->rfence_gen) {
-        tlb_flush(v);
-        if (v->vlm_locks->ifence_gen != v->ifence_gen) {
-            v->ifence_gen = v->vlm_locks->ifence_gen;
-            smp_wb_flush_all(v);
-            smp_inv_l1(v);
-            v->peer_inv_tail = v->vlm_locks->inv_head[other];
-        }
-        v->ctrl->rfence_gen = rg;
-        v->vlm_locks->rfence_ack[v->hart_id] = rg;
-    }
+    smp_check_rfence(v, 0);
     uint32_t head = v->vlm_locks->inv_head[other];
     uint32_t orig_tail = v->peer_inv_tail;
     if (head == orig_tail)
@@ -768,12 +767,8 @@ void smp_sync_peer(struct vm64_ctx *v)
             uint32_t didx = s0 + w;
             if (v->smp_dc_tags[didx] == match) {
                 v->smp_dc_tags[didx] = 0U;
-                uint16_t r = v->smp_dc_rev[didx];
-                if (r < VL_SIZE) {
-                    if (VL_DR_TBL(v)[r].ptr == v->smp_dc_data + (didx << CACHE_LINE_SHIFT))
-                        VL_DR_TBL(v)[r].tag0 = 0U;
-                    v->smp_dc_rev[didx] = 0xffffU;
-                }
+                vl_drop_rev(VL_DR_TBL(v), v->smp_dc_rev, didx,
+                    v->smp_dc_data + (didx << CACHE_LINE_SHIFT));
             }
         }
         smp_inv_i_line(v, line_ofs);
@@ -799,48 +794,13 @@ uint8_t *cache_miss(struct vm64_ctx *v, uint32_t ofs, uint32_t set, uint32_t tag
     uint32_t slot = (set << 1) | way;
     uint32_t cur = v->tags[slot];
     uint8_t *line = v->cdata + (slot << CACHE_LINE_SHIFT);
-    uint16_t r;
 
     v->misses++;
-    if (line == v->l0_pc_ptr) {
-        v->l0_pc_base = L0_INVALID_BASE;
-        v->l0_pc_ptr = NULL;
-    }
-    r = v->rev_pc[slot];
-    if (r < VL_SIZE) {
-        if (VL_PC_TBL(v)[r].ptr == line) VL_PC_TBL(v)[r].tag0 = 0U;
-        v->rev_pc[slot] = 0xffffU;
-    }
-    r = v->rev_dr[slot];
-    if (r < VL_SIZE) {
-        if (VL_DR_TBL(v)[r].ptr == line) VL_DR_TBL(v)[r].tag0 = 0U;
-        v->rev_dr[slot] = 0xffffU;
-    }
-    r = v->rev_dw[slot];
-    if (r < VL_SIZE) {
-        if (VL_DW_TBL(v)[r].ptr == line) VL_DW_TBL(v)[r].tag0 = 0U;
-        v->rev_dw[slot] = 0xffffU;
-    }
+    cache_inv_slot_vl(v, slot, line);
     if (cur & CACHE_TAG_VALID) {
         uint32_t old_ofs = (cur & CACHE_TAG_MASK) << CACHE_LINE_SHIFT;
         if (!v->smp_mode && (cur & CACHE_TAG_DIRTY)) {
-            if (v->vlm_l2_base) {
-                l2_store_victim(v, old_ofs, line);
-            } else if (v->pl2_tags) {
-                pl2_store_dirty_solo(v, old_ofs, line);
-            } else {
-                v->wbs++;
-#ifndef HOST_SIM
-                mvpu_simd_copy256(v->ram_iova + old_ofs, (uint32_t)(uintptr_t)line);
-#else
-                mvpu_simd_copy256(v->ram + old_ofs, line);
-#endif
-                pl2_store_clean(v, old_ofs, line);
-                if (v->smp_guest && v->vlm_locks) {
-                    v->vlm_locks->inv_ring[v->hart_id][v->my_inv_head & MVPU64_INV_RING_MASK] = old_ofs;
-                    v->my_inv_head++;
-                }
-            }
+            cache_evict_dirty(v, old_ofs, line);
         } else if (!v->smp_mode && v->vlm_l2_base) {
             l2_store_clean(v, old_ofs, line);
         } else if (v->pl2_tags) {
@@ -852,26 +812,18 @@ uint8_t *cache_miss(struct vm64_ctx *v, uint32_t ofs, uint32_t set, uint32_t tag
     int l2_st = 0;
     if (!v->smp_mode && v->vlm_l2_base) {
         l2_st = l2_fetch_line(v, new_ofs, line);
+    } else if (v->smp_mode) {
+        int hit = smp_dc_find(v, new_ofs);
+        int was_dirty = (hit >= 0 && (v->smp_dc_tags[hit] & SMP_DC_DIRTY));
+        if (was_dirty)
+            smp_wb_flush_one(v, (uint32_t)hit);
+        smp_wb_wait_peer(v, new_ofs);
+        if (v->pl2_tags && !was_dirty)
+            l2_st = pl2_lookup_smp(v, new_ofs, line);
     } else if (v->pl2_tags) {
-        if (!v->smp_mode) {
-            l2_st = pl2_lookup_solo(v, new_ofs, line);
-        } else {
-            int hit = smp_dc_find(v, new_ofs);
-            int was_dirty = (hit >= 0 && (v->smp_dc_tags[hit] & SMP_DC_DIRTY));
-            if (was_dirty)
-                smp_wb_flush_one(v, (uint32_t)hit);
-            smp_wb_wait_peer(v, new_ofs);
-            if (!was_dirty)
-                l2_st = pl2_lookup_smp(v, new_ofs, line);
-        }
+        l2_st = pl2_lookup_solo(v, new_ofs, line);
     }
     if (!l2_st) {
-        if (v->smp_mode && !v->pl2_tags) {
-            int hit = smp_dc_find(v, new_ofs);
-            if (hit >= 0 && (v->smp_dc_tags[hit] & SMP_DC_DIRTY))
-                smp_wb_flush_one(v, (uint32_t)hit);
-            smp_wb_wait_peer(v, new_ofs);
-        }
 #ifndef HOST_SIM
         mvpu_simd_copy256((uint32_t)(uintptr_t)line, v->ram_iova + new_ofs);
 #else
@@ -889,42 +841,20 @@ uint8_t *cache_miss(struct vm64_ctx *v, uint32_t ofs, uint32_t set, uint32_t tag
     return line;
 }
 
-
+COLD_FN
 void cache_flush_all(struct vm64_ctx *v)
 {
-    if (v->smp_mode) {
-        for (uint32_t slot = 0; slot < CACHE_NUM_SETS * 2U; slot++)
-            v->tags[slot] = 0U;
-        return;
-    }
     for (uint32_t slot = 0; slot < CACHE_NUM_SETS * 2U; slot++) {
         uint32_t cur = v->tags[slot];
-        if ((cur & (CACHE_TAG_VALID | CACHE_TAG_DIRTY)) == (CACHE_TAG_VALID | CACHE_TAG_DIRTY)) {
+        if (!v->smp_mode && (cur & (CACHE_TAG_VALID | CACHE_TAG_DIRTY)) == (CACHE_TAG_VALID | CACHE_TAG_DIRTY)) {
             uint32_t old_ofs = (cur & CACHE_TAG_MASK) << CACHE_LINE_SHIFT;
-            uint8_t *line = v->cdata + (slot << CACHE_LINE_SHIFT);
-            if (v->vlm_l2_base) {
-                l2_store_victim(v, old_ofs, line);
-            } else if (v->pl2_tags) {
-                pl2_store_dirty_solo(v, old_ofs, line);
-            } else {
-                v->wbs++;
-#ifndef HOST_SIM
-                mvpu_simd_copy256(v->ram_iova + old_ofs, (uint32_t)(uintptr_t)line);
-#else
-                mvpu_simd_copy256(v->ram + old_ofs, line);
-#endif
-                pl2_store_clean(v, old_ofs, line);
-                if (v->smp_guest && v->vlm_locks) {
-                    v->vlm_locks->inv_ring[v->hart_id][v->my_inv_head & MVPU64_INV_RING_MASK] = old_ofs;
-                    v->my_inv_head++;
-                }
-            }
+            cache_evict_dirty(v, old_ofs, v->cdata + (slot << CACHE_LINE_SHIFT));
         }
         v->tags[slot] = 0U;
     }
 }
 
-
+COLD_FN
 uint8_t *cache_alloc_line(struct vm64_ctx *v, uint32_t ofs)
 {
     uint32_t set = (ofs >> CACHE_LINE_SHIFT) & v->cache_set_mask;
@@ -949,56 +879,15 @@ uint8_t *cache_alloc_line(struct vm64_ctx *v, uint32_t ofs)
         slot = s0 | way;
         uint32_t cur = v->tags[slot];
         uint8_t *line = v->cdata + (slot << CACHE_LINE_SHIFT);
-        uint16_t r;
         v->misses++;
-        if (line == v->l0_pc_ptr) {
-            v->l0_pc_base = L0_INVALID_BASE;
-            v->l0_pc_ptr = NULL;
-        }
-        r = v->rev_pc[slot];
-        if (r < VL_SIZE) {
-            if (VL_PC_TBL(v)[r].ptr == line) VL_PC_TBL(v)[r].tag0 = 0U;
-            v->rev_pc[slot] = 0xffffU;
-        }
-        r = v->rev_dr[slot];
-        if (r < VL_SIZE) {
-            if (VL_DR_TBL(v)[r].ptr == line) VL_DR_TBL(v)[r].tag0 = 0U;
-            v->rev_dr[slot] = 0xffffU;
-        }
-        r = v->rev_dw[slot];
-        if (r < VL_SIZE) {
-            if (VL_DW_TBL(v)[r].ptr == line) VL_DW_TBL(v)[r].tag0 = 0U;
-            v->rev_dw[slot] = 0xffffU;
-        }
-        if ((cur & (CACHE_TAG_VALID | CACHE_TAG_DIRTY)) == (CACHE_TAG_VALID | CACHE_TAG_DIRTY)) {
-            uint32_t old_ofs = (cur & CACHE_TAG_MASK) << CACHE_LINE_SHIFT;
-            if (v->vlm_l2_base) {
-                l2_store_victim(v, old_ofs, line);
-            } else if (v->pl2_tags) {
-                pl2_store_dirty_solo(v, old_ofs, line);
-            } else {
-                v->wbs++;
-#ifndef HOST_SIM
-                mvpu_simd_copy256(v->ram_iova + old_ofs, (uint32_t)(uintptr_t)line);
-#else
-                mvpu_simd_copy256(v->ram + old_ofs, line);
-#endif
-                pl2_store_clean(v, old_ofs, line);
-                if (v->smp_guest && v->vlm_locks) {
-                    v->vlm_locks->inv_ring[v->hart_id][v->my_inv_head & MVPU64_INV_RING_MASK] = old_ofs;
-                    v->my_inv_head++;
-                }
-            }
-        }
+        cache_inv_slot_vl(v, slot, line);
+        if ((cur & (CACHE_TAG_VALID | CACHE_TAG_DIRTY)) == (CACHE_TAG_VALID | CACHE_TAG_DIRTY))
+            cache_evict_dirty(v, (cur & CACHE_TAG_MASK) << CACHE_LINE_SHIFT, line);
         v->tags[slot] = want | CACHE_TAG_DIRTY;
         v->lru[set] = (uint8_t)(way ^ 1U);
     }
-    if (v->vlm_l2_base) {
-        uint32_t l2_idx = (ofs >> CACHE_LINE_SHIFT) & L2_MASK;
-        uint32_t l2_tag = ofs >> L2_TAG_SHIFT;
-        if ((v->l2_tags[l2_idx] & (CACHE_TAG_VALID | CACHE_TAG_MASK)) == (CACHE_TAG_VALID | l2_tag))
-            v->l2_tags[l2_idx] = 0U;
-    }
+    if (v->vlm_l2_base)
+        l2_inv(v, ofs);
     pl2_drop(v, ofs, 1);
     return v->cdata + (slot << CACHE_LINE_SHIFT);
 }
@@ -1023,18 +912,7 @@ int smp_wfi_wait(struct vm64_ctx *v)
         v->vlm_locks->stop_req != sid) {
         if (v->vlm_locks->wb_req[me])
             smp_wb_service_req(v);
-        uint32_t rg = v->vlm_locks->rfence_gen;
-        if (rg != v->ctrl->rfence_gen) {
-            tlb_flush(v);
-            if (v->vlm_locks->ifence_gen != v->ifence_gen) {
-                v->ifence_gen = v->vlm_locks->ifence_gen;
-                smp_wb_flush_all(v);
-                smp_inv_l1(v);
-                v->peer_inv_tail = v->vlm_locks->inv_head[other];
-            }
-            v->ctrl->rfence_gen = rg;
-            v->vlm_locks->rfence_ack[me] = rg;
-        }
+        smp_check_rfence(v, 0);
         if (v->vlm_locks->ipi_pending[me] || (c->sip & c->sie)) {
             v->vlm_locks->hart_active[me] = 1U;
 #ifndef HOST_SIM
@@ -1061,7 +939,6 @@ int smp_wfi_wait(struct vm64_ctx *v)
 }
 
 COLD_FN
-
 int smp_periodic_sync(struct vm64_ctx *v, uint32_t rem)
 {
     if (v->vlm_locks && v->vlm_locks->wb_req[v->hart_id])
@@ -1069,18 +946,7 @@ int smp_periodic_sync(struct vm64_ctx *v, uint32_t rem)
     smp_pub_flush(v);
     smp_amo_yield(v);
     if ((rem & 4095U) == 0U) {
-        uint32_t rg = v->vlm_locks->rfence_gen;
-        if (rg != v->ctrl->rfence_gen) {
-            tlb_flush(v);
-            if (v->vlm_locks->ifence_gen != v->ifence_gen) {
-                v->ifence_gen = v->vlm_locks->ifence_gen;
-                smp_wb_flush_all(v);
-                smp_amo_release(v);
-                smp_inv_l1(v);
-                v->peer_inv_tail = v->vlm_locks->inv_head[v->hart_id ^ 1U];
-            }
-            v->ctrl->rfence_gen = rg;
-            v->vlm_locks->rfence_ack[v->hart_id] = rg;
+        if (smp_check_rfence(v, 1)) {
             smp_sync_peer(v);
             return 1;
         }
@@ -1133,6 +999,7 @@ COLD_FN int smp_peer_updated(struct vm64_ctx *v, uint32_t ofs, uint32_t tail, ui
     return 0;
 }
 
+COLD_FN
 int pl2_lookup_smp(struct vm64_ctx *v, uint32_t line_ofs, uint8_t *dst)
 {
     if (!v->pl2_tags || !v->vlm_locks)
@@ -1161,6 +1028,7 @@ int pl2_lookup_smp(struct vm64_ctx *v, uint32_t line_ofs, uint8_t *dst)
     return 0;
 }
 
+COLD_FN
 void pl2_store_clean_smp(struct vm64_ctx *v, uint32_t line_ofs, uint8_t *src)
 {
     if (!v->pl2_tags || !v->vlm_locks)
@@ -1230,11 +1098,13 @@ void l2_store_clean(struct vm64_ctx *v, uint32_t old_ofs, uint8_t *line)
     v->l2_tags[idx] = (old_ofs >> L2_TAG_SHIFT) | CACHE_TAG_VALID;
 }
 
+COLD_FN
 void pl2_store_clean(struct vm64_ctx *v, uint32_t line_ofs, uint8_t *src)
 {
     pl2_store(v, line_ofs, src, 0U);
 }
 
+COLD_FN
 int pl2_lookup_solo(struct vm64_ctx *v, uint32_t line_ofs, uint8_t *dst)
 {
     if (!v->pl2_tags)

@@ -290,6 +290,15 @@ static COLD_FN uint64_t amo_compute(uint32_t amo, uint32_t size, uint64_t old, u
     }
 }
 
+_Static_assert(offsetof(struct mvpu_rv64_cpu, stimecmp) ==
+    offsetof(struct mvpu_rv64_cpu, sstatus) + 80U, "cpu csr layout");
+_Static_assert(offsetof(struct mvpu_rv64_cpu, satp) ==
+    offsetof(struct mvpu_rv64_cpu, sstatus) + 72U, "cpu satp layout");
+_Static_assert(offsetof(struct mvpu_rv64_cpu, sip) ==
+    offsetof(struct mvpu_rv64_cpu, sstatus) + 16U, "cpu sip layout");
+_Static_assert(offsetof(struct mvpu_rv64_cpu, sscratch) ==
+    offsetof(struct mvpu_rv64_cpu, sstatus) + 40U, "cpu sscratch layout");
+
 COLD_FN
 int exec_amo(struct vm64_ctx *v, uint32_t ir)
 {
@@ -302,6 +311,9 @@ int exec_amo(struct vm64_ctx *v, uint32_t ir)
     uint64_t va = x[rs1];
     uint32_t sz = (f3 == 2U) ? 4U : 8U;
     uint32_t amo = ir >> 27;
+    uint64_t old = 0ULL;
+    int err;
+
     if (!(0x1111111fU & (1U << amo))) {
         raise_s_trap(v, 2ULL, ir);
         return 1;
@@ -311,8 +323,8 @@ int exec_amo(struct vm64_ctx *v, uint32_t ir)
         if (v->vlm_locks->wb_req[v->hart_id])
             smp_wb_service_req(v);
         uint64_t pa;
-        int err = sv39_translate(v, va, amo == 2U ? 1 : 2, &pa);
-        if (err) { raise_s_trap(v, (uint64_t)err, va); return 1; }
+        err = sv39_translate(v, va, amo == 2U ? 1 : 2, &pa);
+        if (err) goto trap;
         if (pa >= MVPU64_RAM_BASE && pa - MVPU64_RAM_BASE <= (uint64_t)v->ram_size - sz) {
             uint32_t ofs = (uint32_t)(pa - MVPU64_RAM_BASE);
             uint32_t line_ofs = ofs & ~CACHE_LINE_MASK;
@@ -323,11 +335,8 @@ int exec_amo(struct vm64_ctx *v, uint32_t ir)
             }
             int hit = smp_dc_find(v, line_ofs);
             int in_m = hit >= 0 && (v->smp_dc_tags[hit] & SMP_DC_DIRTY);
-            if (amo == 3U && (in_m || c->lr_valid != 2U || c->lr_addr != pa)) {
-                c->lr_valid = 0U;
-                if (rd) x[rd] = 1ULL;
-                return 0;
-            }
+            if (amo == 3U && (in_m || c->lr_valid != 2U || c->lr_addr != pa))
+                goto sc_fail;
             if (amo == 2U && in_m) {
                 smp_wb_flush_one(v, (uint32_t)hit);
                 in_m = 0;
@@ -351,14 +360,11 @@ int exec_amo(struct vm64_ctx *v, uint32_t ir)
                     v->lr_inv_head = head;
                 } else if (head - v->lr_inv_head > MVPU64_INV_RING_SIZE ||
                     smp_peer_updated(v, line_ofs, v->lr_inv_head, head)) {
-                    c->lr_valid = 0U;
                     smp_amo_release(v);
-                    if (rd) x[rd] = 1ULL;
-                    return 0;
+                    goto sc_fail;
                 }
             }
 
-            uint64_t old = 0ULL;
             uint64_t value = x[rs2];
             if (amo != 3U) {
                 old = wptr[0];
@@ -387,39 +393,44 @@ int exec_amo(struct vm64_ctx *v, uint32_t ir)
             } else if (amo == 3U) {
                 c->lr_valid = 0U;
             }
-            if (rd)
-                x[rd] = sz == 4U ? (uint64_t)(int64_t)(int32_t)old : old;
-            return 0;
+            goto done;
         }
     }
 
     if (amo == 3U) {
-        uint64_t result = 1ULL;
-        if (c->lr_valid && c->lr_addr == va) {
-            int err = vmem_write(v, va, sz, x[rs2]);
-            if (err) { raise_s_trap(v, (uint64_t)err, va); return 1; }
-            result = 0ULL;
-        }
+        if (!c->lr_valid || c->lr_addr != va)
+            goto sc_fail;
+        err = vmem_write(v, va, sz, x[rs2]);
+        if (err) goto trap;
         c->lr_valid = 0U;
-        if (rd) x[rd] = result;
-        return 0;
+        goto done;
     }
 
-    uint64_t old;
-    int err = vmem_read(v, va, sz, &old);
-    if (err) { raise_s_trap(v, (uint64_t)err, va); return 1; }
+    err = vmem_read(v, va, sz, &old);
+    if (err) goto trap;
     if (amo == 2U) {
         c->lr_addr = va;
         c->lr_valid = 1U;
     } else {
-        uint64_t value = amo_compute(amo, sz, old, x[rs2]);
-        err = vmem_write(v, va, sz, value);
-        if (err) { raise_s_trap(v, (uint64_t)err, va); return 1; }
+        err = vmem_write(v, va, sz, amo_compute(amo, sz, old, x[rs2]));
+        if (err) goto trap;
     }
+done:
     if (rd)
         x[rd] = sz == 4U ? (uint64_t)(int64_t)(int32_t)old : old;
     return 0;
+sc_fail:
+    c->lr_valid = 0U;
+    if (rd) x[rd] = 1ULL;
+    return 0;
+trap:
+    raise_s_trap(v, (uint64_t)err, va);
+    return 1;
 }
+
+static const uint8_t s_csr_lo[11] = {
+    0x00, 0x04, 0x44, 0x05, 0x06, 0x40, 0x41, 0x42, 0x43, 0x80, 0x4d
+};
 
 COLD_FN
 int exec_system(struct vm64_ctx *v, uint32_t ir, uint64_t next_pc, uint64_t cur_cycle)
@@ -447,7 +458,7 @@ int exec_system(struct vm64_ctx *v, uint32_t ir, uint64_t next_pc, uint64_t cur_
             return 1;
         }
         if (csr == 0x102U) {
-            if (c->priv < 1U) { raise_s_trap(v, 2ULL, ir); return 1; }
+            if (c->priv < 1U) goto ill;
             uint32_t status = (uint32_t)c->sstatus;
             uint32_t spp = (status >> 8) & 1U;
             c->sstatus = (c->sstatus & ~0x122ULL) | ((status >> 4) & 2U) | 0x20U;
@@ -473,35 +484,29 @@ int exec_system(struct vm64_ctx *v, uint32_t ir, uint64_t next_pc, uint64_t cur_
             tlb_flush(v);
             return 0;
         }
+ill:
         raise_s_trap(v, 2ULL, ir);
         return 1;
     }
 
     uint64_t *reg = NULL;
     uint64_t old = 0ULL;
-    switch (csr) {
-    case 0x001U: old = c->fcsr & 0x1fU; break;
-    case 0x002U: old = (c->fcsr >> 5) & 7U; break;
-    case 0x003U: old = c->fcsr & 0xffU; break;
-    case 0x100U: reg = &c->sstatus; break;
-    case 0x104U: reg = &c->sie; break;
-    case 0x105U: reg = &c->stvec; break;
-    case 0x106U: reg = &c->scounteren; break;
-    case 0x140U: reg = &c->sscratch; break;
-    case 0x141U: reg = &c->sepc; break;
-    case 0x142U: reg = &c->scause; break;
-    case 0x143U: reg = &c->stval; break;
-    case 0x144U: reg = &c->sip; break;
-    case 0x14dU: reg = &c->stimecmp; break;
-    case 0x180U: reg = &c->satp; break;
-    case 0xc00U:
-    case 0xc02U: old = cur_cycle; break;
-    case 0xc01U: old = c->timer; break;
-    case 0xcc0U: old = v->ctrl->bench_wall_us; break;
-    default: break;
-    }
-    if (reg)
-        old = *reg;
+    if ((csr >> 8) == 1U) {
+        uint8_t lo = (uint8_t)csr;
+        for (uint32_t i = 0; i < 11U; i++) {
+            if (s_csr_lo[i] == lo) {
+                reg = &c->sstatus + i;
+                old = *reg;
+                break;
+            }
+        }
+    } else if (csr == 0x001U) old = c->fcsr & 0x1fU;
+    else if (csr == 0x002U) old = (c->fcsr >> 5) & 7U;
+    else if (csr == 0x003U) old = c->fcsr & 0xffU;
+    else if (csr == 0xc00U || csr == 0xc02U) old = cur_cycle;
+    else if (csr == 0xc01U) old = c->timer;
+    else if (csr == 0xcc0U) old = v->ctrl->bench_wall_us;
+
     uint64_t src = (f3 & 4U) ? (uint64_t)rs1 : x[rs1];
     if (rd)
         x[rd] = old;
@@ -512,41 +517,36 @@ int exec_system(struct vm64_ctx *v, uint32_t ir, uint64_t next_pc, uint64_t cur_
     if (op2 == 1U) nv = src;
     else if (op2 == 2U) nv = old | src;
     else if (op2 == 3U) nv = old & ~src;
-    switch (csr) {
-    case 0x001U: c->fcsr = (c->fcsr & ~0x1fU) | ((uint32_t)nv & 0x1fU); break;
-    case 0x002U: c->fcsr = (c->fcsr & ~0xe0U) | (((uint32_t)nv & 7U) << 5); break;
-    case 0x003U: c->fcsr = (uint32_t)nv & 0xffU; break;
-    case 0x100U: {
+    if (csr == 0x001U) c->fcsr = (c->fcsr & ~0x1fU) | ((uint32_t)nv & 0x1fU);
+    else if (csr == 0x002U) c->fcsr = (c->fcsr & ~0xe0U) | (((uint32_t)nv & 7U) << 5);
+    else if (csr == 0x003U) c->fcsr = (uint32_t)nv & 0xffU;
+    else if (csr == 0x100U) {
         uint64_t prev_s = c->sstatus;
         c->sstatus = (nv & 0x000de762ULL) | (2ULL << 32) | (3ULL << 13);
         if ((prev_s ^ c->sstatus) & 0xc0000ULL) {
             vl_bump_data_pc(v, 1);
             l0_clear_all(v);
         }
-        if ((c->sip & c->sie) && (c->sstatus & 2ULL)) {
-            c->pc = next_pc;
-            return 2;
-        }
-        break;
-    }
-    case 0x104U:
+        goto chk_irq;
+    } else if (csr == 0x104U) {
         c->sie = nv & 0x222ULL;
+chk_irq:
         if ((c->sip & c->sie) && (c->sstatus & 2ULL)) {
             c->pc = next_pc;
             return 2;
         }
-        break;
-    case 0x144U: c->sip = (c->sip & ~2ULL) | (nv & 2ULL); break;
-    case 0x14dU: c->stimecmp = nv; c->sip &= ~(1ULL << 5); break;
-    case 0x180U:
+    } else if (csr == 0x144U) {
+        c->sip = (c->sip & ~2ULL) | (nv & 2ULL);
+    } else if (csr == 0x14dU) {
+        c->stimecmp = nv;
+        c->sip &= ~(1ULL << 5);
+    } else if (csr == 0x180U) {
         if ((nv >> 60) == 0ULL || (nv >> 60) == 8ULL) {
             c->satp = nv;
             tlb_flush(v);
         }
-        break;
-    default:
-        if (reg) *reg = nv;
-        break;
+    } else if (reg) {
+        *reg = nv;
     }
     return 0;
 }
