@@ -251,21 +251,33 @@ void l2_wb_ofs_range(struct vm64_ctx *v, uint32_t rel, uint32_t len)
     uint32_t base = rel & ~CACHE_LINE_MASK;
     uint32_t end = (rel + len + CACHE_LINE_MASK) & ~CACHE_LINE_MASK;
     for (uint32_t ofs = base; ofs < end; ofs += CACHE_LINE_SIZE) {
-        int idx = l2_find(v, ofs);
-        if (idx >= 0) {
-            uint32_t cur = v->l2_tags[idx];
-            if (cur & CACHE_TAG_DIRTY)
-                l2_wb_idx(v, (uint32_t)idx, cur);
+        if (v->vlm_l2_base) {
+            int idx = l2_find(v, ofs);
+            if (idx >= 0) {
+                uint32_t cur = v->l2_tags[idx];
+                if (cur & CACHE_TAG_DIRTY)
+                    l2_wb_idx(v, (uint32_t)idx, cur);
+            }
+        } else if (v->pl2_tags) {
+            pl2_flush_line(v, ofs);
         }
     }
 }
 
+static COLD_FN int pl2_find_in(uint32_t *tags, uint32_t ofs);
+
 COLD_FN
 const uint8_t *l2_or_ram(struct vm64_ctx *v, uint32_t ofs)
 {
-    int idx = l2_find(v, ofs);
-    if (idx >= 0)
-        return v->l2_data + ((uint32_t)idx << CACHE_LINE_SHIFT) + (ofs & CACHE_LINE_MASK);
+    if (v->vlm_l2_base) {
+        int idx = l2_find(v, ofs);
+        if (idx >= 0)
+            return v->l2_data + ((uint32_t)idx << CACHE_LINE_SHIFT) + (ofs & CACHE_LINE_MASK);
+    } else if (v->pl2_tags) {
+        int idx = pl2_find_in(v->pl2_tags, ofs);
+        if (idx >= 0)
+            return v->pl2_data + ((uint32_t)idx << CACHE_LINE_SHIFT) + (ofs & CACHE_LINE_MASK);
+    }
     return v->ram + ofs;
 }
 
@@ -389,7 +401,8 @@ static COLD_FN void pl2_inv_tags(uint32_t *tags, uint32_t line_ofs)
         tags[idx] &= 1U;
 }
 
-static COLD_FN void pl2_drop(struct vm64_ctx *v, uint32_t line_ofs, int discard_dirty)
+COLD_FN
+void pl2_drop(struct vm64_ctx *v, uint32_t line_ofs, int discard_dirty)
 {
     int idx = pl2_find(v, line_ofs);
     if (idx >= 0 && (discard_dirty || !(v->pl2_tags[idx] & CACHE_TAG_DIRTY))) {

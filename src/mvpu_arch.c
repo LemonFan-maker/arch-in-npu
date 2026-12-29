@@ -599,7 +599,7 @@ int main(int argc, char **argv)
             int park1 = hart_is_parked(1U, ctrls[1], smp, smp->timer_us);
             int p0 = park0 && !(ctrls[0]->vlm_l2_flags & 128U);
             int p1 = park1 && !(ctrls[1]->vlm_l2_flags & 128U);
-            if (p0 && p1 && !(smp->uart.ier & 2U) && !max_slices)
+            if (park0 && park1 && !(smp->uart.ier & 2U) && !max_slices)
                 goto wait_wfi;
             int cold_solo = (use_jit && (slices < 12U || prev_jit_compiled >= 8));
             uint32_t solo_budget = cold_solo ? 400000U :
@@ -865,7 +865,9 @@ int main(int argc, char **argv)
         if (smp_mode && (do_blk || do_net || do_mdla || do_stop)) {
             int any_dirty = 0;
             for (uint32_t h = 0; h < num_harts; h++) {
-                if (ctrls[h]->vlm_l2_flags & 128U)
+                uint32_t fl = ctrls[h]->vlm_l2_flags;
+                ctrls[h]->vlm_l2_flags = fl & ~1024U;
+                if ((fl & 128U) && (do_mdla || do_stop || !(fl & 1024U)))
                     any_dirty = 1;
             }
             if (any_dirty) {

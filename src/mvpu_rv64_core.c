@@ -195,6 +195,19 @@ static COLD_FN int l2_wb_virtq(struct vm64_ctx *v, uint32_t ready, uint32_t qnum
     return 1;
 }
 
+static COLD_FN int l2_wb_virtq_exit(struct vm64_ctx *v)
+{
+    int ok = (v->exit_code == MVPU64_EXIT_VIRTIO_BLK) ?
+        l2_wb_virtq(v, v->vblk->queue_ready, v->vblk->queue_num,
+            &v->vblk->queue_desc_lo, 0) :
+        l2_wb_virtq(v, v->vnet->q[1].ready, v->vnet->q[1].num,
+            &v->vnet->q[1].desc_lo, 0);
+    if (ok && v->vnet->q[0].ready)
+        ok = l2_wb_virtq(v, v->vnet->q[0].ready, v->vnet->q[0].num,
+            &v->vnet->q[0].desc_lo, 1);
+    return ok;
+}
+
 #if !defined(HOST_SIM) || defined(HOST_JIT_SIM)
 static COLD_FN void jit_sample_hot(struct vm64_ctx *v, uint32_t val)
 {
@@ -1392,7 +1405,7 @@ void mvpu_vm_main(uint32_t ctrl_iova)
         }
         goto ret_zero;
     }
-    ctrl->vlm_l2_flags &= ~32U;
+    ctrl->vlm_l2_flags &= ~(32U | 1024U);
     uint32_t solo_fast = (v.smp_guest && (ctrl->vlm_l2_flags & 8U)) ? 1U : 0U;
     if (v.smp_guest && (ctrl->vlm_l2_flags & 16U)) {
         v.wbs = 0U;
@@ -1448,7 +1461,7 @@ void mvpu_vm_main(uint32_t ctrl_iova)
         for (uint32_t i = 0; i < dn; i++) {
             for (uint32_t ofs = ctrl->dma_inv_base[i]; ofs < ctrl->dma_inv_end[i]; ofs += CACHE_LINE_SIZE) {
                 if (v.vlm_l2_base) l2_inv(&v, ofs);
-                else pl2_inv(&v, ofs);
+                else pl2_drop(&v, ofs, 1);
             }
         }
         ctrl->dma_inv_n = 0U;
@@ -1729,7 +1742,14 @@ void mvpu_vm_main(uint32_t ctrl_iova)
     if (v.use_cache)
         cache_flush_all(&v);
     if (solo_fast && v.vlm_locks) {
-        if (need_dram) {
+        int solo_wb = 0;
+        if ((v.exit_code == MVPU64_EXIT_VIRTIO_BLK ||
+            v.exit_code == MVPU64_EXIT_VIRTIO_NET) && l2_wb_virtq_exit(&v)) {
+            ctrl->vlm_l2_flags |= 1024U;
+            solo_wb = 1;
+        }
+        int solo_full = !solo_wb && (need_dram && v.exit_code != MVPU64_EXIT_WFI);
+        if (solo_full) {
             smp_wb_flush_all(&v);
             v.vlm_locks->npl2_dirty[hid] = 0U;
             ctrl->vlm_l2_flags &= ~128U;
@@ -1758,15 +1778,7 @@ void mvpu_vm_main(uint32_t ctrl_iova)
 #endif
         } else if (v.exit_code == MVPU64_EXIT_VIRTIO_BLK ||
             v.exit_code == MVPU64_EXIT_VIRTIO_NET) {
-            int ok = (v.exit_code == MVPU64_EXIT_VIRTIO_BLK) ?
-                l2_wb_virtq(&v, v.vblk->queue_ready, v.vblk->queue_num,
-                    &v.vblk->queue_desc_lo, 0) :
-                l2_wb_virtq(&v, v.vnet->q[1].ready, v.vnet->q[1].num,
-                    &v.vnet->q[1].desc_lo, 0);
-            if (ok && v.vnet->q[0].ready)
-                ok = l2_wb_virtq(&v, v.vnet->q[0].ready, v.vnet->q[0].num,
-                    &v.vnet->q[0].desc_lo, 1);
-            if (!ok)
+            if (!l2_wb_virtq_exit(&v))
                 l2_writeback_dirty(&v);
         }
     }

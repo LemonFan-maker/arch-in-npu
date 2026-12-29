@@ -359,6 +359,7 @@ void smp_inv_dr(struct vm64_ctx *v);
 void smp_inv_i_line(struct vm64_ctx *v, uint32_t ofs);
 void smp_wb_flush_one(struct vm64_ctx *v, uint32_t didx);
 void pl2_inv(struct vm64_ctx *v, uint32_t line_ofs);
+void pl2_drop(struct vm64_ctx *v, uint32_t line_ofs, int discard_dirty);
 void pl2_flush_line(struct vm64_ctx *v, uint32_t line_ofs);
 int pl2_has_dirty(struct vm64_ctx *v, uint32_t line_ofs);
 void smp_wb_evict_to_pl2(struct vm64_ctx *v, uint32_t didx);
