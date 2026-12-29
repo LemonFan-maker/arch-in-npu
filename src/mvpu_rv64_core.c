@@ -50,6 +50,53 @@ _Static_assert(SRAM_REV_DW == SRAM_REV_DR + CACHE_NUM_SETS * 4U, "rev_dw contig"
 _Static_assert(SRAM_REV_PC == SRAM_REV_DW + CACHE_NUM_SETS * 4U, "rev_pc contig");
 #endif
 
+COLD_FN
+void uart_putc(struct vm64_ctx *v, uint8_t ch)
+{
+    uint32_t next = (v->tx_head + 1U) & MVPU64_TX_MASK;
+    if (next == v->tx_tail) {
+        v->exit_code = MVPU64_EXIT_TXFULL;
+        return;
+    }
+    v->ctrl->tx_buf[v->tx_head] = ch;
+    v->tx_head = next;
+    if (((v->tx_head - v->tx_tail) & MVPU64_TX_MASK) >= MVPU64_TX_SIZE - 16U)
+        v->exit_code = MVPU64_EXIT_TXFULL;
+}
+
+COLD_FN
+void plic_update_seip(struct vm64_ctx *v)
+{
+    if (v->hart_id != 0U) {
+        v->s->cpu.sip &= ~(1ULL << 9);
+        return;
+    }
+    struct mvpu_plic_state *pl = v->plic;
+    int uart_irq = ((v->rx_head != v->rx_tail) && (v->uart->ier & 1U)) ||
+        ((v->uart->ier & 2U) != 0U);
+    if (uart_irq)
+        pl->pending |= (1U << 10);
+    else
+        pl->pending &= ~(1U << 10);
+
+    uint32_t active = pl->pending & pl->enable & ~pl->claimed;
+    int fire = 0;
+    if (active) {
+        for (uint32_t irq = 1; irq < 32; irq++) {
+            if ((active & (1U << irq)) && pl->prio[irq] > pl->threshold) {
+                fire = 1;
+                break;
+            }
+        }
+    }
+    if (fire) {
+        v->s->cpu.sip |= (1ULL << 9);
+        v->s->cpu.wfi = 0U;
+    } else {
+        v->s->cpu.sip &= ~(1ULL << 9);
+    }
+}
+
 static COLD_FN void fill_u32(volatile uint32_t *p, uint32_t n, uint32_t val)
 {
     for (uint32_t i = 0; i < n; i++)
@@ -91,50 +138,6 @@ static COLD_FN int gpa_to_ofs(uint32_t lo, uint32_t hi, uint32_t len, uint32_t r
         return 0;
     *out = rel;
     return 1;
-}
-
-static COLD_FN void l2_wb_idx(struct vm64_ctx *v, uint32_t idx, uint32_t cur)
-{
-    uint32_t ev_ofs = ((cur & CACHE_TAG_MASK) << L2_TAG_SHIFT) | (idx << CACHE_LINE_SHIFT);
-    uint8_t *l2_line = v->l2_data + (idx << CACHE_LINE_SHIFT);
-    v->wbs++;
-#ifndef HOST_SIM
-    mvpu_simd_copy256(v->ram_iova + ev_ofs, (uint32_t)(uintptr_t)l2_line);
-#else
-    mvpu_simd_copy256(v->ram + ev_ofs, l2_line);
-#endif
-    v->l2_tags[idx] = cur & ~CACHE_TAG_DIRTY;
-}
-
-static COLD_FN void l2_wb_ofs_range(struct vm64_ctx *v, uint32_t rel, uint32_t len)
-{
-    uint32_t base = rel & ~CACHE_LINE_MASK;
-    uint32_t end = (rel + len + CACHE_LINE_MASK) & ~CACHE_LINE_MASK;
-    for (uint32_t ofs = base; ofs < end; ofs += CACHE_LINE_SIZE) {
-        uint32_t idx = (ofs >> CACHE_LINE_SHIFT) & L2_MASK;
-        uint32_t want = CACHE_TAG_VALID | CACHE_TAG_DIRTY | (ofs >> L2_TAG_SHIFT);
-        if (v->l2_tags[idx] == want)
-            l2_wb_idx(v, idx, want);
-    }
-}
-
-static COLD_FN void l2_scrub_quad(struct vm64_ctx *v, uint32_t q)
-{
-    uint32_t base = (q & 3U) << 12;
-    for (uint32_t idx = base; idx < base + 4096U; idx++) {
-        uint32_t cur = v->l2_tags[idx];
-        if ((cur & (CACHE_TAG_VALID | CACHE_TAG_DIRTY)) == (CACHE_TAG_VALID | CACHE_TAG_DIRTY))
-            l2_wb_idx(v, idx, cur);
-    }
-}
-
-static COLD_FN const uint8_t *l2_or_ram(struct vm64_ctx *v, uint32_t ofs)
-{
-    uint32_t idx = (ofs >> CACHE_LINE_SHIFT) & L2_MASK;
-    if ((v->l2_tags[idx] & (CACHE_TAG_VALID | CACHE_TAG_MASK)) ==
-        (CACHE_TAG_VALID | (ofs >> L2_TAG_SHIFT)))
-        return v->l2_data + (idx << CACHE_LINE_SHIFT) + (ofs & CACHE_LINE_MASK);
-    return v->ram + ofs;
 }
 
 static COLD_FN int l2_wb_virtq(struct vm64_ctx *v, uint32_t ready, uint32_t qnum,
@@ -1754,26 +1757,18 @@ void mvpu_vm_main(uint32_t ctrl_iova)
         } else if ((ctrl->vlm_l2_flags & 32U) && v.jit_enable) {
             l2_writeback_dirty(&v);
 #endif
-        } else {
-            if (done >= 65536U) {
-                // clean cold dirty lines so direct-mapped l2_store_clean stays unblocked
-                uint32_t q = (ctrl->vlm_l2_flags >> 10) & 3U;
-                l2_scrub_quad(&v, q);
-                ctrl->vlm_l2_flags = (ctrl->vlm_l2_flags & ~0xc00U) | (((q + 1U) & 3U) << 10);
-            }
-            if (v.exit_code == MVPU64_EXIT_VIRTIO_BLK ||
-                v.exit_code == MVPU64_EXIT_VIRTIO_NET) {
-                int ok = (v.exit_code == MVPU64_EXIT_VIRTIO_BLK) ?
-                    l2_wb_virtq(&v, v.vblk->queue_ready, v.vblk->queue_num,
-                        &v.vblk->queue_desc_lo, 0) :
-                    l2_wb_virtq(&v, v.vnet->q[1].ready, v.vnet->q[1].num,
-                        &v.vnet->q[1].desc_lo, 0);
-                if (ok && v.vnet->q[0].ready)
-                    ok = l2_wb_virtq(&v, v.vnet->q[0].ready, v.vnet->q[0].num,
-                        &v.vnet->q[0].desc_lo, 1);
-                if (!ok)
-                    l2_writeback_dirty(&v);
-            }
+        } else if (v.exit_code == MVPU64_EXIT_VIRTIO_BLK ||
+            v.exit_code == MVPU64_EXIT_VIRTIO_NET) {
+            int ok = (v.exit_code == MVPU64_EXIT_VIRTIO_BLK) ?
+                l2_wb_virtq(&v, v.vblk->queue_ready, v.vblk->queue_num,
+                    &v.vblk->queue_desc_lo, 0) :
+                l2_wb_virtq(&v, v.vnet->q[1].ready, v.vnet->q[1].num,
+                    &v.vnet->q[1].desc_lo, 0);
+            if (ok && v.vnet->q[0].ready)
+                ok = l2_wb_virtq(&v, v.vnet->q[0].ready, v.vnet->q[0].num,
+                    &v.vnet->q[0].desc_lo, 1);
+            if (!ok)
+                l2_writeback_dirty(&v);
         }
     }
 
