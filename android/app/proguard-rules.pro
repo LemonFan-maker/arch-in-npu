@@ -1,0 +1,5 @@
+-keep class com.hierynomus.** { *; }
+-keep class net.schmizz.** { *; }
+-keep class net.i2p.crypto.eddsa.** { *; }
+-keep class org.bouncycastle.** { *; }
+-keep class org.connectbot.terminal.** { *; }
