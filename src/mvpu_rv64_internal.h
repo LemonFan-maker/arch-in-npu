@@ -385,6 +385,7 @@ void mmio_write(struct vm64_ctx *v, uint64_t addr, uint64_t val, uint32_t size);
 void handle_sbi(struct vm64_ctx *v);
 
 uint32_t expand_rvc(uint16_t c);
+int exec_fp_fast(struct vm64_ctx *v, uint32_t ir);
 int exec_fp_op(struct vm64_ctx *v, uint32_t ir);
 uint64_t exec_m64(uint32_t f3, uint64_t a, uint64_t b);
 int exec_m32(uint32_t f3, uint32_t a, uint32_t b, uint32_t *out);

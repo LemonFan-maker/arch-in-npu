@@ -1220,6 +1220,8 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
         case 0x4bU:
         case 0x4fU:
         case 0x53U: {
+            if (exec_fp_fast(v, ir))
+                break;
 #ifndef HOST_SIM
             v->ctrl->sbi_req_a0 = ir;
             v->ctrl->sbi_req_a1 = ilen;
@@ -1679,26 +1681,34 @@ void mvpu_vm_main(uint32_t ctrl_iova)
             __sync_synchronize();
 #endif
             uint32_t other = hid ^ 1U;
-            while (v.vlm_locks->hart_active[other] == 1U) {
-                if (v.vlm_locks->wb_req[hid])
-                    smp_wb_service_req(&v);
-                uint32_t rg = v.vlm_locks->rfence_gen;
-                if (rg != ctrl->rfence_gen) {
-                    if (v.vlm_locks->ifence_gen != v.ifence_gen) {
-                        v.ifence_gen = v.vlm_locks->ifence_gen;
-                        smp_wb_flush_all(&v);
-                        pl2_flush_all(&v);
-                    }
-                    ctrl->rfence_gen = rg;
-                    v.vlm_locks->rfence_ack[hid] = rg;
-                }
-            }
-            if (v.vlm_locks->dma_flush_req == ctrl->pad0)
+            if (!v.vlm_locks->hart_active[other]) {
                 smp_wb_flush_all(&v);
+            } else {
+                while (v.vlm_locks->hart_active[other] == 1U) {
+                    if (v.vlm_locks->wb_req[hid])
+                        smp_wb_service_req(&v);
+                    uint32_t rg = v.vlm_locks->rfence_gen;
+                    if (rg != ctrl->rfence_gen) {
+                        if (v.vlm_locks->ifence_gen != v.ifence_gen) {
+                            v.ifence_gen = v.vlm_locks->ifence_gen;
+                            smp_wb_flush_all(&v);
+                            pl2_flush_all(&v);
+                        }
+                        ctrl->rfence_gen = rg;
+                        v.vlm_locks->rfence_ack[hid] = rg;
+                    }
+                }
+                if (v.vlm_locks->dma_flush_req == ctrl->pad0)
+                    smp_wb_flush_all(&v);
+            }
         }
         v.vlm_locks->npl2_dirty[hid] = v.npl2_dirty;
-        if (v.npl2_dirty) ctrl->vlm_l2_flags |= 128U;
-        else ctrl->vlm_l2_flags &= ~128U;
+        if (v.npl2_dirty) {
+            ctrl->vlm_l2_flags |= 128U;
+        } else {
+            ctrl->vlm_l2_flags &= ~128U;
+            v.vlm_locks->wb_req[hid] = 0U;
+        }
         v.vlm_locks->pl2_tail[hid] = v.peer_inv_tail;
         v.vlm_locks->hart_active[hid] = 0U;
 #ifndef HOST_SIM
