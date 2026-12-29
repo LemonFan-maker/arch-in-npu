@@ -72,7 +72,10 @@ static inline void jit_mark_hot_range_dirty(struct mvpu_jit_state *js, uint32_t 
 #define R_T5 30
 #define R_T6 31
 
-#define MAX_RCACHE 6
+#define MAX_RCACHE 9
+#define RC_64 0U
+#define RC_RO32 1U
+#define RC_S32 2U
 
 static const int g_rc_lo[3] = { R_T4, R_T6, R_S10 };
 static const int g_rc_hi[3] = { R_T5, R_A3, R_S11 };
@@ -93,6 +96,7 @@ struct rcache {
     int guest[MAX_RCACHE];
     int lo[MAX_RCACHE];
     int hi[MAX_RCACHE];
+    uint8_t mode[MAX_RCACHE];
     int dirty[MAX_RCACHE];
     int any_dirty[MAX_RCACHE];
     uint32_t borrow_desc;
@@ -200,6 +204,8 @@ static inline int jit_reg_live(const struct rcache *rc, int reg, int *lo, int *h
 {
     int s = jit_rc_find(rc, reg);
     if (s >= 0) {
+        if (rc->mode[s] != RC_64)
+            return 0;
         *lo = rc->lo[s];
         *hi = rc->hi[s];
         *rc_slot = s;
@@ -211,8 +217,23 @@ static inline int jit_reg_live(const struct rcache *rc, int reg, int *lo, int *h
     }
     return 0;
 }
+static inline int jit_reg_live32(const struct rcache *rc, int reg, int *lo, int *rc_slot)
+{
+    int s = jit_rc_find(rc, reg);
+    if (s >= 0) {
+        *lo = rc->lo[s];
+        *rc_slot = s;
+        return 1;
+    }
+    int phi;
+    if (pin_find(reg, lo, &phi)) {
+        *rc_slot = -1;
+        return 1;
+    }
+    return 0;
+}
 void jit_e_flush_rc(struct emit_buf *e, const struct rcache *rc, int use_any);
-void jit_e_flush_rc_mask(struct emit_buf *e, const struct rcache *rc, uint8_t mask);
+void jit_e_flush_rc_mask(struct emit_buf *e, const struct rcache *rc, uint16_t mask);
 void jit_e_load_x64(struct emit_buf *e, const struct rcache *rc, int reg, int lo, int hi);
 void jit_e_store_x64(struct emit_buf *e, struct rcache *rc, int reg, int lo, int hi);
 void jit_e_store_x32(struct emit_buf *e, struct rcache *rc, int reg, int lo);

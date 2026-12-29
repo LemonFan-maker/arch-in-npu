@@ -451,27 +451,35 @@ static void jit_e_restore_borrowed(struct emit_buf *e, const struct rcache *rc)
     }
 }
 
+static void jit_e_flush_one(struct emit_buf *e, const struct rcache *rc, int i)
+{
+    int g = rc->guest[i];
+    if (rc->mode[i] == RC_RO32)
+        return;
+    jit_e_sw(e, R_S0, rc->lo[i], g * 8);
+    if (rc->mode[i] == RC_S32) {
+        jit_e_srai(e, R_T3, rc->lo[i], 31U);
+        jit_e_sw(e, R_S0, R_T3, g * 8 + 4);
+    } else {
+        jit_e_sw(e, R_S0, rc->hi[i], g * 8 + 4);
+    }
+}
+
 void jit_e_flush_rc(struct emit_buf *e, const struct rcache *rc, int use_any)
 {
     int all = use_any || rc->self_loop;
     for (int i = 0; i < rc->n; i++) {
-        if (all ? rc->any_dirty[i] : rc->dirty[i]) {
-            int g = rc->guest[i];
-            jit_e_sw(e, R_S0, rc->lo[i], g * 8);
-            jit_e_sw(e, R_S0, rc->hi[i], g * 8 + 4);
-        }
+        if (all ? rc->any_dirty[i] : rc->dirty[i])
+            jit_e_flush_one(e, rc, i);
     }
     jit_e_restore_borrowed(e, rc);
 }
 
-void jit_e_flush_rc_mask(struct emit_buf *e, const struct rcache *rc, uint8_t mask)
+void jit_e_flush_rc_mask(struct emit_buf *e, const struct rcache *rc, uint16_t mask)
 {
     for (int i = 0; i < rc->n; i++) {
-        if (mask & (1U << i)) {
-            int g = rc->guest[i];
-            jit_e_sw(e, R_S0, rc->lo[i], g * 8);
-            jit_e_sw(e, R_S0, rc->hi[i], g * 8 + 4);
-        }
+        if (mask & (1U << i))
+            jit_e_flush_one(e, rc, i);
     }
     jit_e_restore_borrowed(e, rc);
 }
@@ -486,7 +494,12 @@ void jit_e_load_x64(struct emit_buf *e, const struct rcache *rc, int reg, int lo
     int slot = jit_rc_find(rc, reg);
     if (slot >= 0) {
         jit_e_mv(e, lo, rc->lo[slot]);
-        jit_e_mv(e, hi, rc->hi[slot]);
+        if (rc->mode[slot] == RC_64)
+            jit_e_mv(e, hi, rc->hi[slot]);
+        else if (rc->mode[slot] == RC_S32)
+            jit_e_srai(e, hi, rc->lo[slot], 31U);
+        else
+            jit_e_lw(e, hi, R_S0, reg * 8 + 4);
         return;
     }
     int plo, phi;
@@ -506,7 +519,8 @@ void jit_e_store_x64(struct emit_buf *e, struct rcache *rc, int reg, int lo, int
     int slot = jit_rc_find(rc, reg);
     if (slot >= 0) {
         jit_e_mv(e, rc->lo[slot], lo);
-        jit_e_mv(e, rc->hi[slot], hi);
+        if (rc->mode[slot] == RC_64)
+            jit_e_mv(e, rc->hi[slot], hi);
         rc->dirty[slot] = 1;
         return;
     }
