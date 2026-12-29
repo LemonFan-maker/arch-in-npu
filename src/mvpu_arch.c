@@ -122,8 +122,10 @@ int main(int argc, char **argv)
     const char *sock_path = NULL;
     const char *log_path = NULL;
     const char *attach_path = NULL;
+    const char *ctrl_token = NULL;
     const char *stop_str = NULL;
     const char *auto_cmd = NULL;
+    uint16_t ctrl_port = 0U;
     uint32_t ram_mb = 256U;
     uint32_t budget = 500000U;
     int user_budget = 0;
@@ -131,6 +133,7 @@ int main(int argc, char **argv)
     uint32_t use_cache = 1U;
     uint32_t use_jit = 1U;
     uint32_t use_vlm_l2 = 0U;
+    uint32_t use_mdla = 1U;
     uint32_t num_harts = 1U;
     uint32_t max_slices = 0U;
     int demo_mode = 0;
@@ -146,6 +149,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--sock") && i + 1 < argc) sock_path = argv[++i];
         else if (!strcmp(argv[i], "--log") && i + 1 < argc) log_path = argv[++i];
         else if (!strcmp(argv[i], "--attach") && i + 1 < argc) attach_path = argv[++i];
+        else if (!strcmp(argv[i], "--ctrl-port") && i + 1 < argc) ctrl_port = (uint16_t)strtoul(argv[++i], NULL, 0);
+        else if (!strcmp(argv[i], "--ctrl-token") && i + 1 < argc) ctrl_token = argv[++i];
         else if (!strcmp(argv[i], "--daemon")) daemon_mode = 1;
         else if (!strcmp(argv[i], "-m") && i + 1 < argc) ram_mb = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "-s") && i + 1 < argc) { budget = (uint32_t)strtoul(argv[++i], NULL, 0); user_budget = 1; }
@@ -154,12 +159,13 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--vlm-l2")) use_vlm_l2 = 1U;
         else if (!strcmp(argv[i], "--no-cache")) use_cache = 0U;
         else if (!strcmp(argv[i], "--no-jit")) use_jit = 0U;
+        else if (!strcmp(argv[i], "--no-mdla")) use_mdla = 0U;
         else if (!strcmp(argv[i], "--demo")) demo_mode = 1;
         else if (!strcmp(argv[i], "--test-mdla")) test_mdla = 1;
         else if (!strcmp(argv[i], "--stop-on") && i + 1 < argc) stop_str = argv[++i];
         else if (!strcmp(argv[i], "--cmd") && i + 1 < argc) auto_cmd = argv[++i];
         else {
-            fprintf(stderr, "usage: %s -f <Image-rv64> -b <dtb> -d <disk.f2fs> [--smp 1|2] [--vlm-l2] [--daemon --sock <path>] [--attach <path>] [--demo]\n", argv[0]);
+            fprintf(stderr, "usage: %s -f <Image-rv64> -b <dtb> -d <disk.f2fs> [--smp 1|2] [--vlm-l2] [--no-mdla] [--ctrl-port <port> --ctrl-token <tok>] [--daemon --sock <path>] [--attach <path>] [--demo]\n", argv[0]);
             return 1;
         }
     }
@@ -172,7 +178,7 @@ int main(int argc, char **argv)
         return run_attach_client(attach_path);
 
     if (daemon_mode) {
-        if (!sock_path)
+        if (!sock_path && !ctrl_port)
             sock_path = "/data/local/tmp/mvpu_arch/console.sock";
         if (!log_path)
             log_path = "/data/local/tmp/mvpu_arch/console.log";
@@ -203,6 +209,16 @@ int main(int argc, char **argv)
         g_listen_fd = sock_listen_open(sock_path);
         if (g_listen_fd < 0) {
             fprintf(stderr, "failed to listen on %s: %s\n", sock_path, strerror(errno));
+            return 1;
+        }
+    }
+    if (ctrl_port) {
+        if (!ctrl_token || !ctrl_token[0]) {
+            fprintf(stderr, "--ctrl-port requires --ctrl-token\n");
+            return 1;
+        }
+        if (ctrl_srv_init(ctrl_port, ctrl_token) < 0) {
+            fprintf(stderr, "failed to listen on 127.0.0.1:%u: %s\n", ctrl_port, strerror(errno));
             return 1;
         }
     }
@@ -458,7 +474,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sigint);
     signal(SIGTERM, on_sigint);
     signal(SIGPIPE, SIG_IGN);
-    if (g_listen_fd < 0 && !demo_mode && !auto_cmd)
+    if (g_listen_fd < 0 && !ctrl_port && !demo_mode && !auto_cmd)
         setup_term_raw();
 
 #ifdef HOST_JIT_SIM
@@ -483,8 +499,14 @@ int main(int argc, char **argv)
 #endif
     int prev_jit_compiled = 0;
     uint64_t io_reads = 0, io_writes = 0, mdla_calls = 0;
+    uint32_t mdla_last_us = 0U;
     uint64_t net_tx = 0, net_rx = 0;
-    uint32_t slices = 0, core_mask = 0, solo_slices = 0;
+    uint32_t slices = 0, core_mask = 0, win_cores = 0, solo_slices = 0;
+    uint64_t t_stats = t_boot;
+    uint64_t prev_st_instrs = 0, prev_st_ip_us = 0;
+    int ctrl_poweroff = 0;
+    static const char poweroff_cmd[] = "\nsync; poweroff -f\n";
+    size_t poweroff_pos = 0;
     int hit_stop = 0;
     int up_l2_dirty = 0;
     int rx_wait_kick = 0;
@@ -593,6 +615,68 @@ int main(int argc, char **argv)
             feed_rx(ctrl, auto_cmd, &auto_pos);
         else if (!auto_cmd && !demo_mode)
             feed_rx(ctrl, NULL, &auto_pos);
+        if (ctrl_port) {
+            ctrl_srv_poll(ctrl, &ctrl_poweroff);
+            if (ctrl_poweroff && poweroff_cmd[poweroff_pos]) {
+                while (poweroff_cmd[poweroff_pos]) {
+                    uint32_t next = (ctrl->rx_head + 1U) & MVPU64_RX_MASK;
+                    if (next == ctrl->rx_tail)
+                        break;
+                    ctrl->rx_buf[ctrl->rx_head] = (uint8_t)poweroff_cmd[poweroff_pos++];
+                    ctrl->rx_head = next;
+                }
+            }
+            if (t_now - t_stats >= 1000000ULL) {
+                uint64_t d_instrs = tot_instrs - prev_st_instrs;
+                uint64_t d_ip = tot_ip_us - prev_st_ip_us;
+                prev_st_instrs = tot_instrs;
+                prev_st_ip_us = tot_ip_us;
+                t_stats = t_now;
+                if (ctrl_srv_has_stats()) {
+                    struct rusage ru;
+                    double hcpu = 0.0;
+                    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+                        hcpu = (double)ru.ru_utime.tv_sec + (double)ru.ru_utime.tv_usec / 1e6 +
+                            (double)ru.ru_stime.tv_sec + (double)ru.ru_stime.tv_usec / 1e6;
+                    }
+                    double ws = (double)(t_now - t_boot) / 1e6;
+                    double ns = (double)tot_ip_us / 1e6;
+                    double mips_inst = (d_ip > 0ULL && d_instrs > 0ULL) ? ((double)d_instrs / (double)d_ip) : 0.0;
+                    double mips_avg = (tot_ip_us > 0ULL) ? ((double)tot_instrs / (double)tot_ip_us) : 0.0;
+                    double jit_pct = tot_instrs ? (100.0 * (double)tot_jit_instrs / (double)tot_instrs) : 0.0;
+                    double l1_pct = (tot_hits + tot_misses) ? (100.0 * (double)tot_hits / (double)(tot_hits + tot_misses)) : 0.0;
+                    double l2_pct = (tot_l2_hits + tot_l2_misses) ? (100.0 * (double)tot_l2_hits / (double)(tot_l2_hits + tot_l2_misses)) : 0.0;
+                    double tlb_pct = (tot_tlb_hits + tot_tlb_misses) ? (100.0 * (double)tot_tlb_hits / (double)(tot_tlb_hits + tot_tlb_misses)) : 0.0;
+                    uint32_t jb = 0U, jc = 0U, jwf = 0U;
+#ifndef HOST_SIM
+                    jb = mr.jit.blocks;
+                    jc = mr.jit.code_len;
+                    jwf = mr.jit.warm_full_slices;
+#elif defined(HOST_JIT_SIM)
+                    jb = g_host_jit.blocks;
+                    jc = g_host_jit.code_len;
+                    jwf = g_host_jit.warm_full_slices;
+#endif
+                    char jbuf[768];
+                    int jn = snprintf(jbuf, sizeof(jbuf),
+                        "{\"ts\":%" PRId64 ",\"state\":\"%s\",\"smp\":%u,\"ram_mb\":%u,\"vlm_l2\":%u,\"jit\":%u,\"mdla_en\":%u,"
+                        "\"wall_s\":%.2f,\"npu_ip_s\":%.2f,\"host_cpu_s\":%.2f,\"slices\":%u,\"solo\":%u,\"cores\":%u,"
+                        "\"mips_inst\":%.2f,\"mips_avg\":%.2f,\"jit_pct\":%.1f,\"jit_blocks\":%u,\"jit_code_b\":%u,"
+                        "\"jit_hits\":%" PRIu64 ",\"jit_wf\":%u,\"l1_pct\":%.2f,\"l2_pct\":%.1f,\"tlb_pct\":%.2f,"
+                        "\"wb\":%" PRIu64 ",\"fmem\":%" PRIu64 ",\"blk_r\":%" PRIu64 ",\"blk_w\":%" PRIu64 ","
+                        "\"net_tx\":%" PRIu64 ",\"net_rx\":%" PRIu64 ",\"mdla_calls\":%" PRIu64 ",\"mdla_last_us\":%u}\n",
+                        (int64_t)time(NULL), ctrl_poweroff ? "stopping" : "running", num_harts, ram_mb,
+                        use_vlm_l2 ? 1U : 0U, use_jit ? 1U : 0U, use_mdla ? 1U : 0U,
+                        ws, ns, hcpu, slices, solo_slices, win_cores,
+                        mips_inst, mips_avg, jit_pct, jb, jc, tot_jit_hits, jwf,
+                        l1_pct, l2_pct, tlb_pct, tot_wbs, tot_fmem, io_reads, io_writes,
+                        net_tx, net_rx, mdla_calls, mdla_last_us);
+                    if (jn > 0 && (size_t)jn < sizeof(jbuf))
+                        ctrl_srv_emit_stats(jbuf, (size_t)jn);
+                }
+                win_cores = 0U;
+            }
+        }
 
         if (smp_mode) {
             smp->timer_us = smp_vtime_us;
@@ -720,6 +804,7 @@ int main(int argc, char **argv)
         slices++;
         tot_ip_us += ip_us;
         core_mask |= cores;
+        win_cores |= cores;
         int all_wfi = 1;
         int do_blk = 0, do_net = 0, do_mdla = 0, do_stop = 0;
         uint32_t max_done = 0U;
@@ -927,20 +1012,27 @@ int main(int argc, char **argv)
             rx_wait_kick = (handle_virtio_net_rx(vnet_p, plic_p, ram, ram_size, tap_fd, &net_rx, ctrls, num_harts) < 0) ? 1 : 0;
         }
         if (do_mdla) {
+            if (use_mdla) {
 #ifndef HOST_SIM
-            handle_mdla(&mr, mdla_p, ram, ram_size, &mdla_calls);
+                handle_mdla(&mr, mdla_p, ram, ram_size, &mdla_calls);
 #else
-            handle_mdla(mdla_p, ram, ram_size, &mdla_calls);
+                handle_mdla(mdla_p, ram, ram_size, &mdla_calls);
 #endif
-            if (smp_mode) {
-                uint64_t out_sz = (mdla_p->op == 1U || mdla_p->op == 2U) ?
-                    (uint64_t)mdla_p->dim_m * (uint64_t)mdla_p->dim_n : 0ULL;
-                if (out_sz > 0ULL && out_sz <= 512U * 1024U) {
-                    dma_inv_add(ctrls, num_harts, mdla_p->dst_gpa, (uint32_t)out_sz, ram_size);
-                } else {
-                    for (uint32_t h = 0; h < num_harts; h++)
-                        ctrls[h]->vlm_l2_flags |= 64U;
+                mdla_last_us = mdla_p->ip_us;
+                if (smp_mode) {
+                    uint64_t out_sz = (mdla_p->op == 1U || mdla_p->op == 2U) ?
+                        (uint64_t)mdla_p->dim_m * (uint64_t)mdla_p->dim_n : 0ULL;
+                    if (out_sz > 0ULL && out_sz <= 512U * 1024U) {
+                        dma_inv_add(ctrls, num_harts, mdla_p->dst_gpa, (uint32_t)out_sz, ram_size);
+                    } else {
+                        for (uint32_t h = 0; h < num_harts; h++)
+                            ctrls[h]->vlm_l2_flags |= 64U;
+                    }
                 }
+            } else {
+                mdla_p->status = 1U;
+                mdla_p->ip_us = 0U;
+                mdla_p->cores = 0U;
             }
         }
         if (do_stop)
@@ -969,7 +1061,7 @@ wait_wfi:
                 }
             }
             if (next_timer_us > 0ULL) {
-                struct pollfd pfds[3];
+                struct pollfd pfds[16];
                 nfds_t nfds = 0;
                 if (g_listen_fd >= 0) {
                     pfds[nfds].fd = g_listen_fd;
@@ -980,7 +1072,7 @@ wait_wfi:
                         pfds[nfds].events = POLLIN;
                         nfds++;
                     }
-                } else if (!demo_mode && !auto_cmd) {
+                } else if (!ctrl_port && !demo_mode && !auto_cmd) {
                     pfds[nfds].fd = STDIN_FILENO;
                     pfds[nfds].events = POLLIN;
                     nfds++;
@@ -990,6 +1082,8 @@ wait_wfi:
                     pfds[nfds].events = POLLIN;
                     nfds++;
                 }
+                if (ctrl_port)
+                    ctrl_srv_fill_pollfds(pfds, &nfds, 16);
                 if (nfds > 0) {
                     int wait_ms = (int)((next_timer_us + 999ULL) / 1000ULL);
                     if (wait_ms < 1) wait_ms = 1;
@@ -1030,15 +1124,39 @@ wait_wfi:
     double tlb_rate = (tot_tlb_hits + tot_tlb_misses) ? (100.0 * (double)tot_tlb_hits / (double)(tot_tlb_hits + tot_tlb_misses)) : 0.0;
     double l2_rate = (tot_l2_hits + tot_l2_misses) ? (100.0 * (double)tot_l2_hits / (double)(tot_l2_hits + tot_l2_misses)) : 0.0;
     double host_pct = (wall_s > 0.0) ? (100.0 * host_cpu_s / wall_s) : 0.0;
-    uint32_t jit_blocks = 0, jit_bytes = 0;
+    uint32_t jit_blocks = 0, jit_bytes = 0, jit_wf = 0;
 #ifndef HOST_SIM
     jit_blocks = mr.jit.blocks;
     jit_bytes = mr.jit.code_len;
+    jit_wf = mr.jit.warm_full_slices;
 #elif defined(HOST_JIT_SIM)
     jit_blocks = g_host_jit.blocks;
     jit_bytes = g_host_jit.code_len;
+    jit_wf = g_host_jit.warm_full_slices;
     mvpu_jit_sim_print_stats(tot_instrs, tot_jit_instrs, tot_misses, tot_wbs, tot_l2_hits);
 #endif
+    if (ctrl_port) {
+        if (ctrl_srv_has_stats()) {
+            double jit_pct = tot_instrs ? (100.0 * (double)tot_jit_instrs / (double)tot_instrs) : 0.0;
+            char jbuf[768];
+            int jn = snprintf(jbuf, sizeof(jbuf),
+                "{\"ts\":%" PRId64 ",\"state\":\"stopped\",\"smp\":%u,\"ram_mb\":%u,\"vlm_l2\":%u,\"jit\":%u,\"mdla_en\":%u,"
+                "\"wall_s\":%.2f,\"npu_ip_s\":%.2f,\"host_cpu_s\":%.2f,\"slices\":%u,\"solo\":%u,\"cores\":%u,"
+                "\"mips_inst\":0.00,\"mips_avg\":%.2f,\"jit_pct\":%.1f,\"jit_blocks\":%u,\"jit_code_b\":%u,"
+                "\"jit_hits\":%" PRIu64 ",\"jit_wf\":%u,\"l1_pct\":%.2f,\"l2_pct\":%.1f,\"tlb_pct\":%.2f,"
+                "\"wb\":%" PRIu64 ",\"fmem\":%" PRIu64 ",\"blk_r\":%" PRIu64 ",\"blk_w\":%" PRIu64 ","
+                "\"net_tx\":%" PRIu64 ",\"net_rx\":%" PRIu64 ",\"mdla_calls\":%" PRIu64 ",\"mdla_last_us\":%u}\n",
+                (int64_t)time(NULL), num_harts, ram_mb,
+                use_vlm_l2 ? 1U : 0U, use_jit ? 1U : 0U, use_mdla ? 1U : 0U,
+                wall_s, npu_s, host_cpu_s, slices, solo_slices, core_mask,
+                guest_mips, jit_pct, jit_blocks, jit_bytes, tot_jit_hits, jit_wf,
+                hit_rate, l2_rate, tlb_rate, tot_wbs, tot_fmem, io_reads, io_writes,
+                net_tx, net_rx, mdla_calls, mdla_last_us);
+            if (jn > 0 && (size_t)jn < sizeof(jbuf))
+                ctrl_srv_emit_stats(jbuf, (size_t)jn);
+        }
+        ctrl_srv_close();
+    }
     fprintf(stderr, "\n[stats] smp=%u wall=%.2fs npu_ip=%.2fs host_cpu=%.2fs (%.1f%%) slices=%u solo=%u cores=0x%x instrs=%" PRIu64 " guest=%.2f MIPS cache=%.2f%% (wb=%" PRIu64 ") l2=%" PRIu64 "/%" PRIu64 " (%.1f%%) tlb=%.2f%% jit=%u/%uB/%" PRIu64 "/%" PRIu64 " fmem=%" PRIu64 " blk_r=%" PRIu64 " blk_w=%" PRIu64 " net_tx=%" PRIu64 " net_rx=%" PRIu64 " mdla=%" PRIu64 " pc=0x%016" PRIx64 "\n",
         num_harts, wall_s, npu_s, host_cpu_s, host_pct, slices, solo_slices, core_mask, tot_instrs, guest_mips, hit_rate, tot_wbs,
         tot_l2_hits, tot_l2_misses, l2_rate, tlb_rate,

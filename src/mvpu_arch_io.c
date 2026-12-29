@@ -2,11 +2,13 @@
 #include "mvpu_arch_internal.h"
 #include "softfp.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <linux/if.h>
 #include <linux/if_tun.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,12 +61,12 @@ static void sock_write_all(int fd, const uint8_t *buf, size_t n)
     }
 }
 
-static void hist_replay(int fd)
+static void hist_replay_n(int fd, size_t max_bytes)
 {
     if (g_hist_len == 0)
         return;
     size_t cap = sizeof(g_hist);
-    size_t replay = g_hist_len > 1024U ? 1024U : g_hist_len;
+    size_t replay = g_hist_len > max_bytes ? max_bytes : g_hist_len;
     size_t start = (g_hist_head + cap - replay) & (cap - 1U);
     if (start + replay <= cap) {
         sock_write_all(fd, g_hist + start, replay);
@@ -72,6 +74,267 @@ static void hist_replay(int fd)
         size_t first = cap - start;
         sock_write_all(fd, g_hist + start, first);
         sock_write_all(fd, g_hist, replay - first);
+    }
+}
+
+static void hist_replay(int fd)
+{
+    hist_replay_n(fd, 1024U);
+}
+
+#define CTRL_MAX_CLIENTS 8
+#define CTRL_ST_FREE 0
+#define CTRL_ST_AUTH 1
+#define CTRL_ST_CMD 2
+#define CTRL_ST_STATS 3
+#define CTRL_ST_CONSOLE 4
+
+struct ctrl_client {
+    int fd;
+    int state;
+    char lbuf[192];
+    size_t llen;
+};
+
+static int g_ctrl_listen_fd = -1;
+static char g_ctrl_token[128];
+static struct ctrl_client g_ctrl_cli[CTRL_MAX_CLIENTS];
+
+static void ctrl_close_cli(struct ctrl_client *c)
+{
+    if (c->fd >= 0)
+        close(c->fd);
+    c->fd = -1;
+    c->state = CTRL_ST_FREE;
+    c->llen = 0;
+}
+
+static int ctrl_send_raw(struct ctrl_client *c, const void *buf, size_t n)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = send(c->fd, p + off, n - off, MSG_NOSIGNAL);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR)
+                continue;
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                return 0;
+            ctrl_close_cli(c);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+static int ctrl_tok_eq(const char *a, const char *b)
+{
+    size_t la = strlen(a), lb = strlen(b);
+    if (la != lb || la == 0)
+        return 0;
+    uint8_t diff = 0;
+    for (size_t i = 0; i < la; i++)
+        diff |= (uint8_t)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+int ctrl_srv_init(uint16_t port, const char *token)
+{
+    for (int i = 0; i < CTRL_MAX_CLIENTS; i++) {
+        g_ctrl_cli[i].fd = -1;
+        g_ctrl_cli[i].state = CTRL_ST_FREE;
+        g_ctrl_cli[i].llen = 0;
+    }
+    if (!port || !token || !token[0] || strlen(token) >= sizeof(g_ctrl_token))
+        return -1;
+    strcpy(g_ctrl_token, token);
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons(port);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 || listen(fd, 8) < 0) {
+        close(fd);
+        return -1;
+    }
+    g_ctrl_listen_fd = fd;
+    return 0;
+}
+
+static void ctrl_handle_line(struct ctrl_client *c, char *line, int *poweroff_req)
+{
+    size_t n = strlen(line);
+    while (n > 0 && (line[n - 1] == '\r' || line[n - 1] == '\n'))
+        line[--n] = '\0';
+    if (c->state == CTRL_ST_AUTH) {
+        if (strncmp(line, "AUTH ", 5) == 0 && ctrl_tok_eq(line + 5, g_ctrl_token)) {
+            c->state = CTRL_ST_CMD;
+            ctrl_send_raw(c, "OK\n", 3);
+        } else {
+            ctrl_send_raw(c, "ERR AUTH\n", 9);
+            ctrl_close_cli(c);
+        }
+        return;
+    }
+    if (!strcmp(line, "SUB_STATS")) {
+        c->state = CTRL_ST_STATS;
+        ctrl_send_raw(c, "OK\n", 3);
+    } else if (!strcmp(line, "CONSOLE")) {
+        c->state = CTRL_ST_CONSOLE;
+        if (ctrl_send_raw(c, "OK\n", 3) == 0)
+            hist_replay_n(c->fd, sizeof(g_hist));
+    } else if (!strcmp(line, "CMD POWEROFF")) {
+        if (poweroff_req)
+            *poweroff_req = 1;
+        ctrl_send_raw(c, "OK\n", 3);
+    } else if (!strcmp(line, "CMD PING")) {
+        ctrl_send_raw(c, "PONG\n", 5);
+    } else if (n > 0) {
+        ctrl_send_raw(c, "ERR\n", 4);
+    }
+}
+
+void ctrl_srv_poll(struct mvpu_rv64_ctrl *ctrl, int *poweroff_req)
+{
+    if (g_ctrl_listen_fd < 0)
+        return;
+    for (;;) {
+        int cfd = accept(g_ctrl_listen_fd, NULL, NULL);
+        if (cfd < 0)
+            break;
+        int fl = fcntl(cfd, F_GETFL, 0);
+        if (fl >= 0)
+            fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+        int slot = -1;
+        for (int i = 0; i < CTRL_MAX_CLIENTS; i++) {
+            if (g_ctrl_cli[i].state == CTRL_ST_FREE) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            close(cfd);
+            continue;
+        }
+        g_ctrl_cli[slot].fd = cfd;
+        g_ctrl_cli[slot].state = CTRL_ST_AUTH;
+        g_ctrl_cli[slot].llen = 0;
+    }
+
+    for (int i = 0; i < CTRL_MAX_CLIENTS; i++) {
+        struct ctrl_client *c = &g_ctrl_cli[i];
+        if (c->state == CTRL_ST_FREE || c->fd < 0)
+            continue;
+        if (c->state == CTRL_ST_CONSOLE) {
+            uint8_t buf[128];
+            ssize_t r = read(c->fd, buf, sizeof(buf));
+            if (r > 0 && ctrl) {
+                for (ssize_t k = 0; k < r; k++) {
+                    uint32_t next = (ctrl->rx_head + 1U) & MVPU64_RX_MASK;
+                    if (next == ctrl->rx_tail)
+                        break;
+                    ctrl->rx_buf[ctrl->rx_head] = buf[k];
+                    ctrl->rx_head = next;
+                }
+            } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                ctrl_close_cli(c);
+            }
+            continue;
+        }
+        char buf[128];
+        ssize_t r = read(c->fd, buf, sizeof(buf));
+        if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+            ctrl_close_cli(c);
+            continue;
+        }
+        for (ssize_t k = 0; k < r && c->state != CTRL_ST_FREE; k++) {
+            if (c->state == CTRL_ST_CONSOLE) {
+                if (ctrl) {
+                    uint32_t next = (ctrl->rx_head + 1U) & MVPU64_RX_MASK;
+                    if (next != ctrl->rx_tail) {
+                        ctrl->rx_buf[ctrl->rx_head] = (uint8_t)buf[k];
+                        ctrl->rx_head = next;
+                    }
+                }
+                continue;
+            }
+            char ch = buf[k];
+            if (ch == '\n') {
+                c->lbuf[c->llen] = '\0';
+                c->llen = 0;
+                ctrl_handle_line(c, c->lbuf, poweroff_req);
+            } else if (c->llen + 1U < sizeof(c->lbuf)) {
+                c->lbuf[c->llen++] = ch;
+            } else {
+                ctrl_close_cli(c);
+                break;
+            }
+        }
+    }
+}
+
+void ctrl_srv_push_tx(const uint8_t *buf, size_t n)
+{
+    if (g_ctrl_listen_fd < 0 || !n)
+        return;
+    for (int i = 0; i < CTRL_MAX_CLIENTS; i++) {
+        if (g_ctrl_cli[i].state == CTRL_ST_CONSOLE && g_ctrl_cli[i].fd >= 0)
+            ctrl_send_raw(&g_ctrl_cli[i], buf, n);
+    }
+}
+
+void ctrl_srv_emit_stats(const char *json, size_t n)
+{
+    if (g_ctrl_listen_fd < 0 || !n)
+        return;
+    for (int i = 0; i < CTRL_MAX_CLIENTS; i++) {
+        if (g_ctrl_cli[i].state == CTRL_ST_STATS && g_ctrl_cli[i].fd >= 0)
+            ctrl_send_raw(&g_ctrl_cli[i], json, n);
+    }
+}
+
+int ctrl_srv_has_stats(void)
+{
+    if (g_ctrl_listen_fd < 0)
+        return 0;
+    for (int i = 0; i < CTRL_MAX_CLIENTS; i++) {
+        if (g_ctrl_cli[i].state == CTRL_ST_STATS && g_ctrl_cli[i].fd >= 0)
+            return 1;
+    }
+    return 0;
+}
+
+void ctrl_srv_fill_pollfds(struct pollfd *pfds, nfds_t *nfds, nfds_t max_nfds)
+{
+    if (g_ctrl_listen_fd < 0)
+        return;
+    if (*nfds < max_nfds) {
+        pfds[*nfds].fd = g_ctrl_listen_fd;
+        pfds[*nfds].events = POLLIN;
+        (*nfds)++;
+    }
+    for (int i = 0; i < CTRL_MAX_CLIENTS && *nfds < max_nfds; i++) {
+        if (g_ctrl_cli[i].state != CTRL_ST_FREE && g_ctrl_cli[i].fd >= 0) {
+            pfds[*nfds].fd = g_ctrl_cli[i].fd;
+            pfds[*nfds].events = POLLIN;
+            (*nfds)++;
+        }
+    }
+}
+
+void ctrl_srv_close(void)
+{
+    for (int i = 0; i < CTRL_MAX_CLIENTS; i++)
+        ctrl_close_cli(&g_ctrl_cli[i]);
+    if (g_ctrl_listen_fd >= 0) {
+        close(g_ctrl_listen_fd);
+        g_ctrl_listen_fd = -1;
     }
 }
 
@@ -1289,6 +1552,7 @@ void drain_tx(struct mvpu_rv64_ctrl *ctrl, const char *stop_str, int *hit_stop)
     }
     if (n > 0) {
         hist_push(out, n);
+        ctrl_srv_push_tx(out, n);
         if (g_listen_fd >= 0) {
             if (g_log_fd >= 0) {
                 ssize_t lw = write(g_log_fd, out, n);

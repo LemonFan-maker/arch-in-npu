@@ -5,6 +5,7 @@
 #include "mvpu_rv64_abi.h"
 #include "mdla5.h"
 
+#include <poll.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -107,6 +108,13 @@ extern int g_log_fd;
 int sock_listen_open(const char *path);
 void sock_poll_accept(void);
 int run_attach_client(const char *sock_path);
+int ctrl_srv_init(uint16_t port, const char *token);
+void ctrl_srv_poll(struct mvpu_rv64_ctrl *ctrl, int *poweroff_req);
+void ctrl_srv_push_tx(const uint8_t *buf, size_t n);
+void ctrl_srv_emit_stats(const char *json, size_t n);
+int ctrl_srv_has_stats(void);
+void ctrl_srv_fill_pollfds(struct pollfd *pfds, nfds_t *nfds, nfds_t max_nfds);
+void ctrl_srv_close(void);
 void on_sigint(int sig);
 void restore_term(void);
 void setup_term_raw(void);
