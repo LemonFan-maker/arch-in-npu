@@ -27,7 +27,9 @@ void jit_emit32(struct emit_buf *e, uint32_t w)
 void jit_emit_jal_off(struct emit_buf *e, int rd, uint32_t target)
 {
     if (e->page_id > MVPU64_JIT_HOT_SLOTS) {
-        jit_e_jalr(e, rd, R_TP, (int32_t)target - 0x200);
+        int32_t off = (int32_t)target - 0x200;
+        jit_emit32(e, 0x67U | ((uint32_t)rd << 7) | ((uint32_t)R_TP << 15) |
+            (((uint32_t)off & 0xfffU) << 20));
         return;
     }
     uint32_t cur_pc = e->imem_base + e->off;
@@ -42,6 +44,12 @@ void jit_emit_j_imem(struct emit_buf *e, uint32_t target_imem)
 {
     int32_t imm = (int32_t)(target_imem - (e->imem_base + e->off));
     uint32_t u = (uint32_t)imm;
+    if (imm >= -2048 && imm <= 2046 && !(imm & 1)) {
+        jit_emit16(e, (uint16_t)(0xa001U | (((u >> 11) & 1U) << 12) | (((u >> 4) & 1U) << 11) |
+            (((u >> 8) & 3U) << 9) | (((u >> 10) & 1U) << 8) | (((u >> 6) & 1U) << 7) |
+            (((u >> 7) & 1U) << 6) | (((u >> 1) & 7U) << 3) | (((u >> 5) & 1U) << 2)));
+        return;
+    }
     jit_emit32(e, 0x6fU | (((u >> 20) & 1U) << 31) | (((u >> 1) & 0x3ffU) << 21) |
         (((u >> 11) & 1U) << 20) | (((u >> 12) & 0xffU) << 12));
 }
@@ -165,8 +173,20 @@ void jit_e_addi(struct emit_buf *e, int rd, int rs1, int32_t imm)
         jit_emit16(e, (uint16_t)(0x0001U | (((u >> 5) & 1U) << 12) | ((uint32_t)rd << 7) | ((u & 31U) << 2)));
         return;
     }
+    if (rd == R_SP && rs1 == R_SP && imm != 0 && (imm & 15) == 0 && imm >= -512 && imm <= 496) {
+        uint32_t u = (uint32_t)imm;
+        jit_emit16(e, (uint16_t)(0x6101U | (((u >> 9) & 1U) << 12) | (((u >> 4) & 1U) << 6) |
+            (((u >> 6) & 1U) << 5) | (((u >> 7) & 3U) << 3) | (((u >> 5) & 1U) << 2)));
+        return;
+    }
+    if (imm == 0 && rd != R_ZERO && rs1 != R_ZERO) {
+        if (rd != rs1)
+            jit_emit16(e, (uint16_t)(0x8002U | ((uint32_t)rd << 7) | ((uint32_t)rs1 << 2)));
+        return;
+    }
     jit_emit32(e, emit_i(0x13U, 0, rd, rs1, imm));
 }
+void jit_e_slti(struct emit_buf *e, int rd, int rs1, int32_t imm) { jit_emit32(e, emit_i(0x13U, 2, rd, rs1, imm)); }
 void jit_e_sltiu(struct emit_buf *e, int rd, int rs1, int32_t imm) { jit_emit32(e, emit_i(0x13U, 3, rd, rs1, imm)); }
 void jit_e_xori(struct emit_buf *e, int rd, int rs1, int32_t imm) { jit_emit32(e, emit_i(0x13U, 4, rd, rs1, imm)); }
 void jit_e_ori(struct emit_buf *e, int rd, int rs1, int32_t imm) { jit_emit32(e, emit_i(0x13U, 6, rd, rs1, imm)); }
@@ -325,7 +345,20 @@ void jit_e_sw(struct emit_buf *e, int rs1, int rs2, int32_t imm)
     }
     jit_emit32(e, emit_s(0x23U, 2, rs1, rs2, imm));
 }
-void jit_e_jalr(struct emit_buf *e, int rd, int rs1, int32_t imm) { jit_emit32(e, emit_i(0x67U, 0, rd, rs1, imm)); }
+void jit_e_jalr(struct emit_buf *e, int rd, int rs1, int32_t imm)
+{
+    if (imm == 0 && rs1 != R_ZERO) {
+        if (rd == R_ZERO) {
+            jit_emit16(e, (uint16_t)(0x8002U | ((uint32_t)rs1 << 7)));
+            return;
+        }
+        if (rd == R_RA) {
+            jit_emit16(e, (uint16_t)(0x9002U | ((uint32_t)rs1 << 7)));
+            return;
+        }
+    }
+    jit_emit32(e, emit_i(0x67U, 0, rd, rs1, imm));
+}
 void jit_e_c_beqz(struct emit_buf *e, int rs1, int32_t imm)
 {
     uint32_t u = (uint32_t)imm;
@@ -487,6 +520,24 @@ void jit_e_store_x64(struct emit_buf *e, struct rcache *rc, int reg, int lo, int
     jit_e_sw(e, R_S0, hi, reg * 8 + 4);
 }
 
+void jit_e_store_x32(struct emit_buf *e, struct rcache *rc, int reg, int lo)
+{
+    if (reg == 0)
+        return;
+    int slot = jit_rc_find(rc, reg);
+    if (slot >= 0) {
+        jit_e_mv(e, rc->lo[slot], lo);
+        rc->dirty[slot] = 1;
+        return;
+    }
+    int plo, phi;
+    if (pin_find(reg, &plo, &phi)) {
+        jit_e_mv(e, plo, lo);
+        return;
+    }
+    jit_e_sw(e, R_S0, lo, reg * 8);
+}
+
 void jit_e_load_x32(struct emit_buf *e, const struct rcache *rc, int reg, int lo)
 {
     if (reg == 0) {
@@ -506,18 +557,44 @@ void jit_e_load_x32(struct emit_buf *e, const struct rcache *rc, int reg, int lo
     jit_e_lw(e, lo, R_S0, reg * 8);
 }
 
-void jit_e_u_pc_add(struct emit_buf *e, int32_t delta, int dst_lo, int dst_hi)
+void jit_e_u_pc_add_lo(struct emit_buf *e, int32_t delta, int dst_lo)
 {
     jit_e_lw(e, R_A2, R_S0, 0x200);
     jit_e_srli(e, R_A2, R_A2, 12);
     jit_e_slli(e, R_A2, R_A2, 12);
+    if (delta == 0) {
+        jit_e_mv(e, dst_lo, R_A2);
+    } else if (delta >= -2048 && delta <= 2047) {
+        jit_e_addi(e, dst_lo, R_A2, delta);
+    } else if (delta > 2047 && delta < 4096) {
+        jit_e_addi(e, R_A2, R_A2, 2047);
+        jit_e_addi(e, dst_lo, R_A2, delta - 2047);
+    } else {
+        jit_e_li32(e, R_A0, (uint32_t)delta);
+        jit_e_add(e, dst_lo, R_A2, R_A0);
+    }
+}
+
+void jit_e_u_pc_add(struct emit_buf *e, int32_t delta, int dst_lo, int dst_hi)
+{
+    if (delta >= 0 && delta < 4096) {
+        jit_e_u_pc_add_lo(e, delta, dst_lo);
+        jit_e_lw(e, dst_hi, R_S0, 0x204);
+        return;
+    }
+    jit_e_lw(e, R_A2, R_S0, 0x200);
+    jit_e_srli(e, R_A2, R_A2, 12);
+    jit_e_slli(e, R_A2, R_A2, 12);
     jit_e_li32(e, R_A0, (uint32_t)delta);
-    jit_e_add(e, dst_lo, R_A2, R_A0);
-    jit_e_sltu(e, R_A1, dst_lo, R_A2);
-    jit_e_srai(e, R_A2, R_A0, 31);
-    jit_e_add(e, R_A1, R_A1, R_A2);
-    jit_e_lw(e, dst_hi, R_S0, 0x204);
-    jit_e_add(e, dst_hi, dst_hi, R_A1);
+    int tlo = (dst_lo != R_A2) ? dst_lo : R_A0;
+    jit_e_add(e, tlo, R_A2, R_A0);
+    jit_e_sltu(e, R_A1, tlo, R_A2);
+    if (tlo != dst_lo)
+        jit_e_mv(e, dst_lo, tlo);
+    if (delta < 0)
+        jit_e_addi(e, R_A1, R_A1, -1);
+    jit_e_lw(e, R_A2, R_S0, 0x204);
+    jit_e_add(e, dst_hi, R_A2, R_A1);
 }
 
 void jit_e_chain_edge(struct mvpu_jit_state *js, struct emit_buf *e,

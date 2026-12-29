@@ -107,6 +107,7 @@ struct vl_memo {
     int32_t base_imm;
     uint32_t aligned_sz;
     uint32_t checked_hi;
+    int32_t checked_lo;
 };
 
 struct emit_buf {
@@ -152,6 +153,7 @@ void jit_patch_cb(struct emit_buf *e, uint32_t at, int is_nz, int rs1, uint32_t 
 void jit_patch_b(struct emit_buf *e, uint32_t at, uint32_t f3, int rs1, int rs2, uint32_t target);
 uint32_t jit_e_cj_ph(struct emit_buf *e);
 void jit_e_addi(struct emit_buf *e, int rd, int rs1, int32_t imm);
+void jit_e_slti(struct emit_buf *e, int rd, int rs1, int32_t imm);
 void jit_e_sltiu(struct emit_buf *e, int rd, int rs1, int32_t imm);
 void jit_e_xori(struct emit_buf *e, int rd, int rs1, int32_t imm);
 void jit_e_ori(struct emit_buf *e, int rd, int rs1, int32_t imm);
@@ -213,8 +215,10 @@ void jit_e_flush_rc(struct emit_buf *e, const struct rcache *rc, int use_any);
 void jit_e_flush_rc_mask(struct emit_buf *e, const struct rcache *rc, uint8_t mask);
 void jit_e_load_x64(struct emit_buf *e, const struct rcache *rc, int reg, int lo, int hi);
 void jit_e_store_x64(struct emit_buf *e, struct rcache *rc, int reg, int lo, int hi);
+void jit_e_store_x32(struct emit_buf *e, struct rcache *rc, int reg, int lo);
 void jit_e_load_x32(struct emit_buf *e, const struct rcache *rc, int reg, int lo);
 void jit_e_u_pc_add(struct emit_buf *e, int32_t delta, int dst_lo, int dst_hi);
+void jit_e_u_pc_add_lo(struct emit_buf *e, int32_t delta, int dst_lo);
 void jit_e_chain_edge(struct mvpu_jit_state *js, struct emit_buf *e,
     int is_user, uint32_t start_pc, uint32_t pc_lo);
 void jit_e_chain_const(struct mvpu_jit_state *js, struct emit_buf *e, const struct rcache *rc,
