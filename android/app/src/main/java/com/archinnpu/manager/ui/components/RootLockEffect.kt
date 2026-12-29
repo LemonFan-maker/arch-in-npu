@@ -12,7 +12,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -21,12 +20,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.LockOpen
-import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -105,7 +102,6 @@ fun RootLockShieldOverlay(
     showActionCard: Boolean,
     checking: Boolean,
     onRequestRoot: () -> Unit,
-    onOpenTheme: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     if (!visible) return
@@ -114,22 +110,26 @@ fun RootLockShieldOverlay(
 
     Box(
         contentAlignment = Alignment.Center,
-        modifier = modifier
-            .fillMaxSize()
-            .clickable(
-                interactionSource = blockerInteraction,
-                indication = null,
-                onClick = {}
-            )
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val ev = awaitPointerEvent()
-                        ev.changes.forEach { it.consume() }
+        modifier = modifier.fillMaxSize()
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(
+                    interactionSource = blockerInteraction,
+                    indication = null,
+                    onClick = {}
+                )
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            ev.changes.forEach { it.consume() }
+                        }
                     }
                 }
-            }
-    ) {
+        )
+
         AnimatedVisibility(
             visible = showActionCard,
             enter = fadeIn() + scaleIn(initialScale = 0.92f),
@@ -143,7 +143,7 @@ fun RootLockShieldOverlay(
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.padding(horizontal = 22.dp, vertical = 20.dp)
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 20.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Security,
@@ -157,24 +157,17 @@ fun RootLockShieldOverlay(
                         color = scheme.onSurface
                     )
                     Text(
-                        text = "请在 KernelSU / Magisk 授予 ArchNPU Root 权限，授权返回后将自动解锁并恢复色彩。",
+                        text = "请在 SukiSU / KernelSU / Magisk 授予 ArchNPU Root 权限，授权后将自动解锁并恢复色彩。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = scheme.onSurfaceVariant
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(
-                            enabled = !checking,
-                            onClick = onRequestRoot
-                        ) {
-                            Icon(Icons.Rounded.LockOpen, null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(if (checking) "检测中..." else "请求授权")
-                        }
-                        OutlinedButton(onClick = onOpenTheme) {
-                            Icon(Icons.Rounded.Palette, null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("主题预览")
-                        }
+                    Button(
+                        enabled = !checking,
+                        onClick = onRequestRoot
+                    ) {
+                        Icon(Icons.Rounded.LockOpen, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (checking) "检测中..." else "请求授权")
                     }
                 }
             }

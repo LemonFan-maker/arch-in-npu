@@ -365,8 +365,7 @@ private fun ArchNpuRoot(container: AppContainer, activity: ComponentActivity) {
                             if (ok) container.vmController.reconnectIfRunning()
                             checkingRoot = false
                         }
-                    },
-                    onOpenTheme = { selectedTab = THEME_TAB_INDEX }
+                    }
                 )
 
                 if (!forceWizard) {
