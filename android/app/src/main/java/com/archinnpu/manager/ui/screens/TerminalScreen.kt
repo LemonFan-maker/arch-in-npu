@@ -8,13 +8,16 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -30,6 +33,7 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -51,6 +55,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -65,6 +70,7 @@ import com.archinnpu.manager.ui.theme.LocalThemeConfig
 import kotlinx.coroutines.launch
 import org.connectbot.terminal.Terminal
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TerminalScreen(
     sshManager: SshSessionManager,
@@ -80,6 +86,7 @@ fun TerminalScreen(
     val theme = LocalThemeConfig.current
     val scheme = MaterialTheme.colorScheme
     val context = LocalContext.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
 
     var ctrlSticky by remember { mutableStateOf(false) }
@@ -87,6 +94,8 @@ fun TerminalScreen(
     var showSnippets by remember { mutableStateOf(false) }
     var showAuthDialog by remember { mutableStateOf(false) }
     var authStatusMsg by remember { mutableStateOf<String?>(null) }
+    var showKeyboard by remember { mutableStateOf(true) }
+    val imeVisible = WindowInsets.isImeVisible
     val focusRequester = remember { FocusRequester() }
 
     val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: tabs.firstOrNull()
@@ -102,7 +111,7 @@ fun TerminalScreen(
             .fillMaxSize()
             .statusBarsPadding()
             .imePadding()
-            .padding(bottom = bottomNavPadding)
+            .padding(bottom = if (imeVisible) 0.dp else bottomNavPadding)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -209,9 +218,16 @@ fun TerminalScreen(
                     maxFontSize = 24.sp,
                     backgroundColor = termBg,
                     foregroundColor = termFg,
+                    keyboardEnabled = true,
+                    showSoftKeyboard = showKeyboard,
                     focusRequester = focusRequester,
                     onTerminalTap = {
+                        showKeyboard = true
                         try { focusRequester.requestFocus() } catch (_: Throwable) {}
+                        keyboardController?.show()
+                    },
+                    onImeVisibilityChanged = { visible ->
+                        if (visible) showKeyboard = true
                     },
                     onPasteRequest = {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -289,6 +305,25 @@ fun TerminalScreen(
                     modifier = Modifier.size(30.dp)
                 ) {
                     Icon(Icons.Rounded.ContentPaste, contentDescription = "Paste", modifier = Modifier.size(16.dp))
+                }
+                IconButton(
+                    onClick = {
+                        showKeyboard = !showKeyboard
+                        if (showKeyboard) {
+                            try { focusRequester.requestFocus() } catch (_: Throwable) {}
+                            keyboardController?.show()
+                        } else {
+                            keyboardController?.hide()
+                        }
+                    },
+                    modifier = Modifier.size(30.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.Keyboard,
+                        contentDescription = "Toggle Keyboard",
+                        tint = if (showKeyboard) scheme.primary else scheme.onSurface,
+                        modifier = Modifier.size(17.dp)
+                    )
                 }
                 IconButton(
                     onClick = { showSnippets = true },

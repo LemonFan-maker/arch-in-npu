@@ -471,20 +471,10 @@ fun DashboardScreen(
                             Icon(Icons.Rounded.Refresh, contentDescription = "Refresh NAT", modifier = Modifier.size(18.dp))
                         }
                     }
-                    Row(
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        MetricLine("Guest IP", "172.29.0.2")
-                        MetricLine("Uplink", netStatus)
-                    }
-                    Row(
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        MetricLine("Disk R/W", "${stats?.blkR ?: 0} / ${stats?.blkW ?: 0}")
-                        MetricLine("Net TX/RX", "${stats?.netTx ?: 0} / ${stats?.netRx ?: 0}")
-                    }
+                    MetricLine("Guest IP", "172.29.0.2")
+                    MetricLine("Uplink", netStatus)
+                    MetricLine("Disk R/W", "${stats?.blkR ?: 0} / ${stats?.blkW ?: 0}")
+                    MetricLine("Net TX/RX", "${stats?.netTx ?: 0} / ${stats?.netRx ?: 0}")
                 }
             }
         }
@@ -591,13 +581,18 @@ private fun CoreBadge(label: String, active: Boolean, color: Color) {
 }
 
 @Composable
-private fun MetricLine(label: String, value: String) {
+private fun MetricLine(label: String, value: String, modifier: Modifier = Modifier) {
     val scheme = MaterialTheme.colorScheme
     Row(
         horizontalArrangement = Arrangement.SpaceBetween,
-        modifier = Modifier.fillMaxWidth()
+        modifier = modifier.fillMaxWidth()
     ) {
-        Text(label, style = MaterialTheme.typography.labelMedium, color = scheme.onSurfaceVariant)
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = scheme.onSurfaceVariant,
+            maxLines = 1
+        )
         Spacer(Modifier.width(8.dp))
         Text(
             text = value,

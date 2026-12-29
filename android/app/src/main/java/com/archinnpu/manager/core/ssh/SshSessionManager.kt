@@ -61,6 +61,10 @@ class SshSessionManager(
     private val sshHandles = mutableMapOf<String, SshHandle>()
     private val serialClient = SerialClient()
     private var serialJob: Job? = null
+    @Volatile
+    private var currentSession: ActiveSession? = null
+    @Volatile
+    private var provisionedSessionPort: Int = -1
 
     private val _tabs = MutableStateFlow<List<TerminalTab>>(emptyList())
     val tabs: StateFlow<List<TerminalTab>> = _tabs.asStateFlow()
@@ -104,18 +108,33 @@ class SshSessionManager(
         ensureSerialTab()
         serialJob?.cancel()
         serialClient.close()
+        currentSession = session
         val tab = _tabs.value.firstOrNull { it.id == "serial" } ?: return
         if (session == null) {
+            provisionedSessionPort = -1
             updateTab("serial") { it.copy(state = TabConnState.DISCONNECTED, statusNote = "VM stopped") }
             return
         }
         updateTab("serial") { it.copy(state = TabConnState.CONNECTING, statusNote = "127.0.0.1:${session.port}") }
         serialJob = scope.launch {
+            val tailBuf = StringBuilder()
             serialClient.connectAndStream(
                 port = session.port,
                 token = session.token,
                 onBytes = { buf, len ->
                     tab.emulator.writeInput(buf, 0, len)
+                    if (provisionedSessionPort != session.port) {
+                        tailBuf.append(String(buf, 0, len, Charsets.ISO_8859_1))
+                        if (tailBuf.length > 512) tailBuf.delete(0, tailBuf.length - 512)
+                        if (tailBuf.contains("[root@arch-mvpu")) {
+                            provisionedSessionPort = session.port
+                            val cmd = SshKeyManager.buildSerialProvisionCommand(keyManager.getPublicKeyLine())
+                            scope.launch {
+                                delay(300L)
+                                serialClient.writeBytes(cmd.toByteArray(Charsets.UTF_8))
+                            }
+                        }
+                    }
                 },
                 onConnected = {
                     updateTab("serial") { it.copy(state = TabConnState.CONNECTED, statusNote = "UART live") }
@@ -217,6 +236,28 @@ class SshSessionManager(
         passwordOverride: String? = null,
         connectTimeoutMs: Int = 5000
     ): SSHClient = withContext(Dispatchers.IO) {
+        try {
+            connectAndAuthOnce(host, port, user, passwordOverride, connectTimeoutMs)
+        } catch (firstErr: Throwable) {
+            val sess = currentSession
+            if (sess != null && host == "172.29.0.2") {
+                val prov = provisionKeyViaSerial(sess)
+                if (prov.isSuccess) {
+                    delay(1200L)
+                    return@withContext connectAndAuthOnce(host, port, user, passwordOverride, connectTimeoutMs)
+                }
+            }
+            throw firstErr
+        }
+    }
+
+    private suspend fun connectAndAuthOnce(
+        host: String,
+        port: Int,
+        user: String,
+        passwordOverride: String?,
+        connectTimeoutMs: Int
+    ): SSHClient {
         val client = SSHClient()
         client.addHostKeyVerifier(PromiscuousVerifier())
         client.connectTimeout = connectTimeoutMs
@@ -233,7 +274,7 @@ class SshSessionManager(
                     client.authPassword(user, "")
                 }
             }
-            client
+            return client
         } catch (t: Throwable) {
             try { client.close() } catch (_: Throwable) {}
             throw t

@@ -76,10 +76,14 @@ class SshKeyManager(private val keyDir: File) {
 
         fun buildSerialProvisionCommand(pubKeyLine: String): String {
             val escaped = pubKeyLine.replace("'", "'\"'\"'")
-            return "\nmkdir -p /root/.ssh && chmod 700 /root/.ssh && " +
+            return "\nmkdir -p /root/.ssh /run/sshd && chmod 700 /root/.ssh && " +
                 "(grep -qF '$escaped' /root/.ssh/authorized_keys 2>/dev/null || " +
                 "echo '$escaped' >> /root/.ssh/authorized_keys) && " +
-                "chmod 600 /root/.ssh/authorized_keys && sync\n"
+                "chmod 600 /root/.ssh/authorized_keys && " +
+                "(grep -q '^PermitRootLogin yes' /etc/ssh/sshd_config 2>/dev/null || " +
+                "(printf '\\nPermitRootLogin yes\\nPubkeyAuthentication yes\\n' >> /etc/ssh/sshd_config && pkill -HUP -x sshd 2>/dev/null || true)) && " +
+                "(passwd -S root 2>/dev/null | grep -q ' L ' && usermod -p '*' root || true) && " +
+                "(pgrep -x sshd >/dev/null 2>&1 || (ssh-keygen -A >/dev/null 2>&1; /usr/bin/sshd)) && sync\n"
         }
     }
 }

@@ -23,11 +23,14 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -125,6 +128,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ArchNpuRoot(container: AppContainer, activity: ComponentActivity) {
     val scope = rememberCoroutineScope()
@@ -368,7 +372,8 @@ private fun ArchNpuRoot(container: AppContainer, activity: ComponentActivity) {
                     }
                 )
 
-                if (!forceWizard) {
+                val imeOpen = WindowInsets.isImeVisible
+                if (!forceWizard && !(selectedTab == 1 && imeOpen)) {
                     FloatingLiquidNavBar(
                         selectedIndex = selectedTab,
                         rootGranted = rootGranted,

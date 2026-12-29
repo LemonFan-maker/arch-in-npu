@@ -107,8 +107,8 @@ fun LiquidGlassSurface(
     )
 
     val fillTint = if (isDark) {
-        val base = if (cfg.pureBlack) Color(0xFF0E1016) else scheme.surfaceContainerHigh
-        base.copy(alpha = tintAlpha ?: if (elevatedChrome) 0.62f else 0.74f)
+        val base = if (cfg.pureBlack) Color(0xFF141824) else scheme.surfaceContainerHigh
+        base.copy(alpha = tintAlpha ?: if (elevatedChrome) 0.68f else 0.80f)
     } else {
         scheme.surface.copy(alpha = tintAlpha ?: if (elevatedChrome) 0.68f else 0.82f)
     }

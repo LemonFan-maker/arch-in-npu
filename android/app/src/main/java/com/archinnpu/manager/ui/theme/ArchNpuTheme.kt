@@ -1,22 +1,27 @@
 package com.archinnpu.manager.ui.theme
 
+import android.app.Activity
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 import com.materialkolor.PaletteStyle
 import com.materialkolor.material3.rememberDynamicColorScheme
 
@@ -36,11 +41,14 @@ private fun ColorScheme.withPureBlack(): ColorScheme = copy(
     background = Color.Black,
     surface = Color.Black,
     surfaceDim = Color.Black,
+    onBackground = Color(0xFFF2F4F8),
+    onSurface = Color(0xFFF2F4F8),
+    onSurfaceVariant = Color(0xFFA8B1C2),
     surfaceContainerLowest = Color.Black,
-    surfaceContainerLow = Color(0xFF0A0A0D),
-    surfaceContainer = Color(0xFF101116),
-    surfaceContainerHigh = Color(0xFF171820),
-    surfaceContainerHighest = Color(0xFF1F212B)
+    surfaceContainerLow = Color(0xFF0C0E14),
+    surfaceContainer = Color(0xFF12151E),
+    surfaceContainerHigh = Color(0xFF191D28),
+    surfaceContainerHighest = Color(0xFF222736)
 )
 
 private val ArchTypography = Typography(
@@ -124,6 +132,16 @@ fun ArchNpuTheme(
         fontScale = baseDensity.fontScale * config.textScale
     )
 
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = (view.context as? Activity)?.window ?: return@SideEffect
+            val ctrl = WindowCompat.getInsetsController(window, view)
+            ctrl.isAppearanceLightStatusBars = !isDark
+            ctrl.isAppearanceLightNavigationBars = !isDark
+        }
+    }
+
     CompositionLocalProvider(
         LocalThemeConfig provides config,
         LocalIsDarkTheme provides isDark,
@@ -131,8 +149,12 @@ fun ArchNpuTheme(
     ) {
         MaterialTheme(
             colorScheme = colorScheme,
-            typography = ArchTypography,
-            content = content
-        )
+            typography = ArchTypography
+        ) {
+            CompositionLocalProvider(
+                LocalContentColor provides colorScheme.onBackground,
+                content = content
+            )
+        }
     }
 }
