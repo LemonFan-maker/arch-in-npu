@@ -406,6 +406,24 @@ jit_probe_back_user:
     j jit_probe_tbl
 
 hit_jit_call:
+    srli a0, a2, 17
+    li a1, 81
+    bltu a0, a1, hit_jit_tramp
+    addi a1, t0, 0x600
+    add a1, a1, a0
+    lbu a3, 0(a1)
+    bnez a3, hit_jit_tramp
+    lui a1, 0x19650
+    lw a3, -0xe0(a1)
+    li a0, 55
+    bltu a3, a0, hit_jit_tramp
+    lw a3, -0xdc(a1)
+    addi a3, a3, 1
+    sw a3, -0xdc(a1)
+    andi a0, s7, 15
+    bnez a0, fetch_loop
+    j 4f
+hit_jit_tramp:
     sw s2, 0x200(s0)
     sw s3, 0x204(s0)
     addi sp, sp, -16
