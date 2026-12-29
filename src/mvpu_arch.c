@@ -519,7 +519,7 @@ int main(int argc, char **argv)
         prev_all_wfi = 0;
 
         uint32_t eff_budget = budget;
-        int cold_phase = (use_jit && (slices < 16U || prev_jit_compiled >= 4));
+        int cold_phase = (use_jit && (slices < 16U || (!smp_mode && prev_jit_compiled >= 4)));
         if (!user_budget && !smp_mode) {
             eff_budget = cold_phase ? 250000U : 1000000U;
         } else if (cold_phase && budget > 250000U) {
@@ -789,9 +789,10 @@ int main(int argc, char **argv)
             if (any_wf)
                 mr.jit.warm_full_slices++;
             uint64_t wf_win = 16000000ULL << (jit_wf_streak > 2U ? 2U : jit_wf_streak);
+            uint64_t hot_win = (mr.jit.resets >= 4U) ? 24000000ULL : 12000000ULL;
             int trig_hot = (mr.jit.full_rejects >= 32U && jit_win_instrs >= 16000000ULL) ||
-                (mr.jit.warm_hot_cnt >= 96U && jit_win_instrs >= 12000000ULL);
-            int trig_wf = (mr.jit.warm_full_slices >= 8U && jit_win_instrs >= wf_win);
+                (mr.jit.warm_hot_cnt >= 160U && jit_win_instrs >= hot_win);
+            int trig_wf = (mr.jit.warm_full_slices >= 12U && jit_win_instrs >= wf_win);
             if (trig_hot || trig_wf) {
                 mvpu_jit_repack(&mr.jit, ram, ram_size);
                 jit_win_instrs = 0ULL;
@@ -839,9 +840,10 @@ int main(int argc, char **argv)
             if (any_wf)
                 g_host_jit.warm_full_slices++;
             uint64_t wf_win = 16000000ULL << (jit_wf_streak > 2U ? 2U : jit_wf_streak);
+            uint64_t hot_win = (g_host_jit.resets >= 4U) ? 24000000ULL : 12000000ULL;
             int trig_hot = (g_host_jit.full_rejects >= 32U && jit_win_instrs >= 16000000ULL) ||
-                (g_host_jit.warm_hot_cnt >= 96U && jit_win_instrs >= 12000000ULL);
-            int trig_wf = (g_host_jit.warm_full_slices >= 8U && jit_win_instrs >= wf_win);
+                (g_host_jit.warm_hot_cnt >= 160U && jit_win_instrs >= hot_win);
+            int trig_wf = (g_host_jit.warm_full_slices >= 12U && jit_win_instrs >= wf_win);
             if (trig_hot || trig_wf) {
                 mvpu_jit_repack(&g_host_jit, ram, ram_size);
                 jit_win_instrs = 0ULL;

@@ -298,7 +298,7 @@ vl_pc_refill:
     mv s4, a2
     mv s1, t3
     mv s5, s3
-    j fetch_hit
+    j jit_probe_back
 
 vl_pc_c_refill:
     addi sp, sp, -16
@@ -326,8 +326,6 @@ vl_pc_c_refill:
     mv s4, a0
     andi s1, s2, -256
     mv s5, s3
-    andi a0, s2, 0xff
-    j fetch_hit
 
 jit_probe_back:
     beqz s7, exit_done

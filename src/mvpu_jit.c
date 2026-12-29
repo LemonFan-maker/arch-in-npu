@@ -383,7 +383,7 @@ void mvpu_jit_repack(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t ram
         int is_kern = (pc >= 0x80000000U);
         if (!is_kern && cand[i].score < 16U)
             continue;
-        if (span_interior(js, pc))
+        if (span_interior(js, pc) && cand[i].score < 64U)
             continue;
         uint32_t p0 = js->npatches;
         js->last_ret_pc = 0U;
@@ -438,7 +438,7 @@ void mvpu_jit_repack(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t ram
     uint32_t nw = 0U;
     for (uint32_t i = 0; i < ncand; i++) {
         uint32_t pc = cand[i].pc;
-        if (jit_table_find(js, pc) >= 0 || span_interior(js, pc))
+        if (jit_table_find(js, pc) >= 0 || (span_interior(js, pc) && cand[i].score < 64U))
             continue;
         if (pc >= 0x80000000U && cand[i].score < JIT_KERN_WARM_MIN)
             continue;
@@ -477,7 +477,7 @@ void mvpu_jit_repack(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t ram
         if (js->blocks >= MVPU64_JIT_MAX_BLOCKS)
             break;
         uint32_t pc = wc[i].pc;
-        if (jit_table_find(js, pc) >= 0 || span_interior(js, pc))
+        if (jit_table_find(js, pc) >= 0 || (span_interior(js, pc) && wc[i].score < 64U))
             continue;
         uint32_t pg_key = wc[i].pg_key;
         if (pg_key != prev_pg_key) {
@@ -610,8 +610,8 @@ int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
         }
         struct mvpu_jit_prof *e = prof_find(js, pc);
         e->score += add;
-        if (e->score > 1024U)
-            e->score = 1024U;
+        if (e->score > 65535U)
+            e->score = 65535U;
         int hit = jit_table_find(js, pc);
         if (hit >= 0) {
             if (MVPU64_JIT_HOT_SLOTS > 0U) {
@@ -628,7 +628,7 @@ int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
         }
         if (e->bad || (raw & 1U))
             continue;
-        if (span_interior(js, pc))
+        if (span_interior(js, pc) && e->score < 32U)
             continue;
         int is_user = (pc < 0x80000000U);
         if (e->score >= (is_user ? 4U : 16U) && npend < MVPU64_JIT_HOT_N)
@@ -644,10 +644,10 @@ int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
         if (pc == prev_pc)
             continue;
         prev_pc = pc;
-        if (jit_table_find(js, pc) >= 0 || span_interior(js, pc))
+        if (jit_table_find(js, pc) >= 0)
             continue;
         struct mvpu_jit_prof *e = prof_lookup(js, pc);
-        if (!e || e->bad)
+        if (!e || e->bad || (span_interior(js, pc) && e->score < 32U))
             continue;
         int is_user = (pc < 0x80000000U);
         int hot_space = (js->cur_hot_off + 256U <= MVPU64_JIT_HOT_SIZE);
