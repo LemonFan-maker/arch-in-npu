@@ -582,9 +582,8 @@ rvc_q0:
     srli a1, a2, 7
     andi a1, a1, 7
     addi a1, a1, 8
-    andi a5, a4, 3
-    li t0, 3
-    beq a5, t0, rvc_mem64
+    andi a5, a4, 1
+    bnez a5, rvc_mem64
     li a5, 2
     beq a4, a5, rvc_lw
     li a5, 6
@@ -650,6 +649,8 @@ rvc_mem64:
     add a3, t1, t0
     sltu t3, a3, t1
     add a5, t2, t3
+    andi t0, a4, 2
+    beqz t0, rvc_fp_mem64
     andi a4, a4, 4
     bnez a4, rvc_sd
     mv t5, a0
@@ -768,7 +769,9 @@ rvc_q2:
     beq a4, a5, rvc_swsp
     li a5, 2
     beq a4, a5, rvc_lwsp
-    j exit_done
+    li a5, 1
+    beq a4, a5, rvc_ldsp
+    j rvc_sdsp
 
 rvc_q2_f4:
     srli t0, a2, 12
@@ -937,6 +940,8 @@ rvc_sdsp:
     add a3, s8, t0
     sltu t2, a3, s8
     add a5, s9, t2
+    andi t0, a4, 2
+    beqz t0, rvc_fsdsp
     beqz a1, 1f
     li t2, 10
     beq a1, t2, 3f
@@ -979,6 +984,8 @@ rvc_ldsp:
     add a3, s8, t0
     sltu t2, a3, s8
     add a5, s9, t2
+    andi t0, a4, 2
+    beqz t0, rvc_fp_mem64
     mv t5, a0
     j fast_ld64_rvc
 
@@ -991,6 +998,8 @@ rvc_swsp:
     add a3, s8, t0
     sltu t2, a3, s8
     add a5, s9, t2
+    andi t0, a4, 2
+    beqz t0, rvc_fsdsp
     beqz a1, 1f
     li t2, 10
     beq a1, t2, 3f
@@ -1714,6 +1723,7 @@ fast_ld64_rvc:
 2:
     lw t0, 0(t2)
     lw t1, 4(t2)
+    bltz t5, wr_fd_pc2
     mv a0, t5
     j wr_rd_pc2
 1:
@@ -2052,6 +2062,9 @@ decode_rvi:
     beq a3, a5, rvi_jalr
     li a5, 0x70
     beq a3, a5, rvi_sys
+    andi a5, a3, -0x21
+    li t0, 4
+    beq a5, t0, rvi_fp_mem
     j exit_done
 
 rvi_fence:
@@ -2078,76 +2091,6 @@ rvi_fence:
 1:
     fence rw, rw
     j next_pc4
-
-rvi_sys:
-    srli t0, a2, 20
-    li t1, 0x100
-    bne t0, t1, exit_done
-    lw t2, 0x27c(s0)
-    beqz t2, exit_done
-    li t1, 7
-    beq a4, t1, sys_csrrci
-    li t1, 2
-    beq a4, t1, sys_csrrs
-    li t1, 6
-    bne a4, t1, exit_done
-    bnez a0, exit_done
-    li t1, 2
-    bne a1, t1, exit_done
-    lw t2, 0x210(s0)
-    lw t3, 0x218(s0)
-    and t2, t2, t3
-    bnez t2, exit_done
-    lw t0, 0x208(s0)
-    ori t0, t0, 2
-    sw t0, 0x208(s0)
-    j next_pc4
-sys_csrrci:
-    li t1, 2
-    bne a1, t1, exit_done
-    lw t0, 0x208(s0)
-    lw t1, 0x20c(s0)
-    andi t2, t0, -3
-    sw t2, 0x208(s0)
-    j wr_rd_pc4
-sys_csrrs:
-    lw t0, 0x208(s0)
-    lw t1, 0x20c(s0)
-    beqz a1, wr_rd_pc4
-    li t3, 10
-    beq a1, t3, 1f
-    li t3, 11
-    beq a1, t3, 2f
-    li t3, 2
-    beq a1, t3, 3f
-    slli t3, a1, 3
-    add t3, s0, t3
-    lw t4, 0(t3)
-    lw t5, 4(t3)
-    j 4f
-1:
-    mv t4, ra
-    mv t5, gp
-    j 4f
-2:
-    mv t4, a6
-    mv t5, a7
-    j 4f
-3:
-    mv t4, s8
-    mv t5, s9
-4:
-    bnez t5, exit_done
-    andi t3, t4, -3
-    bnez t3, exit_done
-    beqz t4, wr_rd_pc4
-    lw t2, 0x210(s0)
-    lw t3, 0x218(s0)
-    and t2, t2, t3
-    bnez t2, exit_done
-    ori t2, t0, 2
-    sw t2, 0x208(s0)
-    j wr_rd_pc4
 
 rvi_amo:
     li t1, 2
@@ -2683,6 +2626,7 @@ br_take:
 rvi_load:
     li t2, 7
     beq a4, t2, exit_done
+rvi_load_ea:
     srai t6, a2, 20
     beqz a1, 4f
     li t2, 10
@@ -2767,6 +2711,7 @@ rvi_load_do:
     beqz a4, rvi_lb
     li t3, 5
     beq a4, t3, rvi_lhu
+    bltz a4, rvi_fp_ld_done
     lh t0, 0(t2)
     srai t1, t0, 31
     j wr_rd_pc4
@@ -2801,6 +2746,7 @@ rvi_lhu:
 rvi_store:
     li t2, 3
     bltu t2, a4, exit_done
+rvi_store_ea:
     srai t6, a2, 20
     andi t6, t6, -32
     or t6, t6, a0
@@ -2839,8 +2785,9 @@ rvi_store:
     add a5, t1, t3
     add a5, a5, t2
 7:
+    andi t2, a4, 3
     li t3, 1
-    sll t3, t3, a4
+    sll t3, t3, t2
     addi t3, t3, -1
     and t2, a3, t3
     bnez t2, exit_done
@@ -2883,6 +2830,7 @@ rvi_store:
 13:
     srli t5, a2, 20
     andi t5, t5, 31
+    bltz a4, rvi_fp_st_done
     beqz t5, rvi_st_zero
     li t3, 10
     beq t5, t3, rvi_st_a0
@@ -3588,6 +3536,164 @@ exit_epilogue:
     lw s11, 4(sp)
     addi sp, sp, 64
     ret
+
+rvi_sys:
+    andi a5, a4, 3
+    beqz a5, exit_done
+    srli a3, a2, 20
+    li t1, 0xc01
+    beq a3, t1, sys_time
+    lw a2, 0x27c(s0)
+    beqz a2, exit_done
+    li t1, 0x100
+    beq a3, t1, sys_sstatus
+    addi t3, a3, -0x140
+    sltiu a2, t3, 4
+    beqz a2, exit_done
+    addi a5, a5, -1
+    li t6, 2
+    beq a5, t6, exit_done
+    slli t3, t3, 3
+    add t3, s0, t3
+    lw t0, 0x230(t3)
+    lw t1, 0x234(t3)
+    beqz a5, 1f
+    beqz a1, wr_rd_pc4
+1:
+    andi a2, a4, 4
+    beqz a2, sys_read_rs1
+    mv a3, a1
+    li a4, 0
+    j sys_csr_apply
+sys_read_rs1:
+    li a3, 0
+    li a4, 0
+    beqz a1, sys_csr_apply
+    sw s8, 16(s0)
+    sw s9, 20(s0)
+    sw ra, 80(s0)
+    sw gp, 84(s0)
+    sw a6, 88(s0)
+    sw a7, 92(s0)
+    mv a2, a1
+    slli a2, a2, 3
+    add a2, a2, s0
+    lw a3, 0(a2)
+    lw a4, 4(a2)
+sys_csr_apply:
+    beqz t3, sys_csrrs_done
+    beqz a5, 8f
+    or a3, t0, a3
+    or a4, t1, a4
+8:
+    sw a3, 0x230(t3)
+    sw a4, 0x234(t3)
+    j wr_rd_pc4
+sys_time:
+    li t1, 2
+    bne a4, t1, exit_done
+    bnez a1, exit_done
+    lw t0, 0x260(s0)
+    lw t1, 0x264(s0)
+    j wr_rd_pc4
+sys_sstatus:
+    lw t0, 0x208(s0)
+    lw t1, 0x20c(s0)
+    li t2, 2
+    beq a4, t2, sys_csrrs
+    bne a1, t2, exit_done
+    li t2, 7
+    beq a4, t2, sys_csrrci
+    li t2, 6
+    bne a4, t2, exit_done
+    bnez a0, exit_done
+sys_set_sie:
+    lw a2, 0x210(s0)
+    lw a3, 0x218(s0)
+    and a2, a2, a3
+    bnez a2, exit_done
+    ori t2, t0, 2
+    sw t2, 0x208(s0)
+    j wr_rd_pc4
+sys_csrrci:
+    andi t2, t0, -3
+    sw t2, 0x208(s0)
+    j wr_rd_pc4
+sys_csrrs:
+    beqz a1, wr_rd_pc4
+    li t3, 0
+    j sys_read_rs1
+sys_csrrs_done:
+    bnez a4, exit_done
+    andi a2, a3, -3
+    bnez a2, exit_done
+    beqz a3, wr_rd_pc4
+    j sys_set_sie
+
+rvi_fp_mem:
+    addi a4, a4, -2
+    sltiu a5, a4, 2
+    beqz a5, exit_done
+    ori a4, a4, -6
+    j fp_chk_fs
+rvc_fsdsp:
+    mv a0, a1
+rvc_fp_mem64:
+fp_chk_fs:
+    lw t1, 0x208(s0)
+    lui t3, 6
+    and t1, t1, t3
+    beqz t1, exit_done
+    bltz a4, 1f
+    andi a4, a4, 4
+    bnez a4, rvc_fp_st
+    ori t5, a0, -32
+    j fast_ld64_rvc
+1:
+    andi a3, a3, 0x20
+    beqz a3, rvi_load_ea
+    j rvi_store_ea
+rvc_fp_st:
+    slli a0, a0, 3
+    add a0, a0, s0
+    lw t0, 0x100(a0)
+    lw t1, 0x104(a0)
+    j fast_sd64_rvc
+
+rvi_fp_st_done:
+    slli t5, t5, 3
+    add t5, s0, t5
+    lw t0, 0x100(t5)
+    sw t0, 0(t2)
+    andi a4, a4, 1
+    beqz a4, next_pc4
+    lw t1, 0x104(t5)
+    sw t1, 4(t2)
+    j next_pc4
+
+wr_fd_pc2:
+    andi a0, t5, 31
+    li t5, 0
+    j wr_fd_common
+rvi_fp_ld_done:
+    lw t0, 0(t2)
+    li t1, -1
+    andi a4, a4, 1
+    beqz a4, 1f
+    lw t1, 4(t2)
+1:
+    li t5, 1
+wr_fd_common:
+    slli a0, a0, 3
+    add a0, a0, s0
+    sw t0, 0x100(a0)
+    sw t1, 0x104(a0)
+    lw a0, 0x208(s0)
+    lui a1, 6
+    or a0, a0, a1
+    sw a0, 0x208(s0)
+    bnez t5, next_pc4
+    j next_pc2
 .size mvpu_fast_interp, .-mvpu_fast_interp
 
 .globl __riscv_save_12, __riscv_save_11, __riscv_save_10, __riscv_save_9, __riscv_save_8

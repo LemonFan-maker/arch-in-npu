@@ -329,7 +329,61 @@ void dma_inv_add(struct mvpu_rv64_ctrl **ctrls, uint32_t num_harts,
     }
 }
 
-#define BLK_IOV_MAX 64
+#define BLK_IOV_MAX 128
+
+struct io_span {
+    uint32_t off;
+    uint32_t end;
+};
+
+static void io_sync_spans(struct io_span *spans, int n, uint8_t *ram, uint32_t ram_size,
+    struct mvpu_rv64_ctrl **ctrls, uint32_t num_harts, int do_dma_inv, int do_dsb)
+{
+    if (n <= 0)
+        return;
+    for (int i = 1; i < n; i++) {
+        struct io_span key = spans[i];
+        int j = i;
+        while (j > 0 && spans[j - 1].off > key.off) {
+            spans[j] = spans[j - 1];
+            j--;
+        }
+        spans[j] = key;
+    }
+    int k = 0;
+    while (k < n) {
+        uint32_t off = spans[k].off;
+        uint32_t end = spans[k].end;
+        while (++k < n && spans[k].off <= end) {
+            if (spans[k].end > end)
+                end = spans[k].end;
+        }
+        ram_cache_sync_nodsb(ram + off, end - off);
+        if (do_dma_inv)
+            dma_inv_add(ctrls, num_harts, MVPU64_RAM_BASE + off, end - off, ram_size);
+    }
+    if (do_dsb)
+        ram_cache_dsb();
+}
+
+static void blk_sync_iov(const struct iovec *iov, int niov, uint8_t *ram, uint32_t ram_size,
+    struct mvpu_rv64_ctrl **ctrls, uint32_t num_harts, int do_dma_inv)
+{
+    struct io_span spans[BLK_IOV_MAX];
+    int n = 0;
+    for (int k = 0; k < niov; k++) {
+        uint32_t off = (uint32_t)((const uint8_t *)iov[k].iov_base - ram);
+        spans[n].off = off;
+        spans[n].end = off + (uint32_t)iov[k].iov_len;
+        n++;
+        if (n == BLK_IOV_MAX) {
+            io_sync_spans(spans, n, ram, ram_size, ctrls, num_harts, do_dma_inv, 0);
+            n = 0;
+        }
+    }
+    io_sync_spans(spans, n, ram, ram_size, ctrls, num_harts, do_dma_inv, 0);
+    ram_cache_dsb();
+}
 
 struct blk_pending_req {
     uint16_t head;
@@ -447,16 +501,9 @@ static uint8_t blk_exec_iov(int dir, int disk_fd, const struct iovec *iov, int n
             for (int k = 0; k < niov; k++)
                 memset(iov[k].iov_base, 0, iov[k].iov_len);
         }
-        for (int k = 0; k < niov; k++) {
-            ram_cache_sync_nodsb(iov[k].iov_base, iov[k].iov_len);
-            uint64_t gpa = MVPU64_RAM_BASE + (uint64_t)((uint8_t *)iov[k].iov_base - ram);
-            dma_inv_add(ctrls, num_harts, gpa, (uint32_t)iov[k].iov_len, ram_size);
-        }
-        ram_cache_dsb();
+        blk_sync_iov(iov, niov, ram, ram_size, ctrls, num_harts, 1);
     } else {
-        for (int k = 0; k < niov; k++)
-            ram_cache_sync_nodsb(iov[k].iov_base, iov[k].iov_len);
-        ram_cache_dsb();
+        blk_sync_iov(iov, niov, ram, ram_size, ctrls, num_harts, 0);
         if (disk_fd >= 0) {
             if (blk_pwritev_all(disk_fd, iov, niov, off) < 0)
                 status = 1U;
@@ -476,16 +523,20 @@ static void blk_flush_batch(struct blk_batch *bt, int disk_fd, uint8_t *ram, uin
         return;
     uint8_t status = blk_exec_iov(bt->dir, disk_fd, bt->iov, bt->niov, bt->off,
         ram, ram_size, disk_dirty, io_reads, io_writes, ctrls, num_harts);
+    struct io_span st_spans[128];
+    int nst = 0;
     for (int i = 0; i < bt->nreqs; i++) {
         bt->reqs[i].st_buf[0] = status;
-        ram_cache_sync_nodsb(bt->reqs[i].st_buf, 1);
-        dma_inv_add(ctrls, num_harts, bt->reqs[i].st_gpa, 1U, ram_size);
+        uint32_t off = (uint32_t)(bt->reqs[i].st_gpa - MVPU64_RAM_BASE);
+        st_spans[nst].off = off;
+        st_spans[nst].end = off + 1U;
+        nst++;
         struct virtq_used_elem ue = { bt->reqs[i].head, bt->reqs[i].written };
         uint16_t upos = *used_idx % qnum;
         memcpy(used_p + 4 + (size_t)upos * sizeof(ue), &ue, sizeof(ue));
         (*used_idx)++;
     }
-    ram_cache_dsb();
+    io_sync_spans(st_spans, nst, ram, ram_size, ctrls, num_harts, 1, 0);
     bt->dir = -1;
     bt->niov = 0;
     bt->nreqs = 0;
@@ -530,12 +581,32 @@ void handle_virtio_blk(struct mvpu_virtio_blk_state *b, struct mvpu_plic_state *
     bt.niov = 0;
     bt.nreqs = 0;
 
+    uint16_t n_pending = (uint16_t)(avail_idx - (uint16_t)b->last_avail_idx);
+    if (n_pending > qnum)
+        n_pending = (uint16_t)qnum;
+    if (n_pending > 0U) {
+        for (uint16_t s = 0; s < n_pending; s++) {
+            uint16_t rpos = (uint16_t)(b->last_avail_idx + s) % qnum;
+            uint16_t h;
+            memcpy(&h, avail_p + 4 + (size_t)rpos * 2U, 2);
+            if (h >= qnum)
+                continue;
+            struct virtq_desc d0 = descs[h];
+            uint8_t *hp = gpa_ptr(ram, ram_size, d0.addr, sizeof(struct virtio_blk_req_hdr));
+            if (hp && (d0.flags & VIRTQ_DESC_F_NEXT))
+                ram_cache_sync_nodsb(hp, sizeof(struct virtio_blk_req_hdr));
+        }
+        ram_cache_dsb();
+    }
+
     int processed = 0;
+    uint16_t done_cnt = 0;
     while ((uint16_t)b->last_avail_idx != avail_idx) {
         uint16_t ring_pos = (uint16_t)b->last_avail_idx % qnum;
         uint16_t head;
         memcpy(&head, avail_p + 4 + (size_t)ring_pos * 2U, 2);
         b->last_avail_idx = (b->last_avail_idx + 1U) & 0xffffU;
+        done_cnt++;
         if (head >= qnum)
             continue;
 
@@ -543,7 +614,8 @@ void handle_virtio_blk(struct mvpu_virtio_blk_state *b, struct mvpu_plic_state *
         uint8_t *hdr_p = gpa_ptr(ram, ram_size, d0.addr, sizeof(struct virtio_blk_req_hdr));
         if (!hdr_p || !(d0.flags & VIRTQ_DESC_F_NEXT))
             continue;
-        ram_cache_sync(hdr_p, sizeof(struct virtio_blk_req_hdr));
+        if (done_cnt > n_pending)
+            ram_cache_sync(hdr_p, sizeof(struct virtio_blk_req_hdr));
         struct virtio_blk_req_hdr hdr;
         memcpy(&hdr, hdr_p, sizeof(hdr));
 
@@ -646,7 +718,7 @@ void handle_virtio_blk(struct mvpu_virtio_blk_state *b, struct mvpu_plic_state *
             uint32_t written = (hdr.type == 0U ? req_bytes : 0U);
             if (st_buf) {
                 st_buf[0] = status;
-                ram_cache_sync(st_buf, 1);
+                ram_cache_sync_nodsb(st_buf, 1);
                 dma_inv_add(ctrls, num_harts, st_gpa, 1U, ram_size);
                 written += 1U;
             }
@@ -684,7 +756,7 @@ void handle_virtio_blk(struct mvpu_virtio_blk_state *b, struct mvpu_plic_state *
             if (!has_next) {
                 if (d.len > 0U) {
                     buf[0] = status;
-                    ram_cache_sync(buf, 1);
+                    ram_cache_sync_nodsb(buf, 1);
                     dma_inv_add(ctrls, num_harts, d.addr, 1U, ram_size);
                     written += 1U;
                 }
@@ -696,7 +768,7 @@ void handle_virtio_blk(struct mvpu_virtio_blk_state *b, struct mvpu_plic_state *
                 if (cp > d.len) cp = d.len;
                 memset(buf, 0, d.len);
                 memcpy(buf, id, cp);
-                ram_cache_sync(buf, d.len);
+                ram_cache_sync_nodsb(buf, d.len);
                 dma_inv_add(ctrls, num_harts, d.addr, d.len, ram_size);
                 written += d.len;
             } else if (hdr.type != 4U) {
@@ -776,38 +848,77 @@ void handle_virtio_net_tx(struct mvpu_virtio_net_state *n, struct mvpu_plic_stat
     memcpy(&avail_idx, avail_p + 2, 2);
     memcpy(&used_idx, used_p + 2, 2);
 
+    uint16_t n_pending = (uint16_t)(avail_idx - (uint16_t)q->last_avail_idx);
+    if (n_pending > qnum)
+        n_pending = (uint16_t)qnum;
+    if (n_pending > 0U) {
+        for (uint16_t s = 0; s < n_pending; s++) {
+            uint16_t rpos = (uint16_t)(q->last_avail_idx + s) % qnum;
+            uint16_t h;
+            memcpy(&h, avail_p + 4 + (size_t)rpos * 2U, 2);
+            uint16_t idx = h;
+            int guard = 0;
+            while (idx < qnum && guard++ < 64) {
+                struct virtq_desc d = descs[idx];
+                uint8_t *buf = gpa_ptr(ram, ram_size, d.addr, d.len);
+                if (buf && d.len > 0U)
+                    ram_cache_sync_nodsb(buf, d.len);
+                if (!(d.flags & VIRTQ_DESC_F_NEXT))
+                    break;
+                idx = d.next;
+            }
+        }
+        ram_cache_dsb();
+    }
+
     int processed = 0;
-    uint8_t pkt[2048];
+    uint16_t done_cnt = 0;
     while ((uint16_t)q->last_avail_idx != avail_idx) {
         uint16_t rpos = (uint16_t)q->last_avail_idx % qnum;
         uint16_t head;
         memcpy(&head, avail_p + 4 + (size_t)rpos * 2U, 2);
         q->last_avail_idx = (q->last_avail_idx + 1U) & 0xffffU;
+        done_cnt++;
         if (head >= qnum)
             continue;
 
-        size_t total = 0;
+        struct iovec iov[64];
+        int niov = 0;
+        size_t skip = 12U;
+        size_t payload = 0;
         uint16_t idx = head;
         int guard = 0;
         while (idx < qnum && guard++ < 64) {
             struct virtq_desc d = descs[idx];
             uint8_t *buf = gpa_ptr(ram, ram_size, d.addr, d.len);
-            if (buf && total < sizeof(pkt)) {
-                ram_cache_sync(buf, d.len);
-                size_t cp = d.len;
-                if (total + cp > sizeof(pkt))
-                    cp = sizeof(pkt) - total;
-                memcpy(pkt + total, buf, cp);
-                total += cp;
+            if (buf && d.len > 0U) {
+                if (done_cnt > n_pending)
+                    ram_cache_sync(buf, d.len);
+                if (skip >= d.len) {
+                    skip -= d.len;
+                } else {
+                    uint8_t *p = buf + skip;
+                    size_t len = d.len - skip;
+                    skip = 0U;
+                    if (niov > 0 && p == (uint8_t *)iov[niov - 1].iov_base + iov[niov - 1].iov_len) {
+                        iov[niov - 1].iov_len += len;
+                    } else if (niov < 64) {
+                        iov[niov].iov_base = p;
+                        iov[niov].iov_len = len;
+                        niov++;
+                    }
+                    payload += len;
+                }
             }
             if (!(d.flags & VIRTQ_DESC_F_NEXT))
                 break;
             idx = d.next;
         }
 
-        // skip virtio hdr
-        if (tap_fd >= 0 && total > 12U) {
-            ssize_t w = write(tap_fd, pkt + 12U, total - 12U);
+        if (tap_fd >= 0 && payload > 0U && niov > 0) {
+            ssize_t w = (niov == 1) ?
+                write(tap_fd, iov[0].iov_base, iov[0].iov_len) :
+                writev(tap_fd, iov, niov);
             if (w > 0)
                 (*net_tx)++;
         }
@@ -864,38 +975,89 @@ int handle_virtio_net_rx(struct mvpu_virtio_net_state *n, struct mvpu_plic_state
         return -1;
 
     int processed = 0;
+    struct io_span rx_spans[256];
+    int nrx_spans = 0;
     uint8_t frame[2048];
-    while ((uint16_t)q->last_avail_idx != avail_idx && processed < 64) {
-        ssize_t r = read(tap_fd, frame + 12U, sizeof(frame) - 12U);
-        if (r <= 0)
-            break;
-        memset(frame, 0, 12U);
-        size_t total = (size_t)r + 12U;
-
+    while ((uint16_t)q->last_avail_idx != avail_idx && processed < (int)qnum) {
         uint16_t rpos = (uint16_t)q->last_avail_idx % qnum;
         uint16_t head;
         memcpy(&head, avail_p + 4 + (size_t)rpos * 2U, 2);
-        q->last_avail_idx = (q->last_avail_idx + 1U) & 0xffffU;
-        if (head >= qnum)
+        if (head >= qnum) {
+            q->last_avail_idx = (q->last_avail_idx + 1U) & 0xffffU;
             continue;
+        }
 
+        struct virtq_desc d0 = descs[head];
+        uint8_t *b0 = gpa_ptr(ram, ram_size, d0.addr, d0.len);
         size_t off = 0;
-        uint16_t idx = head;
-        int guard = 0;
-        while (idx < qnum && off < total && guard++ < 64) {
-            struct virtq_desc d = descs[idx];
-            uint8_t *buf = gpa_ptr(ram, ram_size, d.addr, d.len);
-            if (buf) {
-                size_t cp = total - off;
-                if (cp > d.len) cp = d.len;
-                memcpy(buf, frame + off, cp);
-                ram_cache_sync_nodsb(buf, cp);
-                dma_inv_add(ctrls, num_harts, d.addr, (uint32_t)cp, ram_size);
-                off += cp;
-            }
-            if (!(d.flags & VIRTQ_DESC_F_NEXT))
+
+        if (b0 && !(d0.flags & VIRTQ_DESC_F_NEXT) && d0.len >= 1536U) {
+            ssize_t r = read(tap_fd, b0 + 12U, d0.len - 12U);
+            if (r <= 0)
                 break;
-            idx = d.next;
+            memset(b0, 0, 12U);
+            off = (size_t)r + 12U;
+            if (nrx_spans >= 256) {
+                io_sync_spans(rx_spans, nrx_spans, ram, ram_size, ctrls, num_harts, 1, 0);
+                nrx_spans = 0;
+            }
+            rx_spans[nrx_spans].off = (uint32_t)(d0.addr - MVPU64_RAM_BASE);
+            rx_spans[nrx_spans].end = rx_spans[nrx_spans].off + (uint32_t)off;
+            nrx_spans++;
+            q->last_avail_idx = (q->last_avail_idx + 1U) & 0xffffU;
+        } else if (b0 && d0.len == 12U && (d0.flags & VIRTQ_DESC_F_NEXT) && d0.next < qnum) {
+            struct virtq_desc d1 = descs[d0.next];
+            uint8_t *b1 = gpa_ptr(ram, ram_size, d1.addr, d1.len);
+            if (b1 && !(d1.flags & VIRTQ_DESC_F_NEXT) && d1.len >= 1514U) {
+                ssize_t r = read(tap_fd, b1, d1.len);
+                if (r <= 0)
+                    break;
+                memset(b0, 0, 12U);
+                off = (size_t)r + 12U;
+                if (nrx_spans >= 255) {
+                    io_sync_spans(rx_spans, nrx_spans, ram, ram_size, ctrls, num_harts, 1, 0);
+                    nrx_spans = 0;
+                }
+                rx_spans[nrx_spans].off = (uint32_t)(d0.addr - MVPU64_RAM_BASE);
+                rx_spans[nrx_spans].end = rx_spans[nrx_spans].off + 12U;
+                nrx_spans++;
+                rx_spans[nrx_spans].off = (uint32_t)(d1.addr - MVPU64_RAM_BASE);
+                rx_spans[nrx_spans].end = rx_spans[nrx_spans].off + (uint32_t)r;
+                nrx_spans++;
+                q->last_avail_idx = (q->last_avail_idx + 1U) & 0xffffU;
+            } else {
+                goto rx_slow;
+            }
+        } else {
+rx_slow:;
+            ssize_t r = read(tap_fd, frame + 12U, sizeof(frame) - 12U);
+            if (r <= 0)
+                break;
+            memset(frame, 0, 12U);
+            size_t total = (size_t)r + 12U;
+            q->last_avail_idx = (q->last_avail_idx + 1U) & 0xffffU;
+            uint16_t idx = head;
+            int guard = 0;
+            while (idx < qnum && off < total && guard++ < 64) {
+                struct virtq_desc d = descs[idx];
+                uint8_t *buf = gpa_ptr(ram, ram_size, d.addr, d.len);
+                if (buf) {
+                    size_t cp = total - off;
+                    if (cp > d.len) cp = d.len;
+                    memcpy(buf, frame + off, cp);
+                    if (nrx_spans >= 256) {
+                        io_sync_spans(rx_spans, nrx_spans, ram, ram_size, ctrls, num_harts, 1, 0);
+                        nrx_spans = 0;
+                    }
+                    rx_spans[nrx_spans].off = (uint32_t)(d.addr - MVPU64_RAM_BASE);
+                    rx_spans[nrx_spans].end = rx_spans[nrx_spans].off + (uint32_t)cp;
+                    nrx_spans++;
+                    off += cp;
+                }
+                if (!(d.flags & VIRTQ_DESC_F_NEXT))
+                    break;
+                idx = d.next;
+            }
         }
 
         struct virtq_used_elem ue = { head, (uint32_t)off };
@@ -907,6 +1069,7 @@ int handle_virtio_net_rx(struct mvpu_virtio_net_state *n, struct mvpu_plic_state
     }
 
     if (processed) {
+        io_sync_spans(rx_spans, nrx_spans, ram, ram_size, ctrls, num_harts, 1, 0);
         size_t ulen = 6U + (size_t)qnum * sizeof(struct virtq_used_elem);
         memcpy(used_p + 2, &used_idx, 2);
         ram_cache_sync(used_p, ulen);
