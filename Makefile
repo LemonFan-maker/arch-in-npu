@@ -48,6 +48,7 @@ $(BUILD)/mvpu_rv64_fast.o: src/mvpu_rv64_fast.S | $(BUILD)
 
 $(BUILD)/mvpu_rv64_core.elf: $(RV64_CORE_OBJS) $(BUILD)/mvpu_rv64_fast.o src/mvpu_vm.ld
 	$(RV_LD) -m elf32lriscv --lto-O1 --gc-sections -T src/mvpu_vm.ld $(RV64_CORE_OBJS) $(BUILD)/mvpu_rv64_fast.o -o $@
+	! llvm-objdump -t $@ | grep -q '\.text.*$$d'
 
 $(BUILD)/mvpu_rv64_core.bin: $(BUILD)/mvpu_rv64_core.elf
 	$(RV_OBJCOPY) -O binary $< $@

@@ -609,10 +609,6 @@ trap:
     return 1;
 }
 
-static const uint8_t s_csr_lo[11] = {
-    0x00, 0x04, 0x44, 0x05, 0x06, 0x40, 0x41, 0x42, 0x43, 0x80, 0x4d
-};
-
 COLD_FN
 int exec_system(struct vm64_ctx *v, uint32_t ir, uint64_t next_pc, uint64_t cur_cycle)
 {
@@ -676,13 +672,19 @@ trap:
     uint64_t *reg = NULL;
     uint64_t old = 0ULL;
     if ((csr >> 8) == 1U) {
-        uint8_t lo = (uint8_t)csr;
-        for (uint32_t i = 0; i < 11U; i++) {
-            if (s_csr_lo[i] == lo) {
-                reg = &c->sstatus + i;
-                old = *reg;
-                break;
-            }
+        uint32_t lo = csr & 0xffU;
+        uint32_t idx = 11U;
+        if (lo == 0x00U) idx = 0U;
+        else if (lo == 0x04U) idx = 1U;
+        else if (lo == 0x44U) idx = 2U;
+        else if (lo == 0x05U) idx = 3U;
+        else if (lo == 0x06U) idx = 4U;
+        else if (lo >= 0x40U && lo <= 0x43U) idx = 5U + (lo - 0x40U);
+        else if (lo == 0x80U) idx = 9U;
+        else if (lo == 0x4dU) idx = 10U;
+        if (idx < 11U) {
+            reg = &c->sstatus + idx;
+            old = *reg;
         }
     } else if (csr >= 1U && csr <= 3U) {
         uint32_t fsh = (csr == 2U) ? 5U : 0U;
