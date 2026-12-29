@@ -6,6 +6,9 @@ import org.bouncycastle.jce.provider.BouncyCastleProvider
 import java.security.Security
 
 class ArchNpuApp : Application() {
+    lateinit var container: AppContainer
+        private set
+
     override fun onCreate() {
         super.onCreate()
         Shell.setDefaultBuilder(
@@ -13,10 +16,15 @@ class ArchNpuApp : Application() {
                 .setFlags(Shell.FLAG_MOUNT_MASTER)
                 .setTimeout(15)
         )
-        // Android ships stripped BC; put full BC at end so Ed25519/SSHJ ciphers work
         if (Security.getProvider("BC") != null) {
             Security.removeProvider("BC")
         }
         Security.addProvider(BouncyCastleProvider())
+        container = AppContainer(this)
+    }
+
+    companion object {
+        fun of(context: android.content.Context): AppContainer =
+            (context.applicationContext as ArchNpuApp).container
     }
 }
