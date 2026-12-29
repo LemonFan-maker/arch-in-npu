@@ -925,7 +925,7 @@ void cache_flush_all(struct vm64_ctx *v)
 }
 
 
-uint8_t *cache_zero_line(struct vm64_ctx *v, uint32_t ofs)
+uint8_t *cache_alloc_line(struct vm64_ctx *v, uint32_t ofs)
 {
     uint32_t set = (ofs >> CACHE_LINE_SHIFT) & v->cache_set_mask;
     uint32_t tag = (ofs >> CACHE_LINE_SHIFT) & CACHE_TAG_MASK;
@@ -1000,10 +1000,7 @@ uint8_t *cache_zero_line(struct vm64_ctx *v, uint32_t ofs)
             v->l2_tags[l2_idx] = 0U;
     }
     pl2_drop(v, ofs, 1);
-    uint32_t *w = (uint32_t *)(v->cdata + (slot << CACHE_LINE_SHIFT));
-    for (uint32_t i = 0; i < CACHE_LINE_SIZE / 4U; i++)
-        w[i] = 0U;
-    return (uint8_t *)w;
+    return v->cdata + (slot << CACHE_LINE_SHIFT);
 }
 
 COLD_FN

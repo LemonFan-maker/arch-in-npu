@@ -8,6 +8,7 @@
 
 // sram layout
 #define SRAM_SIMD_ARGS 0x19645000U
+#define SRAM_ZERO_LINE 0x19645200U
 #define SRAM_STATE_BASE 0x19645400U
 #define SRAM_CACHE_TAGS 0x19646000U
 #define SRAM_CACHE_LRU 0x19647000U
@@ -362,13 +363,14 @@ void smp_sync_peer(struct vm64_ctx *v);
 int smp_peer_updated(struct vm64_ctx *v, uint32_t ofs, uint32_t tail, uint32_t head);
 uint8_t *cache_miss(struct vm64_ctx *v, uint32_t ofs, uint32_t set, uint32_t tag, int is_write);
 void cache_flush_all(struct vm64_ctx *v);
-uint8_t *cache_zero_line(struct vm64_ctx *v, uint32_t ofs);
+uint8_t *cache_alloc_line(struct vm64_ctx *v, uint32_t ofs);
 int smp_wfi_wait(struct vm64_ctx *v);
 int smp_periodic_sync(struct vm64_ctx *v, uint32_t rem);
 
-uint32_t ram_ld4(struct vm64_ctx *v, uint32_t ofs);
-uint64_t ram_ld8(struct vm64_ctx *v, uint32_t ofs);
+uint64_t ram_ld_n(struct vm64_ctx *v, uint32_t ofs, uint32_t sz);
 void ram_st_n(struct vm64_ctx *v, uint32_t ofs, uint32_t sz, uint64_t val);
+uint64_t mvpu_load_bytes(const uint8_t *p, uint32_t sz);
+void mvpu_store_bytes(uint8_t *p, uint32_t sz, uint64_t val);
 int sv39_walk_slow(struct vm64_ctx *v, uint64_t va, int access, uint64_t *pa_out);
 int vmem_read_slow(struct vm64_ctx *v, uint64_t va, uint32_t size, uint64_t *out);
 int vmem_write_slow(struct vm64_ctx *v, uint64_t va, uint32_t size, uint64_t val);
@@ -555,9 +557,10 @@ static inline void smp_inv_line(struct vm64_ctx *v, uint32_t ofs)
 uint8_t *cache_lookup(struct vm64_ctx *v, uint32_t ofs, int is_write);
 
 
-uint8_t ram_ld1(struct vm64_ctx *v, uint32_t ofs);
-
-uint16_t ram_ld2(struct vm64_ctx *v, uint32_t ofs);
+static inline uint8_t ram_ld1(struct vm64_ctx *v, uint32_t ofs) { return (uint8_t)ram_ld_n(v, ofs, 1U); }
+static inline uint16_t ram_ld2(struct vm64_ctx *v, uint32_t ofs) { return (uint16_t)ram_ld_n(v, ofs, 2U); }
+static inline uint32_t ram_ld4(struct vm64_ctx *v, uint32_t ofs) { return (uint32_t)ram_ld_n(v, ofs, 4U); }
+static inline uint64_t ram_ld8(struct vm64_ctx *v, uint32_t ofs) { return ram_ld_n(v, ofs, 8U); }
 
 static inline void ram_st1(struct vm64_ctx *v, uint32_t ofs, uint8_t val) { ram_st_n(v, ofs, 1U, val); }
 static inline void ram_st2(struct vm64_ctx *v, uint32_t ofs, uint16_t val) { ram_st_n(v, ofs, 2U, val); }

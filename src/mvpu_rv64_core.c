@@ -853,9 +853,8 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
             uint32_t vidx = ((uint32_t)mem_va >> 8) & VL_MASK;
             __asm__("" : "+r"(vidx));
             struct vl_entry *e = &VL_DR_TBL(v)[vidx];
-            if (vl_tag_match(e->tag0, mem_va, vl_gen) && ((loff & 7U) == 0U)) {
-                const uint32_t *w = (const uint32_t *)(e->ptr + loff);
-                uint64_t val = (uint64_t)w[0] | ((uint64_t)w[1] << 32);
+            if (vl_tag_match(e->tag0, mem_va, vl_gen) && loff <= CACHE_LINE_SIZE - 8U) {
+                uint64_t val = mvpu_load_bytes(e->ptr + loff, 8U);
                 if (mem_rd) x[mem_rd] = val;
                 pc += 2ULL;
                 continue;
@@ -881,14 +880,8 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
             __asm__("" : "+r"(vidx));
             struct vl_entry *e = &VL_DR_TBL(v)[vidx];
             if (vl_tag_match(e->tag0, mem_va, vl_gen) &&
-                ((loff & (mem_sz - 1U)) == 0U)) {
-                const uint8_t *p = e->ptr + loff;
-                if (mem_sz == 8U) {
-                    const uint32_t *w = (const uint32_t *)p;
-                    val = (uint64_t)w[0] | ((uint64_t)w[1] << 32);
-                } else if (mem_sz == 4U) val = *(const uint32_t *)p;
-                else if (mem_sz == 2U) val = *(const uint16_t *)p;
-                else val = p[0];
+                loff <= CACHE_LINE_SIZE - mem_sz) {
+                val = mvpu_load_bytes(e->ptr + loff, mem_sz);
             } else {
 #if defined(HOST_SIM) && !defined(HOST_JIT_SIM)
             do_load_slow:
@@ -911,7 +904,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                 }
             }
 #else
-            int err = vmem_read_slow(v, mem_va, mem_sz, &val);
+            int err = vmem_read(v, mem_va, mem_sz, &val);
             if (err) {
                 c->pc = pc;
                 raise_s_trap(v, (uint64_t)err, mem_va);
@@ -941,10 +934,8 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
             uint32_t vidx = ((uint32_t)mem_va >> 8) & VL_MASK;
             __asm__("" : "+r"(vidx));
             struct vl_entry *e = &VL_DW_TBL(v)[vidx];
-            if (vl_tag_match(e->tag0, mem_va, vl_gen) && ((soff & 7U) == 0U)) {
-                uint32_t *w = (uint32_t *)(e->ptr + soff);
-                w[0] = (uint32_t)mem_val;
-                w[1] = (uint32_t)(mem_val >> 32);
+            if (vl_tag_match(e->tag0, mem_va, vl_gen) && soff <= CACHE_LINE_SIZE - 8U) {
+                mvpu_store_bytes(e->ptr + soff, 8U, mem_val);
                 if (mem_f3) {
                     uint32_t vah = (uint32_t)(mem_va >> 32) + 0x40U;
                     if (vah < 0x80U) {
@@ -974,15 +965,8 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
             __asm__("" : "+r"(vidx));
             struct vl_entry *e = &VL_DW_TBL(v)[vidx];
             if (vl_tag_match(e->tag0, mem_va, vl_gen) &&
-                ((soff & (mem_sz - 1U)) == 0U)) {
-                uint8_t *p = e->ptr + soff;
-                if (mem_sz == 8U) {
-                    uint32_t *w = (uint32_t *)p;
-                    w[0] = (uint32_t)mem_val;
-                    w[1] = (uint32_t)(mem_val >> 32);
-                } else if (mem_sz == 4U) *(uint32_t *)p = (uint32_t)mem_val;
-                else if (mem_sz == 2U) *(uint16_t *)p = (uint16_t)mem_val;
-                else p[0] = (uint8_t)mem_val;
+                soff <= CACHE_LINE_SIZE - mem_sz) {
+                mvpu_store_bytes(e->ptr + soff, mem_sz, mem_val);
             } else {
 #if defined(HOST_SIM) && !defined(HOST_JIT_SIM)
             do_store_slow:
@@ -1004,7 +988,7 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
                 }
             }
 #else
-            int err = vmem_write_slow(v, mem_va, mem_sz, mem_val);
+            int err = vmem_write(v, mem_va, mem_sz, mem_val);
             if (err) {
                 c->pc = pc;
                 raise_s_trap(v, (uint64_t)err, mem_va);
@@ -1409,7 +1393,7 @@ void mvpu_vm_main(uint32_t ctrl_iova)
 
 #ifndef HOST_SIM
     volatile uint32_t *sargs = (volatile uint32_t *)(uintptr_t)SRAM_SIMD_ARGS;
-    for (uint32_t i = 0; i < 128U; i++)
+    for (uint32_t i = 0; i < 192U; i++)
         sargs[i] = 0U;
     uint32_t *itags = (uint32_t *)(uintptr_t)SRAM_JIT_IMEM_TAGS;
     for (uint32_t i = 0; i < 64U; i++)

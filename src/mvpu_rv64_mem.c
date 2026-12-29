@@ -1,143 +1,133 @@
 #include "mvpu_rv64_internal.h"
 
-uint32_t ram_ld4(struct vm64_ctx *v, uint32_t ofs)
+static uint32_t ld4_u(const uint8_t *p)
 {
-    if (!v->use_cache || v->smp_mode) {
-        if (v->smp_mode) {
-            if ((ofs & CACHE_LINE_MASK) > CACHE_LINE_SIZE - 4U)
-                return (uint32_t)ram_ld1(v, ofs) | ((uint32_t)ram_ld1(v, ofs + 1U) << 8) |
-                    ((uint32_t)ram_ld1(v, ofs + 2U) << 16) | ((uint32_t)ram_ld1(v, ofs + 3U) << 24);
-            uint32_t line_ofs = ofs & ~CACHE_LINE_MASK;
-            int hit = smp_dc_find(v, line_ofs);
-            const uint8_t *p;
-            if (hit >= 0)
-                p = v->smp_dc_data + ((uint32_t)hit << CACHE_LINE_SHIFT) + (ofs & CACHE_LINE_MASK);
-            else {
-                smp_wb_wait_peer(v, line_ofs);
-                smp_sync_peer(v);
-                p = v->ram + ofs;
-            }
-            if ((ofs & 3U) == 0U) return *(const uint32_t *)p;
-            return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-        }
-        if ((ofs & 3U) == 0) return *(const uint32_t *)(v->ram + ofs);
-        return (uint32_t)v->ram[ofs] | ((uint32_t)v->ram[ofs + 1U] << 8) |
-            ((uint32_t)v->ram[ofs + 2U] << 16) | ((uint32_t)v->ram[ofs + 3U] << 24);
+    if (((uintptr_t)p & 1U) == 0U)
+        return (uint32_t)*(const uint16_t *)p | ((uint32_t)*(const uint16_t *)(p + 2) << 16);
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+        ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void st4_u(uint8_t *p, uint32_t v)
+{
+    if (((uintptr_t)p & 1U) == 0U) {
+        *(uint16_t *)p = (uint16_t)v;
+        *(uint16_t *)(p + 2) = (uint16_t)(v >> 16);
+        return;
     }
-    if ((ofs & CACHE_LINE_MASK) <= CACHE_LINE_SIZE - 4U) {
-        uint8_t *p = cache_lookup(v, ofs, 0);
-        if ((ofs & 3U) == 0) return *(const uint32_t *)p;
-        return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-    }
-    return (uint32_t)ram_ld1(v, ofs) | ((uint32_t)ram_ld1(v, ofs + 1U) << 8) |
-        ((uint32_t)ram_ld1(v, ofs + 2U) << 16) | ((uint32_t)ram_ld1(v, ofs + 3U) << 24);
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
 }
 
 __attribute__((noinline))
-uint64_t ram_ld8(struct vm64_ctx *v, uint32_t ofs)
+uint64_t mvpu_load_bytes(const uint8_t *p, uint32_t sz)
 {
-    if (v->smp_mode && v->vlm_locks) {
-        if ((ofs & CACHE_LINE_MASK) > CACHE_LINE_SIZE - 8U)
-            return (uint64_t)ram_ld4(v, ofs) | ((uint64_t)ram_ld4(v, ofs + 4U) << 32);
+    uintptr_t a = (uintptr_t)p;
+    if (sz == 8U) {
+        if ((a & 3U) == 0U) {
+            const uint32_t *w = (const uint32_t *)p;
+            return (uint64_t)w[0] | ((uint64_t)w[1] << 32);
+        }
+        return (uint64_t)ld4_u(p) | ((uint64_t)ld4_u(p + 4) << 32);
+    }
+    if (sz == 4U)
+        return ((a & 3U) == 0U) ? *(const uint32_t *)p : ld4_u(p);
+    if (sz == 2U)
+        return ((a & 1U) == 0U) ? *(const uint16_t *)p :
+            ((uint32_t)p[0] | ((uint32_t)p[1] << 8));
+    return p[0];
+}
+
+__attribute__((noinline))
+void mvpu_store_bytes(uint8_t *p, uint32_t sz, uint64_t val)
+{
+    uintptr_t a = (uintptr_t)p;
+    uint32_t lo = (uint32_t)val;
+    if (sz == 8U) {
+        uint32_t hi = (uint32_t)(val >> 32);
+        if ((a & 3U) == 0U) {
+            uint32_t *w = (uint32_t *)p;
+            w[0] = lo;
+            w[1] = hi;
+        } else {
+            st4_u(p, lo);
+            st4_u(p + 4, hi);
+        }
+    } else if (sz == 4U) {
+        if ((a & 3U) == 0U) *(uint32_t *)p = lo;
+        else st4_u(p, lo);
+    } else if (sz == 2U) {
+        if ((a & 1U) == 0U) {
+            *(uint16_t *)p = (uint16_t)lo;
+        } else {
+            p[0] = (uint8_t)lo;
+            p[1] = (uint8_t)(lo >> 8);
+        }
+    } else {
+        p[0] = (uint8_t)lo;
+    }
+}
+
+__attribute__((noinline))
+uint64_t ram_ld_n(struct vm64_ctx *v, uint32_t ofs, uint32_t sz)
+{
+    uint32_t lo = ofs & CACHE_LINE_MASK;
+    if ((v->use_cache || v->smp_mode) && lo > CACHE_LINE_SIZE - sz) {
+        uint32_t rlo = 0U, rhi = 0U;
+        for (uint32_t i = 0; i < sz; i++) {
+            uint32_t b = (uint32_t)ram_ld_n(v, ofs + i, 1U);
+            if (i < 4U) rlo |= b << (i * 8U);
+            else rhi |= b << ((i - 4U) * 8U);
+        }
+        return (uint64_t)rlo | ((uint64_t)rhi << 32);
+    }
+    if (v->smp_mode) {
         uint32_t line_ofs = ofs & ~CACHE_LINE_MASK;
-        smp_sync_peer(v);
+        if (sz == 8U && v->vlm_locks)
+            smp_sync_peer(v);
         int hit = smp_dc_find(v, line_ofs);
         const uint8_t *p;
         if (hit >= 0) {
-            p = v->smp_dc_data + ((uint32_t)hit << CACHE_LINE_SHIFT) + (ofs & CACHE_LINE_MASK);
+            p = v->smp_dc_data + ((uint32_t)hit << CACHE_LINE_SHIFT) + lo;
         } else {
             smp_wb_wait_peer(v, line_ofs);
             smp_sync_peer(v);
             p = v->ram + ofs;
         }
-        if ((ofs & 3U) == 0U) {
-            const uint32_t *w = (const uint32_t *)p;
-            return (uint64_t)w[0] | ((uint64_t)w[1] << 32);
-        }
-        uint32_t lo = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-        uint32_t hi = (uint32_t)p[4] | ((uint32_t)p[5] << 8) | ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
-        return (uint64_t)lo | ((uint64_t)hi << 32);
+        return mvpu_load_bytes(p, sz);
     }
-    if (!v->use_cache) {
-        if ((ofs & 3U) == 0U) {
-            const uint32_t *w = (const uint32_t *)(v->ram + ofs);
-            return (uint64_t)w[0] | ((uint64_t)w[1] << 32);
-        }
-    } else if ((ofs & 7U) == 0U && (ofs & CACHE_LINE_MASK) <= CACHE_LINE_SIZE - 8U) {
-        const uint32_t *w = (const uint32_t *)cache_lookup(v, ofs, 0);
-        return (uint64_t)w[0] | ((uint64_t)w[1] << 32);
-    }
-    uint32_t lo = ram_ld4(v, ofs);
-    uint32_t hi = ram_ld4(v, ofs + 4U);
-    return (uint64_t)lo | ((uint64_t)hi << 32);
-}
-
-static uint64_t load_bytes(const uint8_t *p, uint32_t sz)
-{
-    if (sz == 1U) return p[0];
-    if (sz == 2U && (((uintptr_t)p & 1U) == 0U)) return *(const uint16_t *)p;
-    if (sz == 4U && (((uintptr_t)p & 3U) == 0U)) return *(const uint32_t *)p;
-    if (sz == 8U && (((uintptr_t)p & 3U) == 0U)) {
-        const uint32_t *w = (const uint32_t *)p;
-        return (uint64_t)w[0] | ((uint64_t)w[1] << 32);
-    }
-    uint64_t acc = 0ULL;
-    for (uint32_t i = 0; i < sz; i++)
-        acc |= ((uint64_t)p[i] << (i * 8U));
-    return acc;
-}
-
-static void store_bytes(uint8_t *p, uint32_t sz, uint64_t val)
-{
-    if (sz == 1U) {
-        p[0] = (uint8_t)val;
-    } else if (sz == 2U && (((uintptr_t)p & 1U) == 0U)) {
-        *(uint16_t *)p = (uint16_t)val;
-    } else if (sz == 4U && (((uintptr_t)p & 3U) == 0U)) {
-        *(uint32_t *)p = (uint32_t)val;
-    } else if (sz == 8U && (((uintptr_t)p & 3U) == 0U)) {
-        uint32_t *w = (uint32_t *)p;
-        w[0] = (uint32_t)val;
-        w[1] = (uint32_t)(val >> 32);
-    } else {
-        for (uint32_t i = 0; i < sz; i++)
-            p[i] = (uint8_t)(val >> (i * 8U));
-    }
+    return mvpu_load_bytes(v->use_cache ? cache_lookup(v, ofs, 0) : (v->ram + ofs), sz);
 }
 
 __attribute__((noinline))
 void ram_st_n(struct vm64_ctx *v, uint32_t ofs, uint32_t sz, uint64_t val)
 {
     uint32_t lo = ofs & CACHE_LINE_MASK;
-    if (v->smp_mode) {
-        if (lo > CACHE_LINE_SIZE - sz) {
-            for (uint32_t i = 0; i < sz; i++)
-                ram_st_n(v, ofs + i, 1U, (val >> (i * 8U)) & 0xffULL);
-            return;
+    if ((v->use_cache || v->smp_mode) && lo > CACHE_LINE_SIZE - sz) {
+        uint32_t vlo = (uint32_t)val;
+        uint32_t vhi = (uint32_t)(val >> 32);
+        for (uint32_t i = 0; i < sz; i++) {
+            uint32_t b = (i < 4U) ? (vlo >> (i * 8U)) : (vhi >> ((i - 4U) * 8U));
+            ram_st_n(v, ofs + i, 1U, b & 0xffU);
         }
+        return;
+    }
+    if (v->smp_mode) {
         uint32_t line_ofs = ofs & ~CACHE_LINE_MASK;
         if (v->use_cache) {
-            store_bytes(smp_claim_m_line(v, line_ofs, 0) + lo, sz, val);
+            mvpu_store_bytes(smp_claim_m_line(v, line_ofs, 0) + lo, sz, val);
             return;
         }
         smp_amo_acquire(v);
-        store_bytes(v->ram + ofs, sz, val);
+        mvpu_store_bytes(v->ram + ofs, sz, val);
         smp_pub_push(v, line_ofs);
         smp_amo_release(v);
         smp_inv_i_line(v, ofs);
         return;
     }
-    if (!v->use_cache) {
-        store_bytes(v->ram + ofs, sz, val);
-        return;
-    }
-    if (lo <= CACHE_LINE_SIZE - sz) {
-        store_bytes(cache_lookup(v, ofs, 1), sz, val);
-        return;
-    }
-    for (uint32_t i = 0; i < sz; i++)
-        *cache_lookup(v, ofs + i, 1) = (uint8_t)(val >> (i * 8U));
+    mvpu_store_bytes(v->use_cache ? cache_lookup(v, ofs, 1) : (v->ram + ofs), sz, val);
 }
 
 
@@ -391,13 +381,10 @@ int vmem_read_slow(struct vm64_ctx *v, uint64_t va, uint32_t size, uint64_t *out
     if (pa >= MVPU64_RAM_BASE && pa - MVPU64_RAM_BASE <= (uint64_t)v->ram_size - size) {
         uint32_t ofs = (uint32_t)(pa - MVPU64_RAM_BASE);
         if (v->use_cache && (ofs & CACHE_LINE_MASK) <= CACHE_LINE_SIZE - size) {
-            *out = load_bytes(vmem_fill_line(v, va, ofs, 0), size);
+            *out = mvpu_load_bytes(vmem_fill_line(v, va, ofs, 0), size);
             return 0;
         }
-        if (size == 1U) *out = ram_ld1(v, ofs);
-        else if (size == 2U) *out = ram_ld2(v, ofs);
-        else if (size == 4U) *out = ram_ld4(v, ofs);
-        else *out = ram_ld8(v, ofs);
+        *out = ram_ld_n(v, ofs, size);
         return 0;
     }
     if (pa < MVPU64_RAM_BASE) {
@@ -422,7 +409,7 @@ int vmem_write_slow(struct vm64_ctx *v, uint64_t va, uint32_t size, uint64_t val
     if (pa >= MVPU64_RAM_BASE && pa - MVPU64_RAM_BASE <= (uint64_t)v->ram_size - size) {
         uint32_t ofs = (uint32_t)(pa - MVPU64_RAM_BASE);
         if (v->use_cache && (ofs & CACHE_LINE_MASK) <= CACHE_LINE_SIZE - size) {
-            store_bytes(vmem_fill_line(v, va, ofs, 1), size, val);
+            mvpu_store_bytes(vmem_fill_line(v, va, ofs, 1), size, val);
             return 0;
         }
         ram_st_n(v, ofs, size, val);
@@ -551,23 +538,13 @@ int sv39_translate(struct vm64_ctx *v, uint64_t va, int access, uint64_t *pa_out
 
 int vmem_read(struct vm64_ctx *v, uint64_t va, uint32_t size, uint64_t *out)
 {
-    uint32_t off = (uint32_t)va & 0xffU;
-    struct vl_entry *e = &VL_DR_TBL(v)[((uint32_t)va >> 8) & VL_MASK];
+    uint32_t off = (uint32_t)va & CACHE_LINE_MASK;
+    struct vl_entry *e = &VL_DR_TBL(v)[((uint32_t)va >> CACHE_LINE_SHIFT) & VL_MASK];
     if (vl_tag_match(e->tag0, va, v->vl_cur_gen) &&
-        ((off & (size - 1U)) == 0U)) {
-        const uint8_t *p = e->ptr + off;
+        off <= CACHE_LINE_SIZE - size) {
         v->hits++;
         v->tlb_hits++;
-        if (size == 8U) {
-            const uint32_t *w = (const uint32_t *)p;
-            *out = (uint64_t)w[0] | ((uint64_t)w[1] << 32);
-        } else if (size == 4U) {
-            *out = *(const uint32_t *)p;
-        } else if (size == 2U) {
-            *out = *(const uint16_t *)p;
-        } else {
-            *out = p[0];
-        }
+        *out = mvpu_load_bytes(e->ptr + off, size);
         return 0;
     }
     return vmem_read_slow(v, va, size, out);
@@ -575,68 +552,14 @@ int vmem_read(struct vm64_ctx *v, uint64_t va, uint32_t size, uint64_t *out)
 
 int vmem_write(struct vm64_ctx *v, uint64_t va, uint32_t size, uint64_t val)
 {
-    uint32_t off = (uint32_t)va & 0xffU;
-    struct vl_entry *e = &VL_DW_TBL(v)[((uint32_t)va >> 8) & VL_MASK];
+    uint32_t off = (uint32_t)va & CACHE_LINE_MASK;
+    struct vl_entry *e = &VL_DW_TBL(v)[((uint32_t)va >> CACHE_LINE_SHIFT) & VL_MASK];
     if (vl_tag_match(e->tag0, va, v->vl_cur_gen) &&
-        ((off & (size - 1U)) == 0U)) {
-        uint8_t *p = e->ptr + off;
+        off <= CACHE_LINE_SIZE - size) {
         v->hits++;
         v->tlb_hits++;
-        if (size == 8U) {
-            uint32_t *w = (uint32_t *)p;
-            w[0] = (uint32_t)val;
-            w[1] = (uint32_t)(val >> 32);
-        } else if (size == 4U) {
-            *(uint32_t *)p = (uint32_t)val;
-        } else if (size == 2U) {
-            *(uint16_t *)p = (uint16_t)val;
-        } else {
-            p[0] = (uint8_t)val;
-        }
+        mvpu_store_bytes(e->ptr + off, size, val);
         return 0;
     }
     return vmem_write_slow(v, va, size, val);
-}
-
-uint8_t ram_ld1(struct vm64_ctx *v, uint32_t ofs)
-{
-    if (v->smp_mode) {
-        uint32_t line_ofs = ofs & ~CACHE_LINE_MASK;
-        int hit = smp_dc_find(v, line_ofs);
-        if (hit >= 0)
-            return v->smp_dc_data[((uint32_t)hit << CACHE_LINE_SHIFT) + (ofs & CACHE_LINE_MASK)];
-        smp_wb_wait_peer(v, line_ofs);
-        smp_sync_peer(v);
-        return v->ram[ofs];
-    }
-    return v->use_cache ? *cache_lookup(v, ofs, 0) : v->ram[ofs];
-}
-
-uint16_t ram_ld2(struct vm64_ctx *v, uint32_t ofs)
-{
-    if (!v->use_cache || v->smp_mode) {
-        if (v->smp_mode) {
-            if ((ofs & CACHE_LINE_MASK) > CACHE_LINE_SIZE - 2U)
-                return (uint16_t)ram_ld1(v, ofs) | ((uint16_t)ram_ld1(v, ofs + 1U) << 8);
-            uint32_t line_ofs = ofs & ~CACHE_LINE_MASK;
-            int hit = smp_dc_find(v, line_ofs);
-            const uint8_t *p;
-            if (hit >= 0)
-                p = v->smp_dc_data + ((uint32_t)hit << CACHE_LINE_SHIFT) + (ofs & CACHE_LINE_MASK);
-            else {
-                smp_wb_wait_peer(v, line_ofs);
-                smp_sync_peer(v);
-                p = v->ram + ofs;
-            }
-            return ((ofs & 1U) == 0U) ? *(const uint16_t *)p : ((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-        }
-        if ((ofs & 1U) == 0) return *(const uint16_t *)(v->ram + ofs);
-        return (uint16_t)v->ram[ofs] | ((uint16_t)v->ram[ofs + 1U] << 8);
-    }
-    if ((ofs & CACHE_LINE_MASK) <= CACHE_LINE_SIZE - 2U) {
-        uint8_t *p = cache_lookup(v, ofs, 0);
-        if ((ofs & 1U) == 0) return *(const uint16_t *)p;
-        return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
-    }
-    return (uint16_t)ram_ld1(v, ofs) | ((uint16_t)ram_ld1(v, ofs + 1U) << 8);
 }
