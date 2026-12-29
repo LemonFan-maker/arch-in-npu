@@ -73,18 +73,30 @@ void handle_mdla(struct mvpu_mdla_mmio_state *m,
     uint8_t *ram, uint32_t ram_size, uint64_t *mdla_calls);
 #endif
 
-static inline void ram_cache_sync(void *ptr, size_t len)
+static inline void ram_cache_sync_nodsb(void *ptr, size_t len)
 {
 #if defined(__aarch64__) && !defined(HOST_SIM)
     uintptr_t p = (uintptr_t)ptr & ~(uintptr_t)63U;
     uintptr_t end = ((uintptr_t)ptr + len + 63U) & ~(uintptr_t)63U;
     for (; p < end; p += 64U)
         __asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
-    __asm__ volatile("dsb sy" : : : "memory");
 #else
     (void)ptr;
     (void)len;
 #endif
+}
+
+static inline void ram_cache_dsb(void)
+{
+#if defined(__aarch64__) && !defined(HOST_SIM)
+    __asm__ volatile("dsb sy" : : : "memory");
+#endif
+}
+
+static inline void ram_cache_sync(void *ptr, size_t len)
+{
+    ram_cache_sync_nodsb(ptr, len);
+    ram_cache_dsb();
 }
 
 extern volatile sig_atomic_t g_stop;
@@ -110,7 +122,7 @@ int tap_open(const char *ifname);
 void handle_virtio_net_tx(struct mvpu_virtio_net_state *n, struct mvpu_plic_state *plic,
     uint8_t *ram, uint32_t ram_size, int tap_fd, uint64_t *tot_tx,
     struct mvpu_rv64_ctrl **ctrls, uint32_t num_harts);
-void handle_virtio_net_rx(struct mvpu_virtio_net_state *n, struct mvpu_plic_state *plic,
+int handle_virtio_net_rx(struct mvpu_virtio_net_state *n, struct mvpu_plic_state *plic,
     uint8_t *ram, uint32_t ram_size, int tap_fd, uint64_t *net_rx,
     struct mvpu_rv64_ctrl **ctrls, uint32_t num_harts);
 void drain_tx(struct mvpu_rv64_ctrl *ctrl, const char *stop_str, int *hit_stop);

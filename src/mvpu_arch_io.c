@@ -1,3 +1,4 @@
+#define _DEFAULT_SOURCE
 #include "mvpu_arch_internal.h"
 #include "softfp.h"
 
@@ -13,6 +14,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <termios.h>
 #include <unistd.h>
@@ -280,20 +282,213 @@ void dma_inv_add(struct mvpu_rv64_ctrl **ctrls, uint32_t num_harts,
     uint32_t base = (uint32_t)rel & ~255U;
     uint64_t end64 = (rel + len + 255ULL) & ~255ULL;
     uint32_t end = (end64 > ram_size) ? ram_size : (uint32_t)end64;
+    if (end <= base)
+        return;
     for (uint32_t h = 0; h < num_harts; h++) {
         struct mvpu_rv64_ctrl *ch = ctrls[h];
+        if (!ch->vlm_l2_base)
+            continue;
+        uint32_t ovf = ch->smp_mode ? 64U : 2U;
+        if (ch->vlm_l2_flags & ovf)
+            continue;
         uint32_t n = ch->dma_inv_n;
-        if (n > 0U && base <= ch->dma_inv_end[n - 1U] && end >= ch->dma_inv_base[n - 1U]) {
-            if (base < ch->dma_inv_base[n - 1U]) ch->dma_inv_base[n - 1U] = base;
-            if (end > ch->dma_inv_end[n - 1U]) ch->dma_inv_end[n - 1U] = end;
+        uint32_t b = base;
+        uint32_t e = end;
+        uint32_t lo = 0U;
+        while (lo < n && ch->dma_inv_end[lo] < b)
+            lo++;
+        uint32_t hi = lo;
+        while (hi < n && ch->dma_inv_base[hi] <= e)
+            hi++;
+        if (lo < hi) {
+            if (ch->dma_inv_base[lo] < b) b = ch->dma_inv_base[lo];
+            if (ch->dma_inv_end[hi - 1U] > e) e = ch->dma_inv_end[hi - 1U];
+            ch->dma_inv_base[lo] = b;
+            ch->dma_inv_end[lo] = e;
+            uint32_t drop = hi - lo - 1U;
+            if (drop > 0U) {
+                uint32_t tail = n - hi;
+                if (tail > 0U) {
+                    memmove(ch->dma_inv_base + lo + 1U, ch->dma_inv_base + hi, tail * sizeof(uint32_t));
+                    memmove(ch->dma_inv_end + lo + 1U, ch->dma_inv_end + hi, tail * sizeof(uint32_t));
+                }
+                ch->dma_inv_n = n - drop;
+            }
         } else if (n < MVPU64_DMA_INV_MAX) {
-            ch->dma_inv_base[n] = base;
-            ch->dma_inv_end[n] = end;
+            uint32_t tail = n - lo;
+            if (tail > 0U) {
+                memmove(ch->dma_inv_base + lo + 1U, ch->dma_inv_base + lo, tail * sizeof(uint32_t));
+                memmove(ch->dma_inv_end + lo + 1U, ch->dma_inv_end + lo, tail * sizeof(uint32_t));
+            }
+            ch->dma_inv_base[lo] = b;
+            ch->dma_inv_end[lo] = e;
             ch->dma_inv_n = n + 1U;
         } else {
-            ch->vlm_l2_flags |= 64U | 2U;
+            ch->vlm_l2_flags |= ovf;
         }
     }
+}
+
+#define BLK_IOV_MAX 64
+
+struct blk_pending_req {
+    uint16_t head;
+    uint8_t *st_buf;
+    uint64_t st_gpa;
+    uint32_t written;
+};
+
+struct blk_batch {
+    int dir;
+    uint64_t off;
+    uint64_t end;
+    struct iovec iov[BLK_IOV_MAX];
+    int niov;
+    struct blk_pending_req reqs[128];
+    int nreqs;
+};
+
+static int blk_preadv_all(int fd, const struct iovec *iov, int niov, uint64_t off)
+{
+    int idx = 0;
+    size_t skip = 0;
+    while (idx < niov) {
+        ssize_t r;
+        if (skip == 0) {
+            r = (niov - idx == 1) ?
+                pread(fd, iov[idx].iov_base, iov[idx].iov_len, (off_t)off) :
+                preadv(fd, iov + idx, niov - idx, (off_t)off);
+        } else {
+            r = pread(fd, (uint8_t *)iov[idx].iov_base + skip,
+                iov[idx].iov_len - skip, (off_t)off);
+        }
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (r == 0) {
+            while (idx < niov) {
+                memset((uint8_t *)iov[idx].iov_base + skip, 0, iov[idx].iov_len - skip);
+                skip = 0;
+                idx++;
+            }
+            return 0;
+        }
+        off += (uint64_t)r;
+        size_t adv = (size_t)r;
+        while (idx < niov && adv > 0) {
+            size_t rem = iov[idx].iov_len - skip;
+            if (adv < rem) {
+                skip += adv;
+                adv = 0;
+            } else {
+                adv -= rem;
+                skip = 0;
+                idx++;
+            }
+        }
+    }
+    return 0;
+}
+
+static int blk_pwritev_all(int fd, const struct iovec *iov, int niov, uint64_t off)
+{
+    int idx = 0;
+    size_t skip = 0;
+    while (idx < niov) {
+        ssize_t w;
+        if (skip == 0) {
+            w = (niov - idx == 1) ?
+                pwrite(fd, iov[idx].iov_base, iov[idx].iov_len, (off_t)off) :
+                pwritev(fd, iov + idx, niov - idx, (off_t)off);
+        } else {
+            w = pwrite(fd, (uint8_t *)iov[idx].iov_base + skip,
+                iov[idx].iov_len - skip, (off_t)off);
+        }
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (w == 0)
+            return -1;
+        off += (uint64_t)w;
+        size_t adv = (size_t)w;
+        while (idx < niov && adv > 0) {
+            size_t rem = iov[idx].iov_len - skip;
+            if (adv < rem) {
+                skip += adv;
+                adv = 0;
+            } else {
+                adv -= rem;
+                skip = 0;
+                idx++;
+            }
+        }
+    }
+    return 0;
+}
+
+static uint8_t blk_exec_iov(int dir, int disk_fd, const struct iovec *iov, int niov,
+    uint64_t off, uint8_t *ram, uint32_t ram_size, int *disk_dirty,
+    uint64_t *io_reads, uint64_t *io_writes,
+    struct mvpu_rv64_ctrl **ctrls, uint32_t num_harts)
+{
+    uint8_t status = 0U;
+    if (niov <= 0)
+        return status;
+    if (dir == 0) {
+        if (disk_fd >= 0) {
+            if (blk_preadv_all(disk_fd, iov, niov, off) < 0)
+                status = 1U;
+            (*io_reads)++;
+        } else {
+            for (int k = 0; k < niov; k++)
+                memset(iov[k].iov_base, 0, iov[k].iov_len);
+        }
+        for (int k = 0; k < niov; k++) {
+            ram_cache_sync_nodsb(iov[k].iov_base, iov[k].iov_len);
+            uint64_t gpa = MVPU64_RAM_BASE + (uint64_t)((uint8_t *)iov[k].iov_base - ram);
+            dma_inv_add(ctrls, num_harts, gpa, (uint32_t)iov[k].iov_len, ram_size);
+        }
+        ram_cache_dsb();
+    } else {
+        for (int k = 0; k < niov; k++)
+            ram_cache_sync_nodsb(iov[k].iov_base, iov[k].iov_len);
+        ram_cache_dsb();
+        if (disk_fd >= 0) {
+            if (blk_pwritev_all(disk_fd, iov, niov, off) < 0)
+                status = 1U;
+            *disk_dirty = 1;
+            (*io_writes)++;
+        }
+    }
+    return status;
+}
+
+static void blk_flush_batch(struct blk_batch *bt, int disk_fd, uint8_t *ram, uint32_t ram_size,
+    uint8_t *used_p, uint32_t qnum, uint16_t *used_idx, int *disk_dirty,
+    uint64_t *io_reads, uint64_t *io_writes,
+    struct mvpu_rv64_ctrl **ctrls, uint32_t num_harts)
+{
+    if (bt->nreqs == 0)
+        return;
+    uint8_t status = blk_exec_iov(bt->dir, disk_fd, bt->iov, bt->niov, bt->off,
+        ram, ram_size, disk_dirty, io_reads, io_writes, ctrls, num_harts);
+    for (int i = 0; i < bt->nreqs; i++) {
+        bt->reqs[i].st_buf[0] = status;
+        ram_cache_sync_nodsb(bt->reqs[i].st_buf, 1);
+        dma_inv_add(ctrls, num_harts, bt->reqs[i].st_gpa, 1U, ram_size);
+        struct virtq_used_elem ue = { bt->reqs[i].head, bt->reqs[i].written };
+        uint16_t upos = *used_idx % qnum;
+        memcpy(used_p + 4 + (size_t)upos * sizeof(ue), &ue, sizeof(ue));
+        (*used_idx)++;
+    }
+    ram_cache_dsb();
+    bt->dir = -1;
+    bt->niov = 0;
+    bt->nreqs = 0;
 }
 
 void handle_virtio_blk(struct mvpu_virtio_blk_state *b, struct mvpu_plic_state *plic,
@@ -301,6 +496,7 @@ void handle_virtio_blk(struct mvpu_virtio_blk_state *b, struct mvpu_plic_state *
     uint64_t *io_reads, uint64_t *io_writes,
     struct mvpu_rv64_ctrl **ctrls, uint32_t num_harts)
 {
+    static int disk_dirty = 0;
     b->notify_pending = 0U;
     if (!b->queue_ready || b->queue_num == 0U || b->queue_num > 128U)
         return;
@@ -316,15 +512,23 @@ void handle_virtio_blk(struct mvpu_virtio_blk_state *b, struct mvpu_plic_state *
     if (!desc_p || !avail_p || !used_p)
         return;
 
-    ram_cache_sync(desc_p, (size_t)qnum * sizeof(struct virtq_desc));
-    ram_cache_sync(avail_p, 6U + (size_t)qnum * 2U);
-    ram_cache_sync(used_p, 6U + (size_t)qnum * sizeof(struct virtq_used_elem));
+    ram_cache_sync_nodsb(desc_p, (size_t)qnum * sizeof(struct virtq_desc));
+    ram_cache_sync_nodsb(avail_p, 6U + (size_t)qnum * 2U);
+    ram_cache_sync_nodsb(used_p, 6U + (size_t)qnum * sizeof(struct virtq_used_elem));
+    ram_cache_dsb();
 
     struct virtq_desc *descs = (struct virtq_desc *)desc_p;
     uint16_t avail_idx;
     memcpy(&avail_idx, avail_p + 2, 2);
     uint16_t used_idx;
     memcpy(&used_idx, used_p + 2, 2);
+
+    struct blk_batch bt;
+    bt.dir = -1;
+    bt.off = 0;
+    bt.end = 0;
+    bt.niov = 0;
+    bt.nreqs = 0;
 
     int processed = 0;
     while ((uint16_t)b->last_avail_idx != avail_idx) {
@@ -344,11 +548,131 @@ void handle_virtio_blk(struct mvpu_virtio_blk_state *b, struct mvpu_plic_state *
         memcpy(&hdr, hdr_p, sizeof(hdr));
 
         uint64_t byte_off = hdr.sector * 512ULL;
+        if (hdr.type == 0U || hdr.type == 1U) {
+            struct iovec r_iov[BLK_IOV_MAX];
+            int r_niov = 0;
+            int direct = 0;
+            uint64_t cur_off = byte_off;
+            uint32_t req_bytes = 0U;
+            uint8_t status = 0U;
+            uint8_t *st_buf = NULL;
+            uint64_t st_gpa = 0ULL;
+            uint16_t idx = d0.next;
+            int guard = 0;
+
+            while (idx < qnum && guard++ < 256) {
+                struct virtq_desc d = descs[idx];
+                int has_next = (d.flags & VIRTQ_DESC_F_NEXT) != 0;
+                uint8_t *buf = gpa_ptr(ram, ram_size, d.addr, d.len);
+                if (!buf) {
+                    status = 1U;
+                    break;
+                }
+                if (!has_next) {
+                    if (d.len > 0U) {
+                        st_buf = buf;
+                        st_gpa = d.addr;
+                    }
+                    break;
+                }
+                if (d.len > 0U) {
+                    if (r_niov > 0 &&
+                        buf == (uint8_t *)r_iov[r_niov - 1].iov_base + r_iov[r_niov - 1].iov_len) {
+                        r_iov[r_niov - 1].iov_len += d.len;
+                    } else {
+                        if (r_niov == BLK_IOV_MAX) {
+                            if (!direct) {
+                                blk_flush_batch(&bt, disk_fd, ram, ram_size, used_p, qnum,
+                                    &used_idx, &disk_dirty, io_reads, io_writes, ctrls, num_harts);
+                                direct = 1;
+                            }
+                            uint8_t st = blk_exec_iov((int)hdr.type, disk_fd, r_iov, r_niov,
+                                cur_off, ram, ram_size, &disk_dirty, io_reads, io_writes,
+                                ctrls, num_harts);
+                            if (st) status = st;
+                            for (int k = 0; k < r_niov; k++)
+                                cur_off += r_iov[k].iov_len;
+                            r_niov = 0;
+                        }
+                        r_iov[r_niov].iov_base = buf;
+                        r_iov[r_niov].iov_len = d.len;
+                        r_niov++;
+                    }
+                    req_bytes += d.len;
+                }
+                idx = d.next;
+            }
+
+            if (!direct && status == 0U && st_buf != NULL) {
+                int merge0 = (bt.niov > 0 && r_niov > 0 &&
+                    r_iov[0].iov_base == (uint8_t *)bt.iov[bt.niov - 1].iov_base + bt.iov[bt.niov - 1].iov_len);
+                int add_iov = r_niov - merge0;
+                if (bt.nreqs > 0 && (bt.dir != (int)hdr.type || byte_off != bt.end ||
+                    bt.niov + add_iov > BLK_IOV_MAX || bt.nreqs >= 128)) {
+                    blk_flush_batch(&bt, disk_fd, ram, ram_size, used_p, qnum,
+                        &used_idx, &disk_dirty, io_reads, io_writes, ctrls, num_harts);
+                    merge0 = 0;
+                }
+                if (bt.nreqs == 0) {
+                    bt.dir = (int)hdr.type;
+                    bt.off = byte_off;
+                    bt.end = byte_off;
+                }
+                for (int k = 0; k < r_niov; k++) {
+                    if (k == 0 && merge0) {
+                        bt.iov[bt.niov - 1].iov_len += r_iov[0].iov_len;
+                    } else {
+                        bt.iov[bt.niov++] = r_iov[k];
+                    }
+                }
+                bt.end += req_bytes;
+                bt.reqs[bt.nreqs].head = head;
+                bt.reqs[bt.nreqs].st_buf = st_buf;
+                bt.reqs[bt.nreqs].st_gpa = st_gpa;
+                bt.reqs[bt.nreqs].written = (hdr.type == 0U ? req_bytes : 0U) + 1U;
+                bt.nreqs++;
+                processed = 1;
+                continue;
+            }
+
+            blk_flush_batch(&bt, disk_fd, ram, ram_size, used_p, qnum,
+                &used_idx, &disk_dirty, io_reads, io_writes, ctrls, num_harts);
+            if (r_niov > 0 && status == 0U) {
+                uint8_t st = blk_exec_iov((int)hdr.type, disk_fd, r_iov, r_niov,
+                    cur_off, ram, ram_size, &disk_dirty, io_reads, io_writes,
+                    ctrls, num_harts);
+                if (st) status = st;
+            }
+            uint32_t written = (hdr.type == 0U ? req_bytes : 0U);
+            if (st_buf) {
+                st_buf[0] = status;
+                ram_cache_sync(st_buf, 1);
+                dma_inv_add(ctrls, num_harts, st_gpa, 1U, ram_size);
+                written += 1U;
+            }
+            struct virtq_used_elem ue = { head, written };
+            uint16_t upos = used_idx % qnum;
+            memcpy(used_p + 4 + (size_t)upos * sizeof(ue), &ue, sizeof(ue));
+            used_idx++;
+            processed = 1;
+            continue;
+        }
+
+        blk_flush_batch(&bt, disk_fd, ram, ram_size, used_p, qnum,
+            &used_idx, &disk_dirty, io_reads, io_writes, ctrls, num_harts);
+
         uint8_t status = 0U;
         uint32_t written = 0U;
+        if (hdr.type == 4U) { // VIRTIO_BLK_T_FLUSH
+            if (disk_dirty && disk_fd >= 0) {
+                if (fdatasync(disk_fd) < 0)
+                    status = 1U;
+                else
+                    disk_dirty = 0;
+            }
+        }
         uint16_t idx = d0.next;
         int guard = 0;
-
         while (idx < qnum && guard++ < 256) {
             struct virtq_desc d = descs[idx];
             int has_next = (d.flags & VIRTQ_DESC_F_NEXT) != 0;
@@ -358,44 +682,15 @@ void handle_virtio_blk(struct mvpu_virtio_blk_state *b, struct mvpu_plic_state *
                 break;
             }
             if (!has_next) {
-                buf[0] = status;
-                ram_cache_sync(buf, 1);
-                dma_inv_add(ctrls, num_harts, d.addr, 1U, ram_size);
-                written += 1U;
+                if (d.len > 0U) {
+                    buf[0] = status;
+                    ram_cache_sync(buf, 1);
+                    dma_inv_add(ctrls, num_harts, d.addr, 1U, ram_size);
+                    written += 1U;
+                }
                 break;
             }
-
-            if (hdr.type == 0U) { // VIRTIO_BLK_T_IN
-                if (disk_fd >= 0) {
-                    ssize_t r = pread(disk_fd, buf, d.len, (off_t)byte_off);
-                    if (r < 0) {
-                        status = 1U;
-                    } else if ((size_t)r < d.len) {
-                        memset(buf + r, 0, d.len - (size_t)r);
-                    }
-                    ram_cache_sync(buf, d.len);
-                    dma_inv_add(ctrls, num_harts, d.addr, d.len, ram_size);
-                    (*io_reads)++;
-                } else {
-                    memset(buf, 0, d.len);
-                    ram_cache_sync(buf, d.len);
-                    dma_inv_add(ctrls, num_harts, d.addr, d.len, ram_size);
-                }
-                byte_off += d.len;
-                written += d.len;
-            } else if (hdr.type == 1U) { // VIRTIO_BLK_T_OUT
-                ram_cache_sync(buf, d.len);
-                if (disk_fd >= 0) {
-                    ssize_t w = pwrite(disk_fd, buf, d.len, (off_t)byte_off);
-                    if (w != (ssize_t)d.len)
-                        status = 1U;
-                    (*io_writes)++;
-                }
-                byte_off += d.len;
-            } else if (hdr.type == 4U) { // VIRTIO_BLK_T_FLUSH
-                if (disk_fd >= 0)
-                    fdatasync(disk_fd);
-            } else if (hdr.type == 8U) { // VIRTIO_BLK_T_GET_ID
+            if (hdr.type == 8U) { // VIRTIO_BLK_T_GET_ID
                 const char *id = "mvpu25-f2fs-vda";
                 size_t cp = strlen(id);
                 if (cp > d.len) cp = d.len;
@@ -404,7 +699,7 @@ void handle_virtio_blk(struct mvpu_virtio_blk_state *b, struct mvpu_plic_state *
                 ram_cache_sync(buf, d.len);
                 dma_inv_add(ctrls, num_harts, d.addr, d.len, ram_size);
                 written += d.len;
-            } else {
+            } else if (hdr.type != 4U) {
                 status = 2U;
             }
             idx = d.next;
@@ -418,6 +713,9 @@ void handle_virtio_blk(struct mvpu_virtio_blk_state *b, struct mvpu_plic_state *
         used_idx++;
         processed = 1;
     }
+
+    blk_flush_batch(&bt, disk_fd, ram, ram_size, used_p, qnum,
+        &used_idx, &disk_dirty, io_reads, io_writes, ctrls, num_harts);
 
     if (processed) {
         memcpy(used_p + 2, &used_idx, 2);
@@ -454,7 +752,7 @@ void handle_virtio_net_tx(struct mvpu_virtio_net_state *n, struct mvpu_plic_stat
 {
     struct mvpu_virtio_vq *q = &n->q[1];
     n->notify_mask &= ~2U;
-    if (!q->ready || q->num == 0U || q->num > 64U)
+    if (!q->ready || q->num == 0U || q->num > 128U)
         return;
 
     uint32_t qnum = q->num;
@@ -468,9 +766,10 @@ void handle_virtio_net_tx(struct mvpu_virtio_net_state *n, struct mvpu_plic_stat
     if (!desc_p || !avail_p || !used_p)
         return;
 
-    ram_cache_sync(desc_p, (size_t)qnum * sizeof(struct virtq_desc));
-    ram_cache_sync(avail_p, 6U + (size_t)qnum * 2U);
-    ram_cache_sync(used_p, 6U + (size_t)qnum * sizeof(struct virtq_used_elem));
+    ram_cache_sync_nodsb(desc_p, (size_t)qnum * sizeof(struct virtq_desc));
+    ram_cache_sync_nodsb(avail_p, 6U + (size_t)qnum * 2U);
+    ram_cache_sync_nodsb(used_p, 6U + (size_t)qnum * sizeof(struct virtq_used_elem));
+    ram_cache_dsb();
 
     struct virtq_desc *descs = (struct virtq_desc *)desc_p;
     uint16_t avail_idx, used_idx;
@@ -530,15 +829,16 @@ void handle_virtio_net_tx(struct mvpu_virtio_net_state *n, struct mvpu_plic_stat
     }
 }
 
-void handle_virtio_net_rx(struct mvpu_virtio_net_state *n, struct mvpu_plic_state *plic,
+int handle_virtio_net_rx(struct mvpu_virtio_net_state *n, struct mvpu_plic_state *plic,
     uint8_t *ram, uint32_t ram_size, int tap_fd, uint64_t *net_rx,
     struct mvpu_rv64_ctrl **ctrls, uint32_t num_harts)
 {
     if (tap_fd < 0)
-        return;
+        return 0;
     struct mvpu_virtio_vq *q = &n->q[0];
-    if (!q->ready || q->num == 0U || q->num > 64U)
-        return;
+    n->notify_mask &= ~1U;
+    if (!q->ready || q->num == 0U || q->num > 128U)
+        return 0;
 
     uint32_t qnum = q->num;
     uint64_t desc_gpa = ((uint64_t)q->desc_hi << 32) | q->desc_lo;
@@ -549,20 +849,23 @@ void handle_virtio_net_rx(struct mvpu_virtio_net_state *n, struct mvpu_plic_stat
     uint8_t *avail_p = gpa_ptr(ram, ram_size, avail_gpa, 6U + (uint64_t)qnum * 2U);
     uint8_t *used_p = gpa_ptr(ram, ram_size, used_gpa, 6U + (uint64_t)qnum * sizeof(struct virtq_used_elem));
     if (!desc_p || !avail_p || !used_p)
-        return;
+        return 0;
 
-    ram_cache_sync(desc_p, (size_t)qnum * sizeof(struct virtq_desc));
-    ram_cache_sync(avail_p, 6U + (size_t)qnum * 2U);
-    ram_cache_sync(used_p, 6U + (size_t)qnum * sizeof(struct virtq_used_elem));
+    ram_cache_sync_nodsb(desc_p, (size_t)qnum * sizeof(struct virtq_desc));
+    ram_cache_sync_nodsb(avail_p, 6U + (size_t)qnum * 2U);
+    ram_cache_sync_nodsb(used_p, 6U + (size_t)qnum * sizeof(struct virtq_used_elem));
+    ram_cache_dsb();
 
     struct virtq_desc *descs = (struct virtq_desc *)desc_p;
     uint16_t avail_idx, used_idx;
     memcpy(&avail_idx, avail_p + 2, 2);
     memcpy(&used_idx, used_p + 2, 2);
+    if ((uint16_t)q->last_avail_idx == avail_idx)
+        return -1;
 
     int processed = 0;
     uint8_t frame[2048];
-    while ((uint16_t)q->last_avail_idx != avail_idx && processed < 8) {
+    while ((uint16_t)q->last_avail_idx != avail_idx && processed < 64) {
         ssize_t r = read(tap_fd, frame + 12U, sizeof(frame) - 12U);
         if (r <= 0)
             break;
@@ -586,7 +889,7 @@ void handle_virtio_net_rx(struct mvpu_virtio_net_state *n, struct mvpu_plic_stat
                 size_t cp = total - off;
                 if (cp > d.len) cp = d.len;
                 memcpy(buf, frame + off, cp);
-                ram_cache_sync(buf, cp);
+                ram_cache_sync_nodsb(buf, cp);
                 dma_inv_add(ctrls, num_harts, d.addr, (uint32_t)cp, ram_size);
                 off += cp;
             }
@@ -611,6 +914,7 @@ void handle_virtio_net_rx(struct mvpu_virtio_net_state *n, struct mvpu_plic_stat
         n->interrupt_status |= 1U;
         plic->pending |= (1U << 2);
     }
+    return processed;
 }
 
 void handle_mdla(

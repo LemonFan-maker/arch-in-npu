@@ -484,6 +484,9 @@ int main(int argc, char **argv)
     uint64_t net_tx = 0, net_rx = 0;
     uint32_t slices = 0, core_mask = 0, solo_slices = 0;
     int hit_stop = 0;
+    int up_l2_dirty = 0;
+    int rx_wait_kick = 0;
+    int prev_all_wfi = 0;
     size_t auto_pos = 0;
     if (demo_mode) {
         stop_str = "[root@arch-mvpu ";
@@ -503,6 +506,9 @@ int main(int argc, char **argv)
         if (dt == 0) dt = 100U;
         if (dt > 50000U) dt = 50000U;
         t_prev = t_now;
+        if (smp_mode && prev_all_wfi)
+            smp_vtime_us += dt;
+        prev_all_wfi = 0;
 
         uint32_t eff_budget = budget;
         if (!user_budget && !smp_mode) {
@@ -522,7 +528,9 @@ int main(int argc, char **argv)
         struct mvpu_mdla_mmio_state *mdla_p = smp_mode ? &smp->mdla : &ctrl->mdla;
         struct mvpu_plic_state *plic_p = smp_mode ? &smp->plic : &ctrl->plic;
 
-        if (tap_fd >= 0 && vnet_p->q[0].ready) {
+        if (!vnet_p->q[0].ready || (vnet_p->notify_mask & 1U))
+            rx_wait_kick = 0;
+        if (tap_fd >= 0 && vnet_p->q[0].ready && !rx_wait_kick) {
             struct pollfd pfd = { .fd = tap_fd, .events = POLLIN };
             if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
                 if (smp_mode) {
@@ -552,8 +560,22 @@ int main(int argc, char **argv)
                             ctrls[h]->vlm_l2_flags &= ~(16U | 256U);
                         }
                     }
+                } else if (use_vlm_l2 && up_l2_dirty) {
+                    ctrl->vlm_l2_flags |= 256U;
+                    uint32_t fl_us = 0, fl_cores = 0;
+#ifndef HOST_SIM
+                    mvpu_runner_step(&mr, &fl_us, &fl_cores);
+#else
+                    mvpu_rv64_run_slice_host_smp(ctrl, ram, NULL);
+                    (void)fl_cores;
+#endif
+                    tot_ip_us += fl_us;
+                    tot_wbs += ctrl->cache_writebacks;
+                    ctrl->vlm_l2_flags &= ~256U;
+                    up_l2_dirty = 0;
                 }
-                handle_virtio_net_rx(vnet_p, plic_p, ram, ram_size, tap_fd, &net_rx, ctrls, num_harts);
+                if (handle_virtio_net_rx(vnet_p, plic_p, ram, ram_size, tap_fd, &net_rx, ctrls, num_harts) < 0)
+                    rx_wait_kick = 1;
             }
         }
 
@@ -707,6 +729,8 @@ int main(int argc, char **argv)
             if (ch->exit_code != MVPU64_EXIT_WFI)
                 all_wfi = 0;
         }
+        if (!smp_mode && use_vlm_l2)
+            up_l2_dirty = !(do_blk || do_net || do_mdla || do_stop || (ctrl->vlm_l2_flags & 32U));
 #ifndef HOST_SIM
         prev_jit_compiled = 0;
         if (use_jit) {
@@ -793,17 +817,15 @@ int main(int argc, char **argv)
                 }
             }
         }
-        if (do_net || do_mdla) {
-            if (smp_mode) {
-                for (uint32_t h = 0; h < num_harts; h++)
-                    ctrls[h]->vlm_l2_flags |= 64U;
-            }
+        if (do_mdla && smp_mode) {
+            for (uint32_t h = 0; h < num_harts; h++)
+                ctrls[h]->vlm_l2_flags |= 64U;
         }
         if (do_blk)
             handle_virtio_blk(vblk_p, plic_p, ram, ram_size, disk_fd, &io_reads, &io_writes, ctrls, num_harts);
         if (do_net) {
             handle_virtio_net_tx(vnet_p, plic_p, ram, ram_size, tap_fd, &net_tx, ctrls, num_harts);
-            handle_virtio_net_rx(vnet_p, plic_p, ram, ram_size, tap_fd, &net_rx, ctrls, num_harts);
+            rx_wait_kick = (handle_virtio_net_rx(vnet_p, plic_p, ram, ram_size, tap_fd, &net_rx, ctrls, num_harts) < 0) ? 1 : 0;
         }
         if (do_mdla) {
 #ifndef HOST_SIM
@@ -814,40 +836,59 @@ int main(int argc, char **argv)
         }
         if (do_stop)
             break;
-        if (smp_mode) {
-            uint64_t vdt = all_wfi ? dt : ((max_done / 200U) ? (uint64_t)(max_done / 200U) : 50ULL);
-            if (!all_wfi && vdt > 2500ULL) vdt = 2500ULL;
+        if (smp_mode && !all_wfi) {
+            uint64_t vdt = (max_done / 200U) ? (uint64_t)(max_done / 200U) : 50ULL;
+            if (vdt > 2500ULL) vdt = 2500ULL;
             smp_vtime_us += vdt;
         }
         if (do_blk || do_net || do_mdla)
             continue;
         if (all_wfi) {
-            struct pollfd pfds[3];
-            nfds_t nfds = 0;
-            if (g_listen_fd >= 0) {
-                pfds[nfds].fd = g_listen_fd;
-                pfds[nfds].events = POLLIN;
-                nfds++;
-                if (g_client_fd >= 0) {
-                    pfds[nfds].fd = g_client_fd;
+            prev_all_wfi = 1;
+            uint64_t next_timer_us = 10000ULL;
+            for (uint32_t h = 0; h < num_harts; h++) {
+                if (smp_mode && !smp->hsm_state[h])
+                    continue;
+                struct mvpu_rv64_ctrl *ch = ctrls[h];
+                if ((ch->cpu.sie & (1ULL << 5)) && ch->cpu.stimecmp != 0ULL && ch->cpu.stimecmp != ~0ULL) {
+                    uint64_t cur_t = smp_mode ? smp_vtime_us : ch->cpu.timer;
+                    uint64_t rem = (ch->cpu.stimecmp > cur_t) ? (ch->cpu.stimecmp - cur_t) : 0ULL;
+                    if (rem < next_timer_us)
+                        next_timer_us = rem;
+                }
+            }
+            if (next_timer_us > 0ULL) {
+                struct pollfd pfds[3];
+                nfds_t nfds = 0;
+                if (g_listen_fd >= 0) {
+                    pfds[nfds].fd = g_listen_fd;
+                    pfds[nfds].events = POLLIN;
+                    nfds++;
+                    if (g_client_fd >= 0) {
+                        pfds[nfds].fd = g_client_fd;
+                        pfds[nfds].events = POLLIN;
+                        nfds++;
+                    }
+                } else if (!demo_mode && !auto_cmd) {
+                    pfds[nfds].fd = STDIN_FILENO;
                     pfds[nfds].events = POLLIN;
                     nfds++;
                 }
-            } else if (!demo_mode && !auto_cmd) {
-                pfds[nfds].fd = STDIN_FILENO;
-                pfds[nfds].events = POLLIN;
-                nfds++;
-            }
-            if (tap_fd >= 0) {
-                pfds[nfds].fd = tap_fd;
-                pfds[nfds].events = POLLIN;
-                nfds++;
-            }
-            if (nfds > 0) {
-                poll(pfds, nfds, 10);
-            } else {
-                struct timespec ts = { 0, 1000000L };
-                nanosleep(&ts, NULL);
+                if (tap_fd >= 0 && vnet_p->q[0].ready && !rx_wait_kick) {
+                    pfds[nfds].fd = tap_fd;
+                    pfds[nfds].events = POLLIN;
+                    nfds++;
+                }
+                if (nfds > 0) {
+                    int wait_ms = (int)((next_timer_us + 999ULL) / 1000ULL);
+                    if (wait_ms < 1) wait_ms = 1;
+                    if (wait_ms > 10) wait_ms = 10;
+                    poll(pfds, nfds, wait_ms);
+                } else {
+                    uint64_t sleep_us = (next_timer_us < 1000ULL) ? next_timer_us : 1000ULL;
+                    struct timespec ts = { 0, (long)(sleep_us * 1000ULL) };
+                    nanosleep(&ts, NULL);
+                }
             }
         }
     }

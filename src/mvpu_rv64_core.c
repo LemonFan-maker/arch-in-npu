@@ -1242,32 +1242,36 @@ void mvpu_vm_main(uint32_t ctrl_iova)
     v.hart_id = hid;
     v.smp_guest = ctrl->smp_mode ? 1U : 0U;
     v.pl2_dirty_slots = v.vlm_locks ? (uint16_t *)v.vlm_locks->pl2_dirty_slots[hid] : NULL;
-    if (v.smp_guest && (ctrl->vlm_l2_flags & 256U)) {
+    if (ctrl->vlm_l2_flags & 256U) {
         ctrl->vlm_l2_flags &= ~(256U | 128U);
 #ifndef HOST_SIM
         volatile uint32_t *sargs = (volatile uint32_t *)(uintptr_t)SRAM_SIMD_ARGS;
         for (uint32_t i = 0; i < 128U; i++)
             sargs[i] = 0U;
 #endif
-        v.ram_size = ctrl->ram_size;
-        v.smp_mode = 0U;
         v.wbs = 0U;
-        v.ndirty = 0U;
-        v.i_page_bm0 = 0U;
-        v.i_page_bm1 = 0U;
-        v.last_inv_line = 0xffffffffU;
-        v.last_inv_dirty = 0U;
-        v.my_inv_head = v.vlm_locks ? v.vlm_locks->inv_head[hid] : 0U;
-        v.npl2_dirty = v.vlm_locks ? v.vlm_locks->npl2_dirty[hid] : 0U;
-        if (v.npl2_dirty > PL2_DIRTY_MAX) v.npl2_dirty = PL2_DIRTY_MAX;
-        v.m_bm_any = 0U;
-        for (uint32_t i = 0; i < MVPU64_MBM_WORDS; i++) {
-            uint32_t mw = v.vlm_locks ? v.vlm_locks->m_bm[hid][i] : 0U;
-            v.my_m_bm[i] = mw;
-            if (mw) v.m_bm_any = 1U;
+        if (v.smp_guest) {
+            v.ram_size = ctrl->ram_size;
+            v.smp_mode = 0U;
+            v.ndirty = 0U;
+            v.i_page_bm0 = 0U;
+            v.i_page_bm1 = 0U;
+            v.last_inv_line = 0xffffffffU;
+            v.last_inv_dirty = 0U;
+            v.my_inv_head = v.vlm_locks ? v.vlm_locks->inv_head[hid] : 0U;
+            v.npl2_dirty = v.vlm_locks ? v.vlm_locks->npl2_dirty[hid] : 0U;
+            if (v.npl2_dirty > PL2_DIRTY_MAX) v.npl2_dirty = PL2_DIRTY_MAX;
+            v.m_bm_any = 0U;
+            for (uint32_t i = 0; i < MVPU64_MBM_WORDS; i++) {
+                uint32_t mw = v.vlm_locks ? v.vlm_locks->m_bm[hid][i] : 0U;
+                v.my_m_bm[i] = mw;
+                if (mw) v.m_bm_any = 1U;
+            }
+            smp_wb_flush_all(&v);
+            if (v.vlm_locks) v.vlm_locks->npl2_dirty[hid] = 0U;
+        } else if (ctrl->vlm_l2_base) {
+            l2_writeback_dirty(&v);
         }
-        smp_wb_flush_all(&v);
-        if (v.vlm_locks) v.vlm_locks->npl2_dirty[hid] = 0U;
         goto ret_zero;
     }
     uint32_t solo_fast = (v.smp_guest && (ctrl->vlm_l2_flags & 8U)) ? 1U : 0U;
@@ -1663,13 +1667,14 @@ void mvpu_vm_main(uint32_t ctrl_iova)
     }
     if (v.vlm_l2_base) {
         if ((ctrl->vlm_l2_flags & 2U) ||
-            v.exit_code == MVPU64_EXIT_VIRTIO_NET ||
             v.exit_code == MVPU64_EXIT_MDLA ||
             v.exit_code == MVPU64_EXIT_POWEROFF ||
             v.exit_code == MVPU64_EXIT_REBOOT) {
             l2_flush_all(&v);
             ctrl->vlm_l2_flags &= ~2U;
-        } else if (v.exit_code == MVPU64_EXIT_VIRTIO_BLK || (ctrl->vlm_l2_flags & 32U)) {
+        } else if (v.exit_code == MVPU64_EXIT_VIRTIO_BLK ||
+            v.exit_code == MVPU64_EXIT_VIRTIO_NET ||
+            (ctrl->vlm_l2_flags & 32U)) {
             l2_writeback_dirty(&v);
         }
     }

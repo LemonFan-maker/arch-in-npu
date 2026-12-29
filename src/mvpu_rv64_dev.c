@@ -97,7 +97,7 @@ uint64_t mmio_read(struct vm64_ctx *v, uint64_t addr, uint32_t size)
             break;
         }
         case 0x034:
-            if (qs < (net ? 2U : 1U)) res = net ? 64ULL : 128ULL;
+            if (qs < (net ? 2U : 1U)) res = 128ULL;
             break;
         case 0x044:
             if (qs < (net ? 2U : 1U)) res = net ? n->q[qs].ready : b->queue_ready;
