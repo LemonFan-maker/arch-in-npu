@@ -17,6 +17,7 @@ import kotlinx.coroutines.withContext
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.connection.channel.direct.Session
 import net.schmizz.sshj.transport.verification.PromiscuousVerifier
+import net.schmizz.sshj.userauth.UserAuthException
 import org.connectbot.terminal.TerminalEmulator
 import org.connectbot.terminal.TerminalEmulatorFactory
 import java.io.OutputStream
@@ -63,6 +64,8 @@ class SshSessionManager(
     private var serialJob: Job? = null
     @Volatile
     private var currentSession: ActiveSession? = null
+    @Volatile
+    private var shellReadySessionPort: Int = -1
     @Volatile
     private var provisionedSessionPort: Int = -1
 
@@ -111,6 +114,7 @@ class SshSessionManager(
         currentSession = session
         val tab = _tabs.value.firstOrNull { it.id == "serial" } ?: return
         if (session == null) {
+            shellReadySessionPort = -1
             provisionedSessionPort = -1
             updateTab("serial") { it.copy(state = TabConnState.DISCONNECTED, statusNote = "VM stopped") }
             return
@@ -127,11 +131,14 @@ class SshSessionManager(
                         tailBuf.append(String(buf, 0, len, Charsets.ISO_8859_1))
                         if (tailBuf.length > 512) tailBuf.delete(0, tailBuf.length - 512)
                         if (tailBuf.contains("[root@arch-mvpu")) {
+                            shellReadySessionPort = session.port
                             provisionedSessionPort = session.port
-                            val cmd = SshKeyManager.buildSerialProvisionCommand(keyManager.getPublicKeyLine())
                             scope.launch {
-                                delay(300L)
-                                serialClient.writeBytes(cmd.toByteArray(Charsets.UTF_8))
+                                delay(350L)
+                                writePacedLines(
+                                    serialClient,
+                                    SshKeyManager.buildSerialProvisionLines(keyManager.getPublicKeyLine())
+                                )
                             }
                         }
                     }
@@ -240,7 +247,8 @@ class SshSessionManager(
             connectAndAuthOnce(host, port, user, passwordOverride, connectTimeoutMs)
         } catch (firstErr: Throwable) {
             val sess = currentSession
-            if (sess != null && host == "172.29.0.2") {
+            val isAuthFail = firstErr is UserAuthException || firstErr.cause is UserAuthException
+            if (isAuthFail && sess != null && host == "172.29.0.2" && shellReadySessionPort == sess.port) {
                 val prov = provisionKeyViaSerial(sess)
                 if (prov.isSuccess) {
                     delay(1200L)
@@ -304,7 +312,7 @@ class SshSessionManager(
     suspend fun provisionKeyViaSerial(session: ActiveSession): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val helper = SerialClient()
-            val cmd = SshKeyManager.buildSerialProvisionCommand(keyManager.getPublicKeyLine())
+            val lines = SshKeyManager.buildSerialProvisionLines(keyManager.getPublicKeyLine())
             val job = launch {
                 helper.connectAndStream(
                     port = session.port,
@@ -321,10 +329,27 @@ class SshSessionManager(
                 job.cancel()
                 error("Serial console not ready")
             }
-            helper.writeBytes(cmd.toByteArray(Charsets.UTF_8)).getOrThrow()
-            delay(450L)
+            writePacedLines(helper, lines)
+            delay(400L)
             helper.close()
             job.cancel()
+        }
+    }
+
+    // pace serial writes under mvpu_arch's 256-byte UART RX ring buffer
+    private suspend fun writePacedLines(client: SerialClient, lines: List<String>) {
+        client.writeBytes("\n".toByteArray(Charsets.UTF_8))
+        delay(80L)
+        for (line in lines) {
+            val data = (line + "\n").toByteArray(Charsets.UTF_8)
+            var off = 0
+            while (off < data.size) {
+                val end = (off + 48).coerceAtMost(data.size)
+                client.writeBytes(data.copyOfRange(off, end)).getOrThrow()
+                off = end
+                delay(45L)
+            }
+            delay(180L)
         }
     }
 

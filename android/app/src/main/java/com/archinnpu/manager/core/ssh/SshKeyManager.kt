@@ -74,16 +74,20 @@ class SshKeyManager(private val keyDir: File) {
             return "ssh-ed25519 $b64 $comment"
         }
 
-        fun buildSerialProvisionCommand(pubKeyLine: String): String {
+        fun buildSerialProvisionLines(pubKeyLine: String): List<String> {
             val escaped = pubKeyLine.replace("'", "'\"'\"'")
-            return "\nmkdir -p /root/.ssh /run/sshd && chmod 700 /root/.ssh && " +
-                "(grep -qF '$escaped' /root/.ssh/authorized_keys 2>/dev/null || " +
-                "echo '$escaped' >> /root/.ssh/authorized_keys) && " +
-                "chmod 600 /root/.ssh/authorized_keys && " +
-                "(grep -q '^PermitRootLogin yes' /etc/ssh/sshd_config 2>/dev/null || " +
-                "(printf '\\nPermitRootLogin yes\\nPubkeyAuthentication yes\\n' >> /etc/ssh/sshd_config && pkill -HUP -x sshd 2>/dev/null || true)) && " +
-                "(passwd -S root 2>/dev/null | grep -q ' L ' && usermod -p '*' root || true) && " +
-                "(pgrep -x sshd >/dev/null 2>&1 || (ssh-keygen -A >/dev/null 2>&1; /usr/bin/sshd)) && sync\n"
+            return listOf(
+                "mkdir -p /root/.ssh /run/sshd && chmod 700 /root/.ssh",
+                "grep -qF '$escaped' /root/.ssh/authorized_keys 2>/dev/null || echo '$escaped' >> /root/.ssh/authorized_keys",
+                "chmod 600 /root/.ssh/authorized_keys",
+                "grep -q '^PermitRootLogin yes' /etc/ssh/sshd_config 2>/dev/null || (printf '\\nPermitRootLogin yes\\nPubkeyAuthentication yes\\n' >> /etc/ssh/sshd_config && pkill -HUP -x sshd 2>/dev/null || true)",
+                "passwd -S root 2>/dev/null | grep -q ' L ' && usermod -p '*' root || true",
+                "pgrep -x sshd >/dev/null 2>&1 || (ssh-keygen -A >/dev/null 2>&1; /usr/bin/sshd)",
+                "sync"
+            )
         }
+
+        fun buildSerialProvisionCommand(pubKeyLine: String): String =
+            "\n" + buildSerialProvisionLines(pubKeyLine).joinToString(" && ") + "\n"
     }
 }
