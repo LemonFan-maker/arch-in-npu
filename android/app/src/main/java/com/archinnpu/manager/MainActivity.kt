@@ -8,8 +8,11 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
@@ -42,6 +45,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -52,12 +56,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.archinnpu.manager.core.model.DiskImageEntry
 import com.archinnpu.manager.core.model.PortForwardRule
 import com.archinnpu.manager.core.model.SnippetItem
@@ -68,6 +76,8 @@ import com.archinnpu.manager.service.VmForegroundService
 import com.archinnpu.manager.ui.components.AmbientMeshBackground
 import com.archinnpu.manager.ui.components.LiquidGlassPill
 import com.archinnpu.manager.ui.components.LocalGlassBackdrop
+import com.archinnpu.manager.ui.components.RootLockShieldOverlay
+import com.archinnpu.manager.ui.components.radialGrayscaleRing
 import com.archinnpu.manager.ui.screens.DashboardScreen
 import com.archinnpu.manager.ui.screens.FilesNpuScreen
 import com.archinnpu.manager.ui.screens.OnboardingWizard
@@ -78,9 +88,14 @@ import com.archinnpu.manager.ui.theme.ArchNpuTheme
 import com.archinnpu.manager.ui.theme.ThemeConfig
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private data class NavTab(val label: String, val icon: ImageVector)
+
+private const val THEME_TAB_INDEX = 4
+private const val LOCK_RING_TARGET_FRAC = 0.82f
 
 private val mainTabs = listOf(
     NavTab("Dash", Icons.Rounded.Dashboard),
@@ -113,25 +128,84 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun ArchNpuRoot(container: AppContainer, activity: ComponentActivity) {
     val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
     val themeConfig by container.settings.themeFlow.collectAsState(initial = ThemeConfig())
     val vmConfig by container.settings.vmConfigFlow.collectAsState(initial = VmConfig())
     val images by container.settings.imagesFlow.collectAsState(initial = DiskImageEntry.defaults())
     val forwards by container.settings.forwardsFlow.collectAsState(initial = PortForwardRule.defaults())
     val snippets by container.settings.snippetsFlow.collectAsState(initial = SnippetItem.defaults())
     val benchHistory by container.settings.benchFlow.collectAsState(initial = emptyList())
-    val onboardingDone by container.settings.onboardingDoneFlow.collectAsState(initial = true)
     val hudEnabled by container.settings.hudEnabledFlow.collectAsState(initial = false)
     val sshPassword by container.settings.sshPasswordFlow.collectAsState(initial = "arch")
 
     val vmState by container.vmController.state.collectAsState()
     val activeSession by container.vmController.activeSession.collectAsState()
     val telemetry by container.vmController.latestTelemetry.collectAsState()
+    val rootGranted by container.vmController.rootGranted.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var forceWizard by remember { mutableStateOf(false) }
+    var startupRitualActive by remember { mutableStateOf(true) }
+    var checkingRoot by remember { mutableStateOf(true) }
+    var previewLockAnim by remember { mutableStateOf(false) }
+    val ringRadius = remember { Animatable(0f) }
 
+    // startup ritual: color -> expanding thin transparent ring -> check root -> auto contract if granted
     LaunchedEffect(Unit) {
-        container.vmController.reconnectIfRunning()
+        val rootCheck = async {
+            val ok = container.vmController.refreshRootStatus()
+            if (ok) container.vmController.reconnectIfRunning()
+            ok
+        }
+        delay(160L)
+        ringRadius.animateTo(
+            targetValue = LOCK_RING_TARGET_FRAC,
+            animationSpec = tween(durationMillis = 760, easing = FastOutSlowInEasing)
+        )
+        val granted = rootCheck.await()
+        checkingRoot = false
+        if (granted) {
+            delay(180L)
+            ringRadius.animateTo(
+                targetValue = 0f,
+                animationSpec = spring(dampingRatio = 0.78f, stiffness = 260f)
+            )
+        }
+        startupRitualActive = false
+    }
+
+    // animate ring when root state changes or user enters/exits Theme tab
+    LaunchedEffect(rootGranted, selectedTab, startupRitualActive, previewLockAnim) {
+        if (startupRitualActive) return@LaunchedEffect
+        val shouldLock = previewLockAnim || (!rootGranted && selectedTab != THEME_TAB_INDEX)
+        if (shouldLock) {
+            ringRadius.animateTo(
+                targetValue = LOCK_RING_TARGET_FRAC,
+                animationSpec = tween(durationMillis = 720, easing = FastOutSlowInEasing)
+            )
+        } else {
+            ringRadius.animateTo(
+                targetValue = 0f,
+                animationSpec = spring(dampingRatio = 0.78f, stiffness = 260f)
+            )
+        }
+    }
+
+    // silent re-check when returning from KernelSU / Magisk manager
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && !startupRitualActive && !rootGranted) {
+                scope.launch {
+                    checkingRoot = true
+                    val ok = container.vmController.refreshRootStatus()
+                    if (ok) container.vmController.reconnectIfRunning()
+                    checkingRoot = false
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(activeSession) {
@@ -144,14 +218,25 @@ private fun ArchNpuRoot(container: AppContainer, activity: ComponentActivity) {
         }
     }
 
-    ArchNpuTheme(config = themeConfig) {
-        val backdrop = rememberLayerBackdrop()
-        CompositionLocalProvider(LocalGlassBackdrop provides backdrop) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                Box(modifier = Modifier.fillMaxSize().layerBackdrop(backdrop)) {
-                    AmbientMeshBackground()
+    val isLockedPage = (startupRitualActive || !rootGranted) && selectedTab != THEME_TAB_INDEX
+    val ringVisible = ringRadius.value > 0.005f
 
-                    if (!onboardingDone || forceWizard) {
+    ArchNpuTheme(config = themeConfig) {
+        // two acyclic backdrops: bgBackdrop for in-page cards, navBackdrop for floating overlays
+        val bgBackdrop = rememberLayerBackdrop()
+        val navBackdrop = rememberLayerBackdrop()
+
+        Box(modifier = Modifier.fillMaxSize()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .layerBackdrop(navBackdrop)
+                    .radialGrayscaleRing(radiusFraction = ringRadius.value)
+            ) {
+                AmbientMeshBackground(modifier = Modifier.layerBackdrop(bgBackdrop))
+
+                CompositionLocalProvider(LocalGlassBackdrop provides bgBackdrop) {
+                    if (forceWizard) {
                         OnboardingWizard(
                             container = container,
                             vmConfig = vmConfig,
@@ -253,17 +338,46 @@ private fun ArchNpuRoot(container: AppContainer, activity: ComponentActivity) {
                                         if (en) FloatingHudService.start(activity) else FloatingHudService.stop(activity)
                                     },
                                     onShowWizard = { forceWizard = true },
+                                    onReplayLockRing = {
+                                        scope.launch {
+                                            previewLockAnim = true
+                                            delay(1100L)
+                                            previewLockAnim = false
+                                        }
+                                    },
                                     bottomNavPadding = bottomPad
                                 )
                             }
                         }
                     }
                 }
+            }
 
-                if (onboardingDone && !forceWizard) {
+            CompositionLocalProvider(LocalGlassBackdrop provides navBackdrop) {
+                RootLockShieldOverlay(
+                    visible = isLockedPage && ringVisible && !forceWizard,
+                    showActionCard = !startupRitualActive && !rootGranted && ringRadius.value >= LOCK_RING_TARGET_FRAC * 0.9f,
+                    checking = checkingRoot,
+                    onRequestRoot = {
+                        scope.launch {
+                            checkingRoot = true
+                            val ok = container.vmController.refreshRootStatus()
+                            if (ok) container.vmController.reconnectIfRunning()
+                            checkingRoot = false
+                        }
+                    },
+                    onOpenTheme = { selectedTab = THEME_TAB_INDEX }
+                )
+
+                if (!forceWizard) {
                     FloatingLiquidNavBar(
                         selectedIndex = selectedTab,
-                        onSelect = { selectedTab = it },
+                        rootGranted = rootGranted,
+                        onSelect = { idx ->
+                            if (rootGranted || idx == THEME_TAB_INDEX || idx == 0) {
+                                selectedTab = idx
+                            }
+                        },
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .navigationBarsPadding()
@@ -278,6 +392,7 @@ private fun ArchNpuRoot(container: AppContainer, activity: ComponentActivity) {
 @Composable
 private fun FloatingLiquidNavBar(
     selectedIndex: Int,
+    rootGranted: Boolean,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -310,6 +425,7 @@ private fun FloatingLiquidNavBar(
             Row(modifier = Modifier.fillMaxSize()) {
                 mainTabs.forEachIndexed { idx, item ->
                     val sel = idx == selectedIndex
+                    val lockedTab = !rootGranted && idx != THEME_TAB_INDEX
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
@@ -317,6 +433,7 @@ private fun FloatingLiquidNavBar(
                             .weight(1f)
                             .fillMaxHeight()
                             .clip(CircleShape)
+                            .alpha(if (lockedTab && !sel) 0.55f else 1f)
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null

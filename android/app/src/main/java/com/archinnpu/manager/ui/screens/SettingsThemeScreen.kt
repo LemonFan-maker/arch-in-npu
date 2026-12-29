@@ -69,6 +69,7 @@ fun SettingsThemeScreen(
     onUpdateVmConfig: (VmConfig) -> Unit,
     onToggleHud: (Boolean) -> Unit,
     onShowWizard: () -> Unit,
+    onReplayLockRing: () -> Unit = {},
     bottomNavPadding: Dp,
     modifier: Modifier = Modifier
 ) {
@@ -300,6 +301,9 @@ fun SettingsThemeScreen(
                         vmConfig.useCustomBinary
                     ) {
                         onUpdateVmConfig(vmConfig.copy(useCustomBinary = it))
+                    }
+                    OutlinedButton(onClick = onReplayLockRing, modifier = Modifier.fillMaxWidth()) {
+                        Text("Preview Permission Ring Animation")
                     }
                     OutlinedButton(onClick = onShowWizard, modifier = Modifier.fillMaxWidth()) {
                         Text("Open First-Run Setup Wizard")
