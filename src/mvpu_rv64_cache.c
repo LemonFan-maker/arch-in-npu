@@ -512,6 +512,18 @@ static inline int pl2_dirty_bit(uint32_t tag, uint32_t bit)
     return (tag & CACHE_TAG_DIRTY) && ((tag >> 1) & MVPU64_MBM_MASK) == bit;
 }
 
+static COLD_FN __attribute__((noinline)) void smp_set_m_bit(struct vm64_ctx *v, uint32_t line)
+{
+    uint32_t bit = line & MVPU64_MBM_MASK;
+    uint32_t w = bit >> 5;
+    uint32_t m = 1U << (bit & 31U);
+    if (!(v->my_m_bm[w] & m)) {
+        v->my_m_bm[w] |= m;
+        v->m_bm_any = 1U;
+        if (v->vlm_locks) v->vlm_locks->m_bm[v->hart_id][w] = v->my_m_bm[w];
+    }
+}
+
 static COLD_FN void smp_clear_m_bit(struct vm64_ctx *v, uint32_t bit)
 {
     uint32_t w = bit >> 5;
@@ -625,6 +637,8 @@ static COLD_FN void pl2_store(struct vm64_ctx *v, uint32_t ofs, uint8_t *src, ui
             v->pl2_dirty_bm[idx >> 5] |= m;
             v->npl2_dirty++;
         }
+        if (!v->smp_mode && v->vlm_locks)
+            smp_set_m_bit(v, line);
     }
 }
 
@@ -726,7 +740,8 @@ void smp_wb_flush_all(struct vm64_ctx *v)
 }
 
 
-static COLD_FN int smp_check_rfence(struct vm64_ctx *v, int rel_amo)
+COLD_FN
+int smp_check_rfence(struct vm64_ctx *v, int rel_amo)
 {
     uint32_t rg = v->vlm_locks->rfence_gen;
     if (rg == v->ctrl->rfence_gen)
@@ -849,7 +864,6 @@ void smp_sync_peer(struct vm64_ctx *v);
 COLD_FN
 uint8_t *smp_claim_m_line(struct vm64_ctx *v, uint32_t line_ofs, int no_read)
 {
-    uint32_t me = v->hart_id;
     uint32_t set = (line_ofs >> CACHE_LINE_SHIFT) & SMP_DC_SET_MASK;
     uint32_t s0 = set << 1;
     uint32_t want_m = line_ofs | v->dc_gen | SMP_DC_DIRTY;
@@ -907,14 +921,7 @@ uint8_t *smp_claim_m_line(struct vm64_ctx *v, uint32_t line_ofs, int no_read)
         smp_amo_release(v);
     }
     smp_sync_peer(v);
-    uint32_t bit = (line_ofs >> CACHE_LINE_SHIFT) & MVPU64_MBM_MASK;
-    uint32_t w = bit >> 5;
-    uint32_t m = 1U << (bit & 31U);
-    if (!(v->my_m_bm[w] & m)) {
-        v->my_m_bm[w] |= m;
-        v->m_bm_any = 1U;
-        if (v->vlm_locks) v->vlm_locks->m_bm[me][w] = v->my_m_bm[w];
-    }
+    smp_set_m_bit(v, line_ofs >> CACHE_LINE_SHIFT);
 #ifndef HOST_SIM
     __asm__ volatile("fence rw,rw" ::: "memory");
 #else

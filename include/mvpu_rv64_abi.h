@@ -148,8 +148,7 @@ struct mvpu_smp_vlm_locks {
     volatile uint32_t ipi_pending[MVPU64_MAX_HARTS];
     volatile uint32_t stop_req;
     volatile uint32_t dma_flush_req;
-    volatile uint32_t l2_inv_req;
-    volatile uint32_t active_mask;
+    volatile uint32_t hart_done_pad[MVPU64_MAX_HARTS];
     volatile uint32_t hart_active[MVPU64_MAX_HARTS];
     volatile uint32_t rfence_ack[MVPU64_MAX_HARTS];
     volatile uint32_t wb_req[MVPU64_MAX_HARTS];
@@ -172,8 +171,7 @@ struct mvpu_smp_shared {
     volatile uint32_t ipi_pending[MVPU64_MAX_HARTS];
     volatile uint32_t stop_req;
     volatile uint32_t dma_flush_req;
-    volatile uint32_t l2_inv_req;
-    volatile uint32_t active_mask;
+    volatile uint32_t hart_done_pad[MVPU64_MAX_HARTS];
     volatile uint32_t hart_active[MVPU64_MAX_HARTS];
     volatile uint32_t rfence_ack[MVPU64_MAX_HARTS];
     volatile uint32_t wb_req[MVPU64_MAX_HARTS];

@@ -32,18 +32,19 @@ uint64_t mmio_read(struct vm64_ctx *v, uint64_t addr, uint32_t size)
     if ((uint32_t)(addr >> 32) != 0U)
         return 0ULL;
     uint32_t a = (uint32_t)addr;
+    uint32_t r32 = 0U;
     uint64_t res = 0ULL;
     if (v->smp_mode)
         mmio_smp_enter(v, a);
     if (a >= 0x0c000000U && a < 0x10000000U) {
         struct mvpu_plic_state *pl = v->plic;
         uint32_t off = a - 0x0c000000U;
-        if (off < 0x80U) res = pl->prio[off >> 2];
-        else if (off == 0x1000U) res = pl->pending;
-        else if (off == 0x2080U) res = pl->enable; // s-mode ctx1
-        else if (off == 0x2180U) res = pl->enable1; // s-mode ctx3
-        else if (off == 0x201000U) res = pl->threshold;
-        else if (off == 0x203000U) res = pl->threshold1;
+        if (off < 0x80U) r32 = pl->prio[off >> 2];
+        else if (off == 0x1000U) r32 = pl->pending;
+        else if (off == 0x2080U) r32 = pl->enable; // s-mode ctx1
+        else if (off == 0x2180U) r32 = pl->enable1; // s-mode ctx3
+        else if (off == 0x201000U) r32 = pl->threshold;
+        else if (off == 0x203000U) r32 = pl->threshold1;
         else if (off == 0x201004U) {
             uint32_t active = pl->pending & pl->enable & ~pl->claimed;
             uint32_t best_irq = 0U, best_prio = pl->threshold;
@@ -58,17 +59,17 @@ uint64_t mmio_read(struct vm64_ctx *v, uint64_t addr, uint32_t size)
                 pl->claimed |= (1U << best_irq);
                 plic_update_seip(v);
             }
-            res = best_irq;
+            r32 = best_irq;
         }
-        goto out;
+        goto out32;
     }
 
     if (a >= 0x10000000U && a < 0x10000100U) {
         struct mvpu_uart_state *u = v->uart;
         uint32_t reg = a & 7U;
         if (u->lcr & 0x80U) {
-            if (reg == 0U) { res = u->dll; goto out; }
-            if (reg == 1U) { res = u->dlm; goto out; }
+            if (reg == 0U) { r32 = u->dll; goto out32; }
+            if (reg == 1U) { r32 = u->dlm; goto out32; }
         }
         switch (reg) {
         case 0:
@@ -76,22 +77,22 @@ uint64_t mmio_read(struct vm64_ctx *v, uint64_t addr, uint32_t size)
                 uint8_t ch = v->ctrl->rx_buf[v->rx_tail];
                 v->rx_tail = (v->rx_tail + 1U) & MVPU64_RX_MASK;
                 plic_update_seip(v);
-                res = ch;
+                r32 = ch;
             }
             break;
-        case 1: res = u->ier; break;
+        case 1: r32 = u->ier; break;
         case 2:
-            if (v->rx_head != v->rx_tail && (u->ier & 1U)) res = 0x04ULL;
-            else if (u->ier & 2U) res = 0x02ULL;
-            else res = 0x01ULL;
+            if (v->rx_head != v->rx_tail && (u->ier & 1U)) r32 = 0x04U;
+            else if (u->ier & 2U) r32 = 0x02U;
+            else r32 = 0x01U;
             break;
-        case 3: res = u->lcr; break;
-        case 4: res = u->mcr; break;
-        case 5: res = 0x60ULL | ((v->rx_head != v->rx_tail) ? 1ULL : 0ULL); break;
-        case 6: res = 0xb0ULL; break;
-        case 7: res = u->scr; break;
+        case 3: r32 = u->lcr; break;
+        case 4: r32 = u->mcr; break;
+        case 5: r32 = 0x60U | ((v->rx_head != v->rx_tail) ? 1U : 0U); break;
+        case 6: r32 = 0xb0U; break;
+        case 7: r32 = u->scr; break;
         }
-        goto out;
+        goto out32;
     }
 
     if (a >= 0x10001000U && a < 0x10003000U) {
@@ -102,36 +103,34 @@ uint64_t mmio_read(struct vm64_ctx *v, uint64_t addr, uint32_t size)
         uint32_t qs = net ? n->queue_sel : b->queue_sel;
         uint32_t max_q = net ? 2U : 1U;
         switch (off) {
-        case 0x000: res = 0x74726976ULL; break;
-        case 0x004: res = 2ULL; break;
-        case 0x008: res = net ? 1ULL : 2ULL; break;
-        case 0x00c: res = 0x4d565055ULL; break;
+        case 0x000: r32 = 0x74726976U; break;
+        case 0x004: r32 = 2U; break;
+        case 0x008: r32 = net ? 1U : 2U; break;
+        case 0x00c: r32 = 0x4d565055U; break;
         case 0x010: {
             uint32_t sel = net ? n->device_features_sel : b->device_features_sel;
-            if (sel == 1U) res = 1ULL;
-            else if (net && sel == 0U) res = 0x00010020ULL;
+            if (sel == 1U) r32 = 1U;
+            else if (net && sel == 0U) r32 = 0x00010020U;
             break;
         }
         case 0x034:
-            if (qs < max_q) res = 128ULL;
+            if (qs < max_q) r32 = 128U;
             break;
         case 0x044:
-            if (qs < max_q) res = net ? n->q[qs].ready : b->queue_ready;
+            if (qs < max_q) r32 = net ? n->q[qs].ready : b->queue_ready;
             break;
-        case 0x060: res = net ? n->interrupt_status : b->interrupt_status; break;
-        case 0x070: res = net ? n->status : b->status; break;
+        case 0x060: r32 = net ? n->interrupt_status : b->interrupt_status; break;
+        case 0x070: r32 = net ? n->status : b->status; break;
         default:
             if (off >= 0x100U && off < 0x108U) {
-                uint64_t cfg = net ?
-                    (uint64_t)n->mac[0] | ((uint64_t)n->mac[1] << 8) |
-                    ((uint64_t)n->mac[2] << 16) | ((uint64_t)n->mac[3] << 24) |
-                    ((uint64_t)n->mac[4] << 32) | ((uint64_t)n->mac[5] << 40) |
-                    ((uint64_t)n->link_status << 48) : b->disk_sectors;
-                res = cfg >> ((off - 0x100U) * 8U);
+                const uint32_t *p = net ? (const uint32_t *)(const void *)n->mac :
+                    (const uint32_t *)(const void *)&b->disk_sectors;
+                uint32_t i = off - 0x100U;
+                r32 = p[i >> 2] >> ((i & 3U) * 8U);
             }
             break;
         }
-        goto out;
+        goto out32;
     }
 
     if (a >= 0x10020000U && a < 0x10021000U) {
@@ -140,18 +139,21 @@ uint64_t mmio_read(struct vm64_ctx *v, uint64_t addr, uint32_t size)
         if (off >= 0x20U && off < 0x38U) {
             uint64_t gv = (&m->src_gpa)[(off - 0x20U) >> 3];
             res = (off & 4U) ? (uint32_t)(gv >> 32) : ((size == 8U) ? gv : (uint32_t)gv);
+            goto out;
         } else if (off >= 0x0cU && off <= 0x18U && !(off & 3U)) {
-            res = ((uint32_t *)&m->status)[(off - 0x0cU) >> 2];
+            r32 = ((uint32_t *)&m->status)[(off - 0x0cU) >> 2];
         } else if (off >= 0x38U && off <= 0x48U && !(off & 3U)) {
-            res = ((uint32_t *)&m->dim_m)[(off - 0x38U) >> 2];
+            r32 = ((uint32_t *)&m->dim_m)[(off - 0x38U) >> 2];
         } else if (off == 0x00U) {
-            res = 0x4d444c41ULL;
+            r32 = 0x4d444c41U;
         } else if (off == 0x04U) {
-            res = 0x00050001ULL;
+            r32 = 0x00050001U;
         } else if (off == 0x08U) {
-            res = v->ram_iova;
+            r32 = v->ram_iova;
         }
     }
+out32:
+    res = r32;
 out:
     if (v->smp_mode) {
         smp_dev_unlock(v->vlm_locks, v->hart_id);
@@ -240,7 +242,7 @@ void mmio_write(struct vm64_ctx *v, uint64_t addr, uint64_t val, uint32_t size)
             break;
         case 0x070:
             *(net ? &n->status : &b->status) = value;
-            if (val == 0ULL) {
+            if (value == 0U) {
                 if (net) {
                     n->q[0].ready = n->q[1].ready = 0U;
                     n->q[0].last_avail_idx = n->q[1].last_avail_idx = 0U;
@@ -294,8 +296,8 @@ void handle_sbi(struct vm64_ctx *v)
 {
     struct mvpu_rv64_cpu *c = &v->s->cpu;
     uint64_t a0 = c->x[10];
-    int64_t err = 0;
-    uint64_t val = 0ULL;
+    int32_t err = 0;
+    uint32_t val = 0U;
     if ((uint32_t)(c->x[17] >> 32) != 0U)
         goto unsup;
     uint32_t eid = (uint32_t)c->x[17];
@@ -332,14 +334,14 @@ void handle_sbi(struct vm64_ctx *v)
         return;
     }
     if (eid == 0x10U) {
-        if (fid == 0U) val = 0x00000002ULL;
-        else if (fid == 1U) val = 0x4d565055ULL;
-        else if (fid == 2U) val = 1ULL;
+        if (fid == 0U) val = 2U;
+        else if (fid == 1U) val = 0x4d565055U;
+        else if (fid == 2U) val = 1U;
         else if (fid == 3U && (uint32_t)(a0 >> 32) == 0U) {
             uint32_t p = (uint32_t)a0;
             if (p <= 0x08U || p == 0x10U || p == 0x54494d45U || p == 0x53525354U ||
                 p == 0x52464e43U || p == 0x48534dU || p == 0x735049U)
-                val = 1ULL;
+                val = 1U;
         }
         goto ret_sbi;
     }
@@ -379,14 +381,7 @@ void handle_sbi(struct vm64_ctx *v)
                     (int32_t)(v->vlm_locks->rfence_ack[other] - ng) < 0) {
                     if (v->vlm_locks->wb_req[v->hart_id])
                         smp_wb_service_req(v);
-                    uint32_t cur_rg = v->vlm_locks->rfence_gen;
-                    if (cur_rg != v->ctrl->rfence_gen) {
-                        tlb_flush(v);
-                        smp_inv_l1(v);
-                        v->ctrl->rfence_gen = cur_rg;
-                        v->vlm_locks->rfence_ack[v->hart_id] = cur_rg;
-                        v->peer_inv_tail = v->vlm_locks->inv_head[other];
-                    }
+                    smp_check_rfence(v, 0);
 #ifdef HOST_SIM
                     sched_yield();
 #endif
@@ -405,7 +400,7 @@ void handle_sbi(struct vm64_ctx *v)
             goto unsup;
         uint64_t a1 = c->x[11];
         uint32_t mask = (a1 == ~0ULL) ? ((1U << MVPU64_MAX_HARTS) - 1U) :
-            ((a1 < 32ULL) ? (uint32_t)(a0 << a1) & ((1U << MVPU64_MAX_HARTS) - 1U) : 0U);
+            ((a1 < MVPU64_MAX_HARTS) ? ((uint32_t)a0 << (uint32_t)a1) & ((1U << MVPU64_MAX_HARTS) - 1U) : 0U);
         if (v->smp_guest && v->vlm_locks) {
             if (v->smp_mode) { smp_pub_flush(v); smp_amo_release(v); }
             int need_exit = !v->smp_mode;
@@ -456,7 +451,7 @@ void handle_sbi(struct vm64_ctx *v)
             if (a0 >= MVPU64_MAX_HARTS || (!v->smp_guest && a0 != 0ULL))
                 err = -3;
             else if (v->smp_guest && v->amo_lock)
-                val = v->amo_lock->hsm_state[a0] ? 0ULL : 1ULL; // STARTED=0 STOPPED=1
+                val = v->amo_lock->hsm_state[a0] ? 0U : 1U; // STARTED=0 STOPPED=1
             goto ret_sbi;
         }
     }

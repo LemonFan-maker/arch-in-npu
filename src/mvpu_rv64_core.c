@@ -145,6 +145,8 @@ static COLD_FN int l2_wb_virtq(struct vm64_ctx *v, uint32_t ready, uint32_t qnum
 {
     if (!ready || !qnum || qnum > 128U)
         return 1;
+    if (qnum & (qnum - 1U))
+        return 0;
     uint32_t rsz[3] = { qnum * 16U, 6U + qnum * 2U, 6U + qnum * 8U };
     uint32_t rofs[3];
     uint32_t rsz_ram = v->ram_size;
@@ -163,7 +165,7 @@ static COLD_FN int l2_wb_virtq(struct vm64_ctx *v, uint32_t ready, uint32_t qnum
 
     uint32_t wr_descs = 0U;
     while (cur != avail_idx) {
-        uint16_t idx = *(const uint16_t *)l2_or_ram(v, rofs[1] + 4U + ((uint32_t)cur % qnum) * 2U);
+        uint16_t idx = *(const uint16_t *)l2_or_ram(v, rofs[1] + 4U + ((uint32_t)cur & (qnum - 1U)) * 2U);
         cur++;
         for (uint32_t guard = 0U; idx < qnum; ) {
             if (++guard > (flush_wr_full ? 1U : 64U))
@@ -1696,7 +1698,9 @@ void mvpu_vm_main(uint32_t ctrl_iova)
 #endif
             uint32_t other = hid ^ 1U;
             if (!v.vlm_locks->hart_active[other]) {
-                smp_wb_flush_all(&v);
+                if (v.vlm_locks->hart_done_pad[other] != ctrl->pad0 ||
+                    v.vlm_locks->dma_flush_req == ctrl->pad0)
+                    smp_wb_flush_all(&v);
             } else {
                 while (v.vlm_locks->hart_active[other] == 1U) {
                     if (v.vlm_locks->wb_req[hid])
@@ -1725,6 +1729,12 @@ void mvpu_vm_main(uint32_t ctrl_iova)
             v.vlm_locks->wb_req[hid] = 0U;
         }
         v.vlm_locks->pl2_tail[hid] = v.pl2_sync_tail;
+        v.vlm_locks->hart_done_pad[hid] = ctrl->pad0;
+#ifndef HOST_SIM
+        __asm__ volatile("fence rw,rw" ::: "memory");
+#else
+        __sync_synchronize();
+#endif
         v.vlm_locks->hart_active[hid] = 0U;
 #ifndef HOST_SIM
         __asm__ volatile("fence rw,rw" ::: "memory");

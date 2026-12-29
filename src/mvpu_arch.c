@@ -606,18 +606,32 @@ int main(int argc, char **argv)
                 ((budget < 1000000U) ? 1000000U : budget);
             if (!p0 && !p1) {
                 int need_solo_fl = 0;
-                for (uint32_t h = 0; h < num_harts; h++) {
-                    if (ctrls[h]->vlm_l2_flags & 512U) {
-                        if (ctrls[h]->vlm_l2_flags & 128U)
-                            need_solo_fl = 1;
-                        else
-                            ctrls[h]->vlm_l2_flags &= ~512U;
+                if (!park0 && !park1) {
+                    for (uint32_t h = 0; h < num_harts; h++) {
+                        if (ctrls[h]->vlm_l2_flags & 512U) {
+                            uint32_t other = h ^ 1U;
+                            if (ctrls[other]->vlm_l2_flags & 128U) {
+                                need_solo_fl = 1;
+                            } else {
+                                ctrls[other]->vlm_l2_flags |= 64U;
+                                ctrls[h]->vlm_l2_flags &= ~512U;
+                            }
+                        }
                     }
+                } else {
+                    for (uint32_t h = 0; h < num_harts; h++) {
+                        if (ctrls[h]->vlm_l2_flags & 512U) {
+                            if (ctrls[h]->vlm_l2_flags & 128U)
+                                need_solo_fl = 1;
+                            else
+                                ctrls[h]->vlm_l2_flags &= ~512U;
+                        }
+                    }
+                    if (!need_solo_fl && park0 != park1 &&
+                        ((park0 && (ctrls[0]->vlm_l2_flags & 128U)) ||
+                        (park1 && (ctrls[1]->vlm_l2_flags & 128U))))
+                        need_solo_fl = 1;
                 }
-                if (!need_solo_fl && park0 != park1 &&
-                    ((park0 && (ctrls[0]->vlm_l2_flags & 128U)) ||
-                    (park1 && (ctrls[1]->vlm_l2_flags & 128U))))
-                    need_solo_fl = 1;
                 if (need_solo_fl) {
                     for (uint32_t h = 0; h < num_harts; h++) {
                         if (ctrls[h]->vlm_l2_flags & 128U)
@@ -643,12 +657,20 @@ int main(int argc, char **argv)
                 }
             }
             if (!p0 && p1) {
+                if (ctrls[1]->vlm_l2_flags & 512U) {
+                    ctrls[0]->vlm_l2_flags |= 64U;
+                    ctrls[1]->vlm_l2_flags &= ~512U;
+                }
                 ctrls[0]->vlm_l2_flags |= 8U | 512U;
                 ctrls[0]->step_budget = solo_budget;
                 ctrls[1]->vlm_l2_flags |= 16U;
                 ctrls[1]->step_budget = 0U;
                 solo_slices++;
             } else if (p0 && !p1) {
+                if (ctrls[0]->vlm_l2_flags & 512U) {
+                    ctrls[1]->vlm_l2_flags |= 64U;
+                    ctrls[0]->vlm_l2_flags &= ~512U;
+                }
                 ctrls[1]->vlm_l2_flags |= 8U | 512U;
                 ctrls[1]->step_budget = solo_budget;
                 ctrls[0]->vlm_l2_flags |= 16U;

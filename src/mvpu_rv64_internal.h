@@ -367,6 +367,7 @@ void smp_evict_l1_to_pl2(struct vm64_ctx *v);
 void smp_drain_peer_ring(struct vm64_ctx *v);
 void smp_save_l1_clean_to_pl2(struct vm64_ctx *v);
 void smp_wb_flush_all(struct vm64_ctx *v);
+int smp_check_rfence(struct vm64_ctx *v, int rel_amo);
 void smp_wb_service_req(struct vm64_ctx *v);
 void smp_wb_flush_peer(struct vm64_ctx *v, uint32_t req_val);
 void smp_wb_wait_peer(struct vm64_ctx *v, uint32_t line_ofs);
@@ -456,6 +457,7 @@ static inline void vl_insert(struct vl_entry *tbl, uint16_t *rev, uint32_t slot,
 }
 
 void smp_wb_flush_all(struct vm64_ctx *v);
+int smp_check_rfence(struct vm64_ctx *v, int rel_amo);
 
 void tlb_flush(struct vm64_ctx *v);
 
