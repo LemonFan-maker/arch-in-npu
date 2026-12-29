@@ -97,6 +97,8 @@ fetch_split:
     j decode_rvi
 
 fetch_cross_line:
+    slli t3, t0, 20
+    beqz t3, exit_done
     sltu t1, t0, s2
     add t1, s3, t1
     addi t4, t1, 0x40
@@ -163,6 +165,8 @@ reload_vl_pc_only:
     lw s4, 8(t1)
     mv s1, t3
     mv s5, s3
+    slli t2, s2, 20
+    beqz t2, jit_probe_back
     j fetch_hit
 
 reload_user_pc:
@@ -185,6 +189,8 @@ reload_user_pc:
     lw s4, 8(t1)
     mv s1, t3
     mv s5, s3
+    slli t2, s2, 20
+    beqz t2, jit_probe_back
     j fetch_hit
 
 vl_pc_refill:

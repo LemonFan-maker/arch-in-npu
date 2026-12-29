@@ -706,6 +706,10 @@ static uint32_t rv64_step_batch(struct vm64_ctx *v, uint32_t elapsed_us, uint32_
             CLEAR_L0_SP();
 #if !defined(HOST_SIM) || defined(HOST_JIT_SIM)
             if (c->priv == 0U && v->jit_enable) {
+                if (((uint32_t)pc & 0xfffU) == 0xffeU && filen == 4U) {
+                    v->l0_pc_base = 0x0000dead00000000ULL;
+                    l0_pc_hi = 0x0000deadU;
+                }
                 uint32_t pvidx = ((uint32_t)pc >> 8) & VL_MASK;
                 __asm__("" : "+r"(pvidx));
                 struct vl_entry *pe = &VL_PC_TBL(v)[pvidx];
