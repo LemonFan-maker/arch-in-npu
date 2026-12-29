@@ -49,6 +49,7 @@ mvpu_fast_interp:
     li s10, 0x80
     li s11, 0
     li tp, 0
+    j jit_probe_back
 
 fetch_loop:
     beqz s7, exit_done

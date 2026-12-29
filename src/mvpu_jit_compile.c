@@ -1186,7 +1186,7 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
                     int32_t limm = (int32_t)nir >> 20;
                     uint32_t nf3 = (nir >> 12) & 7U;
                     uint32_t sz = 1U << (nf3 & 3U);
-                    int use_ua = (sz > 1U && rd != 2U);
+                    int use_ua = (is_user && sz > 1U && rd != 2U);
                     uint64_t va = (uint64_t)((int64_t)(int32_t)lo + (int64_t)limm);
                     jit_e_li32(e, R_T0, (uint32_t)va);
                     jit_e_li32(e, R_T1, (uint32_t)(va >> 32));
@@ -1366,7 +1366,7 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
                     int32_t limm = (int32_t)nir >> 20;
                     uint32_t nf3 = (nir >> 12) & 7U;
                     uint32_t sz = 1U << (nf3 & 3U);
-                    int use_ua = (sz > 1U && rd != 2U);
+                    int use_ua = (is_user && sz > 1U && rd != 2U);
                     int can_fuse = 0;
                     int64_t d64 = 0;
                     uint64_t kval = 0;
@@ -2778,7 +2778,7 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
     case 0x03U: {
         int32_t imm = (int32_t)ir >> 20;
         uint32_t sz = 1U << (f3 & 3U);
-        int use_ua = (sz > 1U && rs1 != 2U);
+        int use_ua = (is_user && sz > 1U && rs1 != 2U);
         int ptr_reg = R_A5;
         int32_t ptr_off = 0;
         int32_t delta = imm - vm->base_imm;
@@ -3035,7 +3035,7 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
         int32_t imm = (int32_t)(((ir >> 7) & 0x1fU) | ((ir & 0xfe000000U) >> 20));
         if (imm & 0x800) imm |= (int32_t)0xfffff000U;
         uint32_t sz = 1U << (f3 & 3U);
-        int use_ua = (sz > 1U && rs1 != 2U);
+        int use_ua = (is_user && sz > 1U && rs1 != 2U);
         int ptr_reg = R_A5;
         int32_t ptr_off = 0;
         int32_t delta = imm - vm->base_imm;
@@ -3229,7 +3229,7 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
         int32_t imm = (int32_t)ir >> 20;
         uint32_t sz = (f3 == 2U) ? 4U : 8U;
         emit_fp_fs_check(js, e, rc, fs_state, cur_pc, done_so_far);
-        int use_ua = (rs1 != 2U);
+        int use_ua = (is_user && rs1 != 2U);
         int ptr_reg = R_A5;
         int32_t ptr_off = 0;
         int32_t delta = imm - vm->base_imm;
@@ -3365,7 +3365,7 @@ static int emit_one_op(struct mvpu_jit_state *js, struct emit_buf *e, struct rca
         uint32_t sz = (f3 == 2U) ? 4U : 8U;
         emit_fp_fs_check(js, e, rc, fs_state, cur_pc, done_so_far);
         int32_t foff = 0x100 + (int32_t)rs2 * 8;
-        int use_ua = (rs1 != 2U);
+        int use_ua = (is_user && rs1 != 2U);
         int ptr_reg = R_A5;
         int32_t ptr_off = 0;
         int32_t delta = imm - vm->base_imm;
