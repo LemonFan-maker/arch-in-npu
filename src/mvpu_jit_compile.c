@@ -4618,6 +4618,11 @@ static int compile_block_depth(struct mvpu_jit_state *js, const uint8_t *ram,
             }
             if ((pp <= MVPU64_JIT_HOT_SLOTS && page <= MVPU64_JIT_HOT_SLOTS) || pp == page) {
                 jit_patch_j_imem(&pb, js->patches[i].site_off, imem_entry);
+            } else if (page <= MVPU64_JIT_HOT_SLOTS) {
+                uint32_t hi = (imem_entry + 0x800U) >> 12;
+                int32_t lo = (int32_t)(imem_entry - (hi << 12));
+                jit_e_lui(&pb, R_A2, hi);
+                jit_e_jalr(&pb, R_ZERO, R_A2, lo);
             } else {
                 jit_e_li32_fixed(&pb, R_A2, packed);
                 jit_emit_jal_off(&pb, R_A1, MVPU64_JIT_DISPATCH_OFF);

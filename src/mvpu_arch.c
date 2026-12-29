@@ -499,6 +499,7 @@ int main(int argc, char **argv)
     }
     int cmd_armed = (auto_cmd != NULL && stop_str == NULL);
     uint32_t prev_up_done = 0U;
+    int prev_warm_full = 0;
 
     while (!g_stop) {
         if (max_slices && slices >= max_slices)
@@ -521,7 +522,7 @@ int main(int argc, char **argv)
         uint32_t eff_budget = budget;
         int cold_phase = (use_jit && (slices < 16U || (!smp_mode && prev_jit_compiled >= 4)));
         if (!user_budget && !smp_mode) {
-            eff_budget = cold_phase ? 250000U : 1000000U;
+            eff_budget = cold_phase ? 250000U : (prev_warm_full ? 500000U : 1000000U);
         } else if (cold_phase && budget > 250000U) {
             eff_budget = 250000U;
         }
@@ -800,16 +801,21 @@ int main(int argc, char **argv)
                 jit_decay_instrs = 0ULL;
             }
             int any_wf = 0;
+            uint32_t max_wf = 0U;
             for (uint32_t h = 0; h < num_harts; h++) {
                 if (!ctrls[h]->instrs_done)
                     continue;
-                if (ctrls[h]->jit_warm_full)
+                if (ctrls[h]->jit_warm_full) {
                     any_wf = 1;
+                    if (ctrls[h]->jit_warm_full > max_wf)
+                        max_wf = ctrls[h]->jit_warm_full;
+                }
                 if (ctrls[h]->jit_enable)
                     prev_jit_compiled += mvpu_jit_record_hot(&mr.jit, ram, ram_size, ctrls[h]->jit_hot_pc, MVPU64_JIT_HOT_N);
             }
             if (any_wf)
                 mr.jit.warm_full_slices++;
+            prev_warm_full = (max_wf >= 512U);
             uint64_t wf_win = 16000000ULL << (jit_wf_streak > 2U ? 2U : jit_wf_streak);
             uint64_t hot_win = (mr.jit.resets >= 4U) ? 24000000ULL : 12000000ULL;
             int trig_hot = (mr.jit.full_rejects >= 32U && jit_win_instrs >= 16000000ULL) ||

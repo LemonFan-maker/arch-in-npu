@@ -637,6 +637,13 @@ void jit_e_chain_edge(struct mvpu_jit_state *js, struct emit_buf *e,
                     jit_emit_j_imem(e, timem);
                     if (is_fwd)
                         return;
+                } else if (tpage <= MVPU64_JIT_HOT_SLOTS) {
+                    uint32_t hi = (timem + 0x800U) >> 12;
+                    int32_t lo = (int32_t)(timem - (hi << 12));
+                    jit_e_lui(e, R_A2, hi);
+                    jit_e_jalr(e, R_ZERO, R_A2, lo);
+                    if (is_fwd)
+                        return;
                 } else {
                     jit_e_li32(e, R_A2, packed);
                     jit_emit_jal_off(e, R_A1, MVPU64_JIT_DISPATCH_OFF);
