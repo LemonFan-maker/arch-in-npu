@@ -112,7 +112,7 @@ static COLD_FN void copy_u32(uint32_t *dst, const uint32_t *src, uint32_t n)
 static COLD_FN void load_pl2_mbm(struct vm64_ctx *v, uint32_t hid)
 {
     v->npl2_dirty = v->vlm_locks ? v->vlm_locks->npl2_dirty[hid] : 0U;
-    if (v->npl2_dirty > PL2_DIRTY_MAX) v->npl2_dirty = PL2_DIRTY_MAX;
+    if (v->npl2_dirty > SMP_PL2_LINES) v->npl2_dirty = SMP_PL2_LINES;
     v->m_bm_any = 0U;
     for (uint32_t i = 0; i < MVPU64_MBM_WORDS; i++) {
         uint32_t mw = v->vlm_locks ? v->vlm_locks->m_bm[hid][i] : 0U;
@@ -1318,6 +1318,7 @@ void mvpu_vm_main(uint32_t ctrl_iova)
     v.l2_tags = g_host_l2_tags;
     v.l2_data = g_host_l2_data;
     v.pl2_tags = (ctrl->smp_mode && ctrl->vlm_l2_base) ? g_host_pl2_tags[hid] : NULL;
+    v.peer_pl2_tags = (ctrl->smp_mode && ctrl->vlm_l2_base) ? g_host_pl2_tags[hid ^ 1U] : NULL;
     v.pl2_data = (ctrl->smp_mode && ctrl->vlm_l2_base) ? g_host_pl2_data[hid] : NULL;
     v.smp_dc_tags = g_host_smp_dc_tags[hid];
     v.smp_dc_rev = g_host_smp_dc_rev[hid];
@@ -1347,6 +1348,8 @@ void mvpu_vm_main(uint32_t ctrl_iova)
     v.l2_data = (uint8_t *)(uintptr_t)(ctrl->vlm_l2_base + L2_DATA_OFF);
     v.pl2_tags = (ctrl->smp_mode && ctrl->vlm_l2_base) ?
         (uint32_t *)(uintptr_t)(hid ? SMP_PL2_H1_TAGS : SMP_PL2_H0_TAGS) : NULL;
+    v.peer_pl2_tags = (ctrl->smp_mode && ctrl->vlm_l2_base) ?
+        (uint32_t *)(uintptr_t)(hid ? SMP_PL2_H0_TAGS : SMP_PL2_H1_TAGS) : NULL;
     v.pl2_data = (ctrl->smp_mode && ctrl->vlm_l2_base) ?
         (uint8_t *)(uintptr_t)(hid ? SMP_PL2_H1_DATA : SMP_PL2_H0_DATA) : NULL;
     v.smp_dc_tags = (uint32_t *)(uintptr_t)SRAM_SMP_DC_TAGS;
@@ -1358,7 +1361,8 @@ void mvpu_vm_main(uint32_t ctrl_iova)
 #endif
     v.hart_id = hid;
     v.smp_guest = ctrl->smp_mode ? 1U : 0U;
-    v.pl2_dirty_slots = v.vlm_locks ? (uint16_t *)v.vlm_locks->pl2_dirty_slots[hid] : NULL;
+    _Static_assert(SMP_PL2_LINES / 8U <= sizeof(v.vlm_locks->pl2_dirty_slots[0]), "pl2 dirty bm");
+    v.pl2_dirty_bm = v.vlm_locks ? (uint32_t *)(void *)v.vlm_locks->pl2_dirty_slots[hid] : NULL;
     if (ctrl->vlm_l2_flags & 256U) {
         ctrl->vlm_l2_flags &= ~(256U | 128U);
 #ifndef HOST_SIM
@@ -1542,14 +1546,17 @@ void mvpu_vm_main(uint32_t ctrl_iova)
     v.last_inv_dirty = 0U;
     v.my_inv_head = 0U;
     v.peer_inv_tail = 0U;
+    v.pl2_sync_tail = 0U;
     v.ndirty = 0U;
     v.npl2_dirty = 0U;
     v.m_bm_any = 0U;
     if (v.pl2_tags && v.vlm_locks && !pl2_flushed) {
         load_pl2_mbm(&v, hid);
     } else {
-        if (v.vlm_locks && pl2_flushed)
+        if (v.vlm_locks && pl2_flushed) {
             v.vlm_locks->npl2_dirty[hid] = 0U;
+            fill_u32(v.pl2_dirty_bm, SMP_PL2_LINES / 32U, 0U);
+        }
         fill_u32(v.my_m_bm, MVPU64_MBM_WORDS, 0U);
     }
 
@@ -1582,42 +1589,29 @@ void mvpu_vm_main(uint32_t ctrl_iova)
         fill_u32((uint32_t *)v.smp_dc_rev, SMP_DC_LINES / 2U, 0xffffffffU);
         fill_u32((uint32_t *)v.smp_dc_rev_dw, SMP_DC_LINES / 2U, 0xffffffffU);
         fill_u32((uint32_t *)v.smp_dc_lru, SMP_DC_SETS / 4U, 0U);
-        if (v.vlm_locks) {
-            v.my_inv_head = v.vlm_locks->inv_head[hid];
+    }
+    if ((v.smp_mode || solo_fast) && v.vlm_locks) {
+        v.my_inv_head = v.vlm_locks->inv_head[hid];
+        if (v.smp_mode) {
             v.ifence_gen = v.vlm_locks->ifence_gen;
             ctrl->rfence_gen = v.vlm_locks->rfence_gen;
             v.vlm_locks->rfence_ack[hid] = ctrl->rfence_gen;
-            if (!v.pl2_tags || pl2_flushed) {
-                v.peer_inv_tail = v.vlm_locks->inv_head[hid ^ 1U];
-                v.vlm_locks->pl2_tail[hid] = v.peer_inv_tail;
-            } else {
-                v.peer_inv_tail = v.vlm_locks->pl2_tail[hid];
-                smp_sync_peer(&v);
-            }
+        }
+        if (!v.pl2_tags || pl2_flushed) {
+            v.peer_inv_tail = v.vlm_locks->inv_head[hid ^ 1U];
+            v.pl2_sync_tail = v.peer_inv_tail;
+            v.vlm_locks->pl2_tail[hid] = v.peer_inv_tail;
+        } else {
+            v.peer_inv_tail = v.vlm_locks->pl2_tail[hid];
+            v.pl2_sync_tail = v.peer_inv_tail;
+            smp_drain_peer_ring(&v);
+            v.vlm_locks->pl2_tail[hid] = v.pl2_sync_tail;
+        }
+        if (v.smp_mode) {
             v.vlm_locks->hart_active[hid] = 1U;
 #ifndef HOST_SIM
             __asm__ volatile("fence rw,rw" ::: "memory");
 #endif
-        }
-    } else if (solo_fast && v.vlm_locks) {
-        v.my_inv_head = v.vlm_locks->inv_head[hid];
-        if (v.pl2_tags) {
-            if (pl2_flushed) {
-                v.peer_inv_tail = v.vlm_locks->inv_head[hid ^ 1U];
-                v.vlm_locks->pl2_tail[hid] = v.peer_inv_tail;
-            } else {
-                v.peer_inv_tail = v.vlm_locks->pl2_tail[hid];
-                uint32_t other = hid ^ 1U;
-                uint32_t head = v.vlm_locks->inv_head[other];
-                if ((head - v.peer_inv_tail) > MVPU64_INV_RING_SIZE) {
-                    pl2_flush_all(&v);
-                } else {
-                    for (uint32_t t = v.peer_inv_tail; t != head; t++)
-                        pl2_inv(&v, v.vlm_locks->inv_ring[other][t & MVPU64_INV_RING_MASK]);
-                }
-                v.peer_inv_tail = head;
-                v.vlm_locks->pl2_tail[hid] = head;
-            }
         }
     }
 
@@ -1660,7 +1654,7 @@ void mvpu_vm_main(uint32_t ctrl_iova)
         v.exit_code == MVPU64_EXIT_POWEROFF ||
         v.exit_code == MVPU64_EXIT_REBOOT ||
         v.exit_code == MVPU64_EXIT_WFI ||
-        (ctrl->vlm_l2_flags & 32U) ||
+        ((ctrl->vlm_l2_flags & 32U) && v.jit_enable) ||
         !ctrl->pad0 ||
         (v.vlm_locks && v.vlm_locks->dma_flush_req == ctrl->pad0));
 
@@ -1695,7 +1689,7 @@ void mvpu_vm_main(uint32_t ctrl_iova)
                         if (v.vlm_locks->ifence_gen != v.ifence_gen) {
                             v.ifence_gen = v.vlm_locks->ifence_gen;
                             smp_wb_flush_all(&v);
-                            pl2_flush_all(&v);
+                            smp_drain_peer_ring(&v);
                         }
                         ctrl->rfence_gen = rg;
                         v.vlm_locks->rfence_ack[hid] = rg;
@@ -1705,6 +1699,7 @@ void mvpu_vm_main(uint32_t ctrl_iova)
                     smp_wb_flush_all(&v);
             }
         }
+        smp_save_l1_clean_to_pl2(&v);
         v.vlm_locks->npl2_dirty[hid] = v.npl2_dirty;
         if (v.npl2_dirty) {
             ctrl->vlm_l2_flags |= 128U;
@@ -1712,7 +1707,7 @@ void mvpu_vm_main(uint32_t ctrl_iova)
             ctrl->vlm_l2_flags &= ~128U;
             v.vlm_locks->wb_req[hid] = 0U;
         }
-        v.vlm_locks->pl2_tail[hid] = v.peer_inv_tail;
+        v.vlm_locks->pl2_tail[hid] = v.pl2_sync_tail;
         v.vlm_locks->hart_active[hid] = 0U;
 #ifndef HOST_SIM
         __asm__ volatile("fence rw,rw" ::: "memory");

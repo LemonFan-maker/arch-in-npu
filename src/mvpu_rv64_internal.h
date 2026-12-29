@@ -292,6 +292,7 @@ struct vm64_ctx {
     uint32_t *l2_tags;
     uint8_t *l2_data;
     uint32_t *pl2_tags;
+    uint32_t *peer_pl2_tags;
     uint8_t *pl2_data;
     uint32_t l2_hits;
     uint32_t l2_misses;
@@ -308,6 +309,7 @@ struct vm64_ctx {
     uint32_t hold_amo_lock;
     uint32_t cache_set_mask;
     uint32_t peer_inv_tail;
+    uint32_t pl2_sync_tail;
     uint32_t lr_inv_head;
     uint32_t my_inv_head;
     uint32_t last_inv_line;
@@ -322,7 +324,7 @@ struct vm64_ctx {
     uint32_t walk_vpn;
     uint32_t walk_ppn;
     uint32_t ifence_gen;
-    uint16_t *pl2_dirty_slots;
+    uint32_t *pl2_dirty_bm;
     uint16_t dirty_slots[SMP_WB_MAX];
     uint32_t my_m_bm[MVPU64_MBM_WORDS];
 };
@@ -361,6 +363,8 @@ void pl2_flush_line(struct vm64_ctx *v, uint32_t line_ofs);
 int pl2_has_dirty(struct vm64_ctx *v, uint32_t line_ofs);
 void smp_wb_evict_to_pl2(struct vm64_ctx *v, uint32_t didx);
 void smp_evict_l1_to_pl2(struct vm64_ctx *v);
+void smp_drain_peer_ring(struct vm64_ctx *v);
+void smp_save_l1_clean_to_pl2(struct vm64_ctx *v);
 void smp_wb_flush_all(struct vm64_ctx *v);
 void smp_wb_service_req(struct vm64_ctx *v);
 void smp_wb_flush_peer(struct vm64_ctx *v, uint32_t req_val);
