@@ -50,12 +50,9 @@ uint32_t expand_rvc(uint16_t c)
         } else {
             rs1 = 2U;
             reg = store ? rs2 : rd;
-            if (store)
-                imm = width == 2U ? (((c >> 9) & 0xfU) << 2) | (((c >> 7) & 3U) << 6) :
-                    (((c >> 10) & 7U) << 3) | (((c >> 7) & 7U) << 6);
-            else
-                imm = width == 2U ? (((c >> 4) & 7U) << 2) | (((c >> 2) & 3U) << 6) | (sign << 5) :
-                    (((c >> 5) & 3U) << 3) | (((c >> 2) & 7U) << 6) | (sign << 5);
+            uint32_t x = store ? ((c >> 7) & 0x3fU) : rs2;
+            uint32_t m = (1U << width) - 1U;
+            imm = ((x & m) << 6) | ((x >> width) << width) | (store ? 0U : (sign << 5));
         }
         op |= (width << 12) | (rs1 << 15);
         if (store)
@@ -114,10 +111,45 @@ uint32_t expand_rvc(uint16_t c)
 #define FP_F64_QNAN 0x7ff8000000000000ULL
 #define FP_FALLBACK 0x7ff0000000000001ULL
 
-static COLD_FN uint64_t fp_pack_d(struct mvpu_rv64_cpu *c, uint32_t sign, int32_t exp, uint64_t sig)
+static COLD_FN uint64_t div_step(uint64_t r, uint64_t n, uint64_t d, uint32_t bits, uint64_t *rem_out)
 {
+    uint64_t q = 0ULL;
+    while (bits--) {
+        r = (r << 1) | (n >> 63);
+        n += n;
+        q += q;
+        if (r >= d) {
+            r -= d;
+            q |= 1ULL;
+        }
+    }
+    if (rem_out) *rem_out = r;
+    return q;
+}
+
+static COLD_FN uint64_t mul128_hi(uint64_t a, uint64_t b, uint64_t *lo_out)
+{
+    uint64_t a0 = (uint32_t)a, a1 = a >> 32;
+    uint64_t b0 = (uint32_t)b, b1 = b >> 32;
+    uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
+    if (lo_out) *lo_out = (uint32_t)p00 | (mid << 32);
+    return p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
+
+static COLD_FN uint64_t fp_shift(uint64_t v, int32_t n)
+{
+    if (n >= 63) return v != 0ULL;
+    while (n > 0) { v = (v >> 1) | (v & 1ULL); n--; }
+    while (n < 0) { v += v; n++; }
+    return v;
+}
+
+static COLD_FN uint64_t fp_pack(struct mvpu_rv64_cpu *c, uint32_t sign, int32_t exp, uint64_t sig, uint32_t is_d)
+{
+    exp += is_d ? 1023 : 127;
     if ((int64_t)sig < 0) {
-        sig = (sig >> 1) | (sig & 1ULL);
+        sig = fp_shift(sig, 1);
         exp++;
     } else {
         while (!((uint32_t)(sig >> 32) & 0x40000000U)) {
@@ -127,16 +159,20 @@ static COLD_FN uint64_t fp_pack_d(struct mvpu_rv64_cpu *c, uint32_t sign, int32_
     }
     if (exp <= 0)
         return FP_FALLBACK;
+    if (!is_d)
+        sig = fp_shift(sig, 29);
     uint32_t rem = (uint32_t)sig & 0x3ffU;
     uint64_t frac = sig >> 10;
-    if (rem > 0x200U || (rem == 0x200U && ((uint32_t)frac & 1U))) {
+    if (rem + ((uint32_t)frac & 1U) > 0x200U) {
         frac++;
-        if ((uint32_t)(frac >> 32) == 0x00200000U)
+        if (is_d ? ((uint32_t)(frac >> 32) == 0x00200000U) : ((uint32_t)frac == 0x01000000U))
             exp++;
     }
-    if (exp >= 0x7ff)
+    if (exp >= (is_d ? 0x7ff : 0xff))
         return FP_FALLBACK;
     if (rem) c->fcsr |= FP_FF_NX;
+    if (!is_d)
+        return (uint64_t)((sign << 31) | ((uint32_t)exp << 23) | ((uint32_t)frac & 0x7fffffU)) << 32;
     return ((uint64_t)((sign << 31) | ((uint32_t)exp << 20)) << 32) | (frac & 0x000fffffffffffffULL);
 }
 
@@ -154,7 +190,7 @@ static COLD_FN uint32_t fp_classify(uint64_t v, uint32_t is_d)
     return 1U << (s ? b : (7U - b));
 }
 
-static COLD_FN int fp_cmp(uint64_t a, uint64_t b)
+static int fp_cmp(uint64_t a, uint64_t b)
 {
     // 0=eq, 1=lt, 2=gt
     if (a == b || !((a | b) << 1)) return 0;
@@ -170,39 +206,108 @@ static COLD_FN uint64_t fp_load_norm(const struct mvpu_rv64_cpu *c, uint32_t r, 
     return (uint64_t)u << 32;
 }
 
-static COLD_FN uint64_t fp_sig_d(uint64_t v)
+static COLD_FN uint64_t fp_unpack(uint64_t v, uint32_t is_d, int32_t *exp_out)
 {
-    uint32_t hi = ((uint32_t)(v >> 32) & 0xfffffU) | 0x100000U;
-    return (((uint64_t)hi << 32) | (uint32_t)v) << 10;
+    uint32_t hi = (uint32_t)(v >> 32);
+    if (is_d) {
+        *exp_out = (int32_t)((hi >> 20) & 0x7ffU) - 1023;
+        return ((uint64_t)((hi & 0xfffffU) | 0x100000U) << 32) | (uint32_t)v;
+    }
+    *exp_out = (int32_t)((hi >> 23) & 0xffU) - 127;
+    return (uint64_t)((hi & 0x7fffffU) | 0x800000U) << 29;
 }
 
-static COLD_FN uint64_t fp_add_d(struct mvpu_rv64_cpu *c, uint64_t a, uint64_t b)
+static uint64_t fp_arith(struct mvpu_rv64_cpu *c, uint64_t a, uint64_t b, uint32_t f5, uint32_t is_d)
 {
-    uint32_t ca = fp_classify(a, 1U), cb = fp_classify(b, 1U);
+    uint32_t sa = (f5 == 8U) ? (is_d ^ 1U) : is_d;
+    uint32_t ca = fp_classify(a, sa);
+    uint32_t cb = (f5 == 8U) ? 0x40U : fp_classify(b, is_d);
     if ((ca | cb) & 0x3a5U)
         return FP_FALLBACK;
-    if (ca & 0x18U)
-        return (cb & 0x18U) ? ((a & b) & (1ULL << 63)) : b;
-    if (cb & 0x18U)
-        return a;
-    if (fp_cmp(a & ~(1ULL << 63), b & ~(1ULL << 63)) == 1) {
+    uint32_t sign = (uint32_t)((f5 == 8U ? a : (a ^ b)) >> 63);
+    if ((ca | cb) & 0x18U) {
+        if (!f5)
+            return (ca & 0x18U) ? ((cb & 0x18U) ? ((a & b) & (1ULL << 63)) : b) : a;
+        if (f5 == 3U && (cb & 0x18U))
+            return FP_FALLBACK;
+        return (uint64_t)sign << 63;
+    }
+    if (!f5 && (a << 1) < (b << 1)) {
         uint64_t t = a; a = b; b = t;
     }
-    int32_t xa = (int32_t)(((uint32_t)(a >> 32) >> 20) & 0x7ffU);
-    int32_t xb = (int32_t)(((uint32_t)(b >> 32) >> 20) & 0x7ffU);
-    uint64_t ma = fp_sig_d(a), mb = fp_sig_d(b);
-    int32_t diff = xa - xb;
-    if (diff >= 63) mb = 1ULL;
-    else while (diff-- > 0) mb = (mb >> 1) | (mb & 1ULL);
-    uint64_t sum = ((int64_t)(a ^ b) >= 0) ? (ma + mb) : (ma - mb);
-    if (!sum) return 0ULL;
-    return fp_pack_d(c, (uint32_t)(a >> 63), xa, sum);
+    int32_t ea, eb;
+    uint64_t na = fp_unpack(a, sa, &ea);
+    uint64_t nb = (f5 == 8U) ? 0ULL : fp_unpack(b, is_d, &eb);
+    int32_t exp = ea;
+    uint64_t sig;
+    if (f5 == 8U) {
+        sig = na << 10;
+    } else if (!f5) {
+        sign = (uint32_t)(a >> 63);
+        uint64_t ma = na << 10;
+        uint64_t mb = fp_shift(nb << 10, ea - eb);
+        sig = ((int64_t)(a ^ b) >= 0) ? (ma + mb) : (ma - mb);
+        if (!sig) return 0ULL;
+    } else if (f5 == 2U) {
+        exp = ea + eb;
+        uint64_t lo, hi = mul128_hi(na, nb, &lo);
+        sig = (hi << 22) | (lo >> 42) | ((lo << 22) != 0ULL);
+    } else {
+        exp = ea - eb - 1;
+        uint64_t rem;
+        uint64_t q = div_step(na >> 1, na << 63, nb, 55U, &rem);
+        sig = (q << 9) | (rem != 0ULL);
+    }
+    return fp_pack(c, sign, exp, sig, is_d);
+}
+
+static int fp_to_int(uint64_t a, uint32_t meta, uint64_t *out)
+{
+    uint32_t is_d = (meta >> 4) & 1U;
+    uint32_t rm = (meta >> 2) & 1U;
+    uint32_t rs2 = meta & 3U;
+    int32_t exp;
+    uint64_t t = fp_unpack(a, is_d, &exp);
+    if (exp > 63) return 0;
+    uint64_t mag = 0ULL;
+    uint32_t rem = 0U;
+    if (exp == (is_d ? -1023 : -127)) {
+        if (a << 1) return 0;
+    } else {
+        uint32_t sign = (uint32_t)(a >> 63);
+        int32_t d = 52 - exp;
+        if (d <= 0) {
+            mag = fp_shift(t, d);
+        } else {
+            t = fp_shift(t << 2, d);
+            mag = t >> 2;
+            rem = (uint32_t)t & 3U;
+            if (!rm && rem + ((uint32_t)mag & 1U) >= 3U)
+                mag++;
+        }
+        uint32_t is_32 = rs2 < 2U;
+        if (is_32 && (uint32_t)(mag >> 32)) return 0;
+        if (mag) {
+            if (rs2 & 1U) {
+                if (sign) return 0;
+            } else {
+                uint64_t chk = mag - sign;
+                if ((int32_t)(is_32 ? (uint32_t)chk : (uint32_t)(chk >> 32)) < 0)
+                    return 0;
+                if (sign) mag = 0ULL - mag;
+            }
+        }
+        if (is_32) mag = (uint64_t)(int64_t)(int32_t)mag;
+    }
+    *out = mag;
+    return rem ? 2 : 1;
 }
 
 COLD_FN
 int exec_fp_fast(struct vm64_ctx *v, uint32_t ir)
 {
     struct mvpu_rv64_cpu *c = SRAM_CPU(v);
+    __asm__("" : "+r"(c));
     (void)v;
     if ((ir & 0x7fU) != 0x53U || !((c->sstatus >> 13) & 3U))
         return 0;
@@ -217,16 +322,16 @@ int exec_fp_fast(struct vm64_ctx *v, uint32_t ir)
     uint32_t rm = (f3 == 7U) ? ((c->fcsr >> 5) & 7U) : f3;
     uint64_t res = 0ULL;
     uint32_t out_f = 1U;
-    uint32_t nv = 0U;
+    uint32_t ff = 0U;
 
-    if (f5 == 0x1eU) {
-        if (rs2 || f3) return 0;
-        res = c->x[rs1];
-        goto store;
-    }
-    if (f5 == 0x1aU) {
-        if (!is_d || rs2 > 3U || rm) return 0;
+    if (f5 == 0x1eU || f5 == 0x1aU) {
         uint64_t uv = c->x[rs1];
+        if (f5 == 0x1eU) {
+            if (rs2 || f3) return 0;
+            res = is_d ? uv : ((uint64_t)(uint32_t)uv << 32);
+            goto store;
+        }
+        if (rs2 > 3U || rm) return 0;
         uint32_t sign = 0U;
         if (rs2 < 2U)
             uv = (rs2 & 1U) ? (uint32_t)uv : (uint64_t)(int64_t)(int32_t)uv;
@@ -234,65 +339,76 @@ int exec_fp_fast(struct vm64_ctx *v, uint32_t ir)
             sign = 1U;
             uv = 0ULL - uv;
         }
-        if (uv) res = fp_pack_d(c, sign, 1085, uv);
+        if (uv) res = fp_pack(c, sign, 62, uv, is_d);
         goto store;
     }
+    uint64_t a = fp_load_norm(c, rs1, (f5 == 8U) ? (is_d ^ 1U) : is_d);
     if (f5 == 0x1cU) {
         if (rs2 || f3 > 1U) return 0;
         res = !f3 ? (is_d ? c->f[rs1] : (uint64_t)(int64_t)(int32_t)c->f[rs1]) :
-            fp_classify(fp_load_norm(c, rs1, is_d), is_d);
+            fp_classify(a, is_d);
+        out_f = 0U;
+        goto store;
+    }
+    if (f5 == 0x18U) {
+        uint64_t tmp;
+        if (rs2 > 3U || rm > 1U) return 0;
+        int r = fp_to_int(a, (is_d << 4) | (rm << 2) | rs2, &tmp);
+        if (!r) return 0;
+        res = tmp;
+        if (r > 1) ff = FP_FF_NX;
         out_f = 0U;
         goto store;
     }
 
-    uint64_t a = fp_load_norm(c, rs1, is_d);
     uint64_t b = fp_load_norm(c, rs2, is_d);
     if (f5 == 0x04U) {
         if (f3 > 2U) return 0;
         uint32_t h1 = (uint32_t)(a >> 32), h2 = (uint32_t)(b >> 32);
         uint32_t sg = !f3 ? h2 : (f3 == 1U ? ~h2 : (h1 ^ h2));
-        uint32_t r32 = (h1 & 0x7fffffffU) | (sg & 0x80000000U);
-        res = is_d ? (((uint64_t)r32 << 32) | (uint32_t)a) : (uint64_t)r32;
+        res = ((uint64_t)((h1 & 0x7fffffffU) | (sg & 0x80000000U)) << 32) | (uint32_t)a;
         goto store;
     }
     if (f5 == 0x05U || f5 == 0x14U) {
         if (f3 > (f5 == 0x05U ? 1U : 2U)) return 0;
         uint32_t na = fp_classify(a, is_d) >> 8;
         uint32_t nb = fp_classify(b, is_d) >> 8;
-        int cmp = (na | nb) ? 0 : fp_cmp(a, b);
+        uint32_t nab = na | nb;
+        int cmp = nab ? 0 : fp_cmp(a, b);
         if (f5 == 0x05U) {
-            nv = (na | nb) & 1U;
-            uint64_t sel;
+            if (nab & 1U) ff = FP_FF_NV;
             if (na && nb)
-                sel = is_d ? FP_F64_QNAN : ((uint64_t)FP_F32_QNAN << 32);
-            else if (na) sel = b;
-            else if (nb) sel = a;
-            else if (!cmp) sel = f3 ? (a & b) : (a | b);
-            else sel = ((cmp == 1) ^ (int)f3) ? a : b;
-            res = is_d ? sel : (sel >> 32);
+                res = (uint64_t)(is_d ? 0x7ff80000U : FP_F32_QNAN) << 32;
+            else if (na) res = b;
+            else if (nb) res = a;
+            else if (!cmp) res = f3 ? (a & b) : (a | b);
+            else res = ((cmp == 1) ^ (int)f3) ? a : b;
             goto store;
         }
         out_f = 0U;
-        if (na | nb) {
-            if (f3 != 2U || ((na | nb) & 1U)) nv = 1U;
+        if (nab) {
+            if (f3 != 2U || (nab & 1U)) ff = FP_FF_NV;
         } else {
             res = ((3U - f3) >> cmp) & 1U;
         }
         goto store;
     }
 
-    if (!is_d || rm || f5 > 1U)
+    if (rm || (f5 > 3U && (f5 != 8U || rs2 != (is_d ^ 1U))))
         return 0;
-    if (f5 == 1U) b ^= (1ULL << 63);
-    res = fp_add_d(c, a, b);
+    if (f5 == 1U) {
+        b ^= (1ULL << 63);
+        f5 = 0U;
+    }
+    res = fp_arith(c, a, b, f5, is_d);
     if (res == FP_FALLBACK)
         return 0;
 
 store:
-    if (nv) c->fcsr |= FP_FF_NV;
-    if (out_f || nv) c->sstatus |= (3ULL << 13);
-    if (out_f && !is_d) res = F32_BOX((uint32_t)res);
-    if (out_f || rd) (out_f ? c->f : c->x)[rd] = res;
+    if (ff) c->fcsr |= ff;
+    if (out_f || ff) c->sstatus |= (3ULL << 13);
+    if (out_f && !is_d) res = F32_BOX((uint32_t)(res >> 32));
+    if (out_f || rd) ((uint64_t *)(void *)c)[rd + (out_f << 5)] = res;
     return 1;
 }
 
@@ -401,10 +517,10 @@ int exec_fp_op(struct vm64_ctx *v, uint32_t ir)
 
 COLD_FN uint64_t exec_m64(uint32_t f3, uint64_t a, uint64_t b)
 {
-    if (f3 == 0U)
-        return a * b;
     if (f3 < 4U) {
-        uint64_t hi = mulhu64(a, b);
+        uint64_t lo, hi = mul128_hi(a, b, &lo);
+        if (f3 == 0U)
+            return lo;
         if (f3 != 3U && (int64_t)a < 0)
             hi -= b;
         if (f3 == 1U && (int64_t)b < 0)
@@ -420,7 +536,7 @@ COLD_FN uint64_t exec_m64(uint32_t f3, uint64_t a, uint64_t b)
     uint64_t n = neg_a ? -a : a;
     uint64_t d = neg_b ? -b : b;
     uint64_t r = n;
-    uint64_t q = n < d ? 0ULL : udivmod64(n, d, &r);
+    uint64_t q = n < d ? 0ULL : div_step(0ULL, n, d, 64U, &r);
     uint64_t result = remainder ? r : q;
     int neg = remainder ? neg_a : (neg_a ^ neg_b);
     return neg ? -result : result;
@@ -471,6 +587,8 @@ static COLD_FN uint64_t amo_compute(uint32_t amo, uint32_t size, uint64_t old, u
     return src;
 }
 
+_Static_assert(offsetof(struct mvpu_rv64_cpu, x) == 0U &&
+    offsetof(struct mvpu_rv64_cpu, f) == 32U * sizeof(uint64_t), "cpu x/f layout");
 _Static_assert(offsetof(struct mvpu_rv64_cpu, stimecmp) ==
     offsetof(struct mvpu_rv64_cpu, sstatus) + 80U, "cpu csr layout");
 _Static_assert(offsetof(struct mvpu_rv64_cpu, satp) ==
@@ -484,6 +602,7 @@ COLD_FN
 int exec_amo(struct vm64_ctx *v, uint32_t ir)
 {
     struct mvpu_rv64_cpu *c = SRAM_CPU(v);
+    __asm__("" : "+r"(c));
     uint64_t *x = c->x;
     uint32_t rd = (ir >> 7) & 0x1fU;
     uint32_t f3 = (ir >> 12) & 7U;
@@ -609,10 +728,16 @@ trap:
     return 1;
 }
 
+static COLD_FN void clear_l0(struct vm64_ctx *v)
+{
+    l0_clear_all(v);
+}
+
 COLD_FN
 int exec_system(struct vm64_ctx *v, uint32_t ir, uint64_t next_pc, uint64_t cur_cycle)
 {
     struct mvpu_rv64_cpu *c = SRAM_CPU(v);
+    __asm__("" : "+r"(c));
     uint64_t *x = c->x;
     uint32_t rd = (ir >> 7) & 0x1fU;
     uint32_t f3 = (ir >> 12) & 7U;
@@ -645,7 +770,7 @@ int exec_system(struct vm64_ctx *v, uint32_t ir, uint64_t next_pc, uint64_t cur_
             c->priv = spp;
             c->pc = c->sepc;
             vl_sync_gen(v);
-            l0_clear_all(v);
+            clear_l0(v);
             if ((!spp || (status & 0x20U)) && (c->sip & c->sie))
                 return 2;
             return 1;
@@ -671,15 +796,16 @@ trap:
 
     uint64_t *reg = NULL;
     uint64_t old = 0ULL;
+    uint32_t idx = 11U;
+    uint32_t fsh = (csr == 2U) ? 5U : 0U;
+    uint32_t fmsk = (csr == 1U) ? 0x1fU : (csr == 2U ? 7U : 0xffU);
     if ((csr >> 8) == 1U) {
         uint32_t lo = csr & 0xffU;
-        uint32_t idx = 11U;
         if (lo == 0x00U) idx = 0U;
         else if (lo == 0x04U) idx = 1U;
         else if (lo == 0x44U) idx = 2U;
-        else if (lo == 0x05U) idx = 3U;
-        else if (lo == 0x06U) idx = 4U;
-        else if (lo >= 0x40U && lo <= 0x43U) idx = 5U + (lo - 0x40U);
+        else if (lo == 0x05U || lo == 0x06U) idx = lo - 2U;
+        else if (lo >= 0x40U && lo <= 0x43U) idx = lo - 0x3bU;
         else if (lo == 0x80U) idx = 9U;
         else if (lo == 0x4dU) idx = 10U;
         if (idx < 11U) {
@@ -687,8 +813,6 @@ trap:
             old = *reg;
         }
     } else if (csr >= 1U && csr <= 3U) {
-        uint32_t fsh = (csr == 2U) ? 5U : 0U;
-        uint32_t fmsk = (csr == 1U) ? 0x1fU : (csr == 2U ? 7U : 0xffU);
         old = (c->fcsr >> fsh) & fmsk;
     } else if (csr == 0xc00U || csr == 0xc02U) old = cur_cycle;
     else if (csr == 0xc01U) old = c->timer;
@@ -705,30 +829,28 @@ trap:
     else if (op2 == 2U) nv = old | src;
     else if (op2 == 3U) nv = old & ~src;
     if (csr >= 1U && csr <= 3U) {
-        uint32_t fsh = (csr == 2U) ? 5U : 0U;
-        uint32_t fmsk = (csr == 1U) ? 0x1fU : (csr == 2U ? 7U : 0xffU);
         c->fcsr = (c->fcsr & ~(fmsk << fsh)) | (((uint32_t)nv & fmsk) << fsh);
-    } else if (csr == 0x100U) {
+    } else if (idx == 0U) {
         uint64_t prev_s = c->sstatus;
         c->sstatus = (nv & 0x000de762ULL) | (2ULL << 32) | (3ULL << 13);
         if ((prev_s ^ c->sstatus) & 0xc0000ULL) {
             vl_bump_data_pc(v, 1);
-            l0_clear_all(v);
+            clear_l0(v);
         }
         goto chk_irq;
-    } else if (csr == 0x104U) {
+    } else if (idx == 1U) {
         c->sie = nv & 0x222ULL;
 chk_irq:
         if ((c->sip & c->sie) && (c->sstatus & 2ULL)) {
             c->pc = next_pc;
             return 2;
         }
-    } else if (csr == 0x144U) {
+    } else if (idx == 2U) {
         c->sip = (c->sip & ~2ULL) | (nv & 2ULL);
-    } else if (csr == 0x14dU) {
+    } else if (idx == 10U) {
         c->stimecmp = nv;
         c->sip &= ~(1ULL << 5);
-    } else if (csr == 0x180U) {
+    } else if (idx == 9U) {
         if ((nv >> 60) == 0ULL || (nv >> 60) == 8ULL) {
             c->satp = nv;
             tlb_flush(v);
@@ -742,13 +864,14 @@ chk_irq:
 static COLD_FN int exec_fp_mem(struct vm64_ctx *v, uint32_t ir, uint64_t pc, int is_store)
 {
     struct mvpu_rv64_cpu *c = SRAM_CPU(v);
+    __asm__("" : "+r"(c));
     uint32_t f3 = (ir >> 12) & 7U;
     uint32_t rs1 = (ir >> 15) & 0x1fU;
     int32_t imm = is_store ?
         (((int32_t)ir >> 20) & ~0x1f) | (int32_t)((ir >> 7) & 0x1fU) :
         ((int32_t)ir >> 20);
     uint64_t va = c->x[rs1] + (uint64_t)(int64_t)imm;
-    uint32_t sz = (f3 == 2U) ? 4U : 8U;
+    uint32_t sz = 4U << (f3 & 1U);
     uint64_t val = 0ULL;
     int err = is_store ? vmem_write(v, va, sz, c->f[(ir >> 20) & 0x1fU]) :
         vmem_read(v, va, sz, &val);
@@ -758,7 +881,7 @@ static COLD_FN int exec_fp_mem(struct vm64_ctx *v, uint32_t ir, uint64_t pc, int
         return 1;
     }
     if (!is_store)
-        c->f[(ir >> 7) & 0x1fU] = (sz == 4U) ? F32_BOX((uint32_t)val) : val;
+        c->f[(ir >> 7) & 0x1fU] = (f3 & 1U) ? val : F32_BOX((uint32_t)val);
     return 0;
 }
 
@@ -794,8 +917,7 @@ void handle_fence_op(struct vm64_ctx *v, uint32_t f3)
             if (v->vlm_locks) v->peer_inv_tail = v->vlm_locks->inv_head[v->hart_id ^ 1U];
         } else {
             vl_bump_data_pc(v, 1);
-            v->l0_pc_base = L0_INVALID_BASE;
-            v->l0_pc_ptr = NULL;
+            clear_l0(v);
         }
     }
 }

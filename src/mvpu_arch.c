@@ -581,20 +581,31 @@ int main(int argc, char **argv)
             }
         }
 
+        if (cmd_armed)
+            feed_rx(ctrl, auto_cmd, &auto_pos);
+        else if (!auto_cmd && !demo_mode)
+            feed_rx(ctrl, NULL, &auto_pos);
+
         if (smp_mode) {
             smp->timer_us = smp_vtime_us;
             int park0 = hart_is_parked(0U, ctrls[0], smp, smp->timer_us);
             int park1 = hart_is_parked(1U, ctrls[1], smp, smp->timer_us);
             int p0 = park0 && !(ctrls[0]->vlm_l2_flags & 128U);
             int p1 = park1 && !(ctrls[1]->vlm_l2_flags & 128U);
+            if (p0 && p1 && !(smp->uart.ier & 2U) && !max_slices)
+                goto wait_wfi;
             int cold_solo = (use_jit && (slices < 12U || prev_jit_compiled >= 8));
             uint32_t solo_budget = cold_solo ? 400000U :
                 ((budget < 1000000U) ? 1000000U : budget);
             if (!p0 && !p1) {
                 int need_solo_fl = 0;
                 for (uint32_t h = 0; h < num_harts; h++) {
-                    if (ctrls[h]->vlm_l2_flags & 512U)
-                        need_solo_fl = 1;
+                    if (ctrls[h]->vlm_l2_flags & 512U) {
+                        if (ctrls[h]->vlm_l2_flags & 128U)
+                            need_solo_fl = 1;
+                        else
+                            ctrls[h]->vlm_l2_flags &= ~512U;
+                    }
                 }
                 if (!need_solo_fl && park0 != park1 &&
                     ((park0 && (ctrls[0]->vlm_l2_flags & 128U)) ||
@@ -643,10 +654,6 @@ int main(int argc, char **argv)
                 ctrls[1]->step_budget = probe;
             }
         }
-        if (cmd_armed)
-            feed_rx(ctrl, auto_cmd, &auto_pos);
-        else if (!auto_cmd && !demo_mode)
-            feed_rx(ctrl, NULL, &auto_pos);
 
         uint32_t ip_us = 0, cores = 0;
 #ifndef HOST_SIM
@@ -874,10 +881,6 @@ int main(int argc, char **argv)
                 }
             }
         }
-        if (do_mdla && smp_mode) {
-            for (uint32_t h = 0; h < num_harts; h++)
-                ctrls[h]->vlm_l2_flags |= 64U;
-        }
         if (do_blk)
             handle_virtio_blk(vblk_p, plic_p, ram, ram_size, disk_fd, &io_reads, &io_writes, ctrls, num_harts);
         if (do_net) {
@@ -890,6 +893,16 @@ int main(int argc, char **argv)
 #else
             handle_mdla(mdla_p, ram, ram_size, &mdla_calls);
 #endif
+            if (smp_mode) {
+                uint64_t out_sz = (mdla_p->op == 1U || mdla_p->op == 2U) ?
+                    (uint64_t)mdla_p->dim_m * (uint64_t)mdla_p->dim_n : 0ULL;
+                if (out_sz > 0ULL && out_sz <= 512U * 1024U) {
+                    dma_inv_add(ctrls, num_harts, mdla_p->dst_gpa, (uint32_t)out_sz, ram_size);
+                } else {
+                    for (uint32_t h = 0; h < num_harts; h++)
+                        ctrls[h]->vlm_l2_flags |= 64U;
+                }
+            }
         }
         if (do_stop)
             break;
@@ -901,6 +914,7 @@ int main(int argc, char **argv)
         if (do_blk || do_net || do_mdla)
             continue;
         if (all_wfi) {
+wait_wfi:
             prev_all_wfi = 1;
             uint64_t next_timer_us = 10000ULL;
             for (uint32_t h = 0; h < num_harts; h++) {
