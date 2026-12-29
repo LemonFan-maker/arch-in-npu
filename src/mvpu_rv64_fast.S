@@ -411,7 +411,7 @@ jit_probe_back_user:
 
 hit_jit_call:
     srli a0, a2, 17
-    li a1, 81
+    li a1, 33
     bltu a0, a1, hit_jit_tramp
     addi a1, t0, 0x600
     add a1, a1, a0
@@ -419,7 +419,7 @@ hit_jit_call:
     bnez a3, hit_jit_tramp
     lui a1, 0x19650
     lw a3, -0xe0(a1)
-    li a0, 55
+    li a0, 103
     bltu a3, a0, hit_jit_tramp
     lw a3, -0xdc(a1)
     addi a3, a3, 1
