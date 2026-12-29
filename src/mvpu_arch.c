@@ -498,6 +498,7 @@ int main(int argc, char **argv)
             "poweroff -f\n";
     }
     int cmd_armed = (auto_cmd != NULL && stop_str == NULL);
+    uint32_t prev_up_done = 0U;
 
     while (!g_stop) {
         if (max_slices && slices >= max_slices)
@@ -510,16 +511,22 @@ int main(int argc, char **argv)
         t_prev = t_now;
         if (smp_mode && prev_all_wfi)
             smp_vtime_us += dt;
+        uint32_t up_dt = (uint32_t)dt;
+        if (!smp_mode && !prev_all_wfi) {
+            up_dt = (prev_up_done / 200U) ? (prev_up_done / 200U) : 50U;
+            if (up_dt > 2500U) up_dt = 2500U;
+        }
         prev_all_wfi = 0;
 
         uint32_t eff_budget = budget;
+        int cold_phase = (use_jit && (slices < 16U || prev_jit_compiled >= 4));
         if (!user_budget && !smp_mode) {
-            eff_budget = (use_jit && slices < 12U) ? 250000U : 1000000U;
-        } else if (use_jit && slices < 12U && budget > 250000U) {
+            eff_budget = cold_phase ? 250000U : 1000000U;
+        } else if (cold_phase && budget > 250000U) {
             eff_budget = 250000U;
         }
         for (uint32_t h = 0; h < num_harts; h++) {
-            ctrls[h]->elapsed_us = smp_mode ? 0U : (uint32_t)dt;
+            ctrls[h]->elapsed_us = smp_mode ? 0U : up_dt;
             ctrls[h]->bench_wall_us = t_now - t_boot;
             ctrls[h]->pad0 = slices + 1U;
             ctrls[h]->step_budget = eff_budget;
@@ -906,6 +913,7 @@ int main(int argc, char **argv)
         }
         if (do_stop)
             break;
+        prev_up_done = max_done;
         if (smp_mode && !all_wfi) {
             uint64_t vdt = (max_done / 200U) ? (uint64_t)(max_done / 200U) : 50ULL;
             if (vdt > 2500ULL) vdt = 2500ULL;
