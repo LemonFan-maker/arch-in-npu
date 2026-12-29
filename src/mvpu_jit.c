@@ -3,6 +3,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define JIT_WARM_REPACK_PAGES 160U
+#define JIT_KERN_WARM_MIN 64U
+
 static void jit_reset_alloc(struct mvpu_jit_state *js)
 {
     js->cur_hot_off = 0U;
@@ -17,7 +20,45 @@ static void jit_reset_alloc(struct mvpu_jit_state *js)
     js->warm_hot_cnt = 0U;
     js->warm_full_slices = 0U;
     js->hot_dead = 0U;
+    js->hot_min_score = 0U;
+    js->ncont_spans = 0U;
     memset(js->warm_off, 0, sizeof(js->warm_off));
+}
+
+static int span_interior(const struct mvpu_jit_state *js, uint32_t pc)
+{
+    for (uint32_t i = 0; i < js->ncont_spans; i++) {
+        if (pc > js->cont_spans[i].lo && pc < js->cont_spans[i].hi)
+            return 1;
+    }
+    return 0;
+}
+
+static void span_add(struct mvpu_jit_state *js, uint32_t lo, uint32_t hi)
+{
+    if (hi <= lo)
+        return;
+    for (uint32_t i = 0; i < js->ncont_spans; i++) {
+        if (lo <= js->cont_spans[i].hi && hi >= js->cont_spans[i].lo) {
+            if (lo < js->cont_spans[i].lo) js->cont_spans[i].lo = lo;
+            if (hi > js->cont_spans[i].hi) js->cont_spans[i].hi = hi;
+            return;
+        }
+    }
+    if (js->ncont_spans < 64U) {
+        js->cont_spans[js->ncont_spans].lo = lo;
+        js->cont_spans[js->ncont_spans].hi = hi;
+        js->ncont_spans++;
+    }
+}
+
+static int u32_cmp_asc(const void *a, const void *b)
+{
+    uint32_t va = *(const uint32_t *)a;
+    uint32_t vb = *(const uint32_t *)b;
+    if (va < vb) return -1;
+    if (va > vb) return 1;
+    return 0;
 }
 
 static int miss_cmp_asc(const void *a, const void *b)
@@ -82,16 +123,38 @@ uint32_t jit_hash_ram_bytes(const uint8_t *ram, uint32_t ofs, uint32_t len)
 
 static struct mvpu_jit_prof *prof_find(struct mvpu_jit_state *js, uint32_t pc);
 
+static inline int smc_page_dirty(uint32_t page, int dirty_ovf,
+    const uint32_t *dirty_pgs, uint32_t ndirty, const uint64_t *dirty_bm)
+{
+    if (dirty_ovf)
+        return 1;
+    uint32_t b = (page >> 12) & 255U;
+    if (!(dirty_bm[b >> 6] & (1ULL << (b & 63U))))
+        return 0;
+    for (uint32_t d = 0; d < ndirty; d++) {
+        if (dirty_pgs[d] == page)
+            return 1;
+    }
+    return 0;
+}
+
 void mvpu_jit_check_smc(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t ram_size)
 {
     if (!js->blocks)
         return;
+    if (js->user_blocks)
+        js->user_seen = 1U;
+    if (js->user_seen && !js->user_blocks)
+        return;
+    int check_kern = !js->user_seen;
 #if defined(__aarch64__) && !defined(HOST_SIM)
     for (uint32_t s = 0; s < MVPU64_JIT_SLOTS; s++) {
         uint32_t len = js->user_len[s];
         if (!len || !js->table[s].entry)
             continue;
         uint32_t pc = js->table[s].pc_lo;
+        if (!check_kern && pc >= 0x80000000U)
+            continue;
         uint32_t ofs = (pc >= 0x80000000U) ? ((pc - 0x80000000U) + 0x200000U) : pc;
         if (ofs + len <= ram_size) {
             uintptr_t p = (uintptr_t)(ram + ofs) & ~(uintptr_t)63U;
@@ -103,56 +166,91 @@ void mvpu_jit_check_smc(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t 
     __asm__ volatile("dsb sy" : : : "memory");
 #endif
     int kern_smc = 0;
-    uint32_t hot_user_smc = 0U;
+    uint32_t dirty_pgs[64];
+    uint32_t ndirty = 0U;
+    int dirty_ovf = 0;
+    uint64_t dirty_bm[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+
     for (uint32_t s = 0; s < MVPU64_JIT_SLOTS; s++) {
         uint32_t len = js->user_len[s];
         if (!len || !js->table[s].entry)
             continue;
         uint32_t pc = js->table[s].pc_lo;
-        uint32_t ofs = (pc >= 0x80000000U) ? ((pc - 0x80000000U) + 0x200000U) : pc;
-        if (ofs + len > ram_size || jit_hash_ram_bytes(ram, ofs, len) != js->user_fp[s]) {
-            if (pc >= 0x80000000U) {
+        if (pc < 0x80000000U) {
+            if (dirty_ovf)
+                continue;
+            uint32_t page = pc & ~0xfffU;
+            if (smc_page_dirty(page, 0, dirty_pgs, ndirty, dirty_bm))
+                continue;
+            if (pc + len > ram_size || jit_hash_ram_bytes(ram, pc, len) != js->user_fp[s]) {
+                if (ndirty < 64U) {
+                    uint32_t b = (page >> 12) & 255U;
+                    dirty_pgs[ndirty++] = page;
+                    dirty_bm[b >> 6] |= (1ULL << (b & 63U));
+                } else {
+                    dirty_ovf = 1;
+                }
+            }
+        } else if (check_kern) {
+            uint32_t ofs = (pc - 0x80000000U) + 0x200000U;
+            if (ofs + len > ram_size || jit_hash_ram_bytes(ram, ofs, len) != js->user_fp[s]) {
                 struct mvpu_jit_prof *pe = prof_find(js, pc);
                 if (pe->smc_cnt < 255U) pe->smc_cnt++;
                 pe->score = 0U;
                 if (pe->smc_cnt >= 2U)
                     pe->bad = 1U;
                 kern_smc = 1;
-                continue;
             }
-            uint32_t page = pc & ~0xfffU;
-            for (uint32_t k = 0; k < MVPU64_JIT_SLOTS; k++) {
-                if (js->user_len[k] && js->table[k].pc_lo < 0x80000000U &&
-                    (js->table[k].pc_lo & ~0xfffU) == page) {
-                    if ((js->table[k].entry >> 17) <= MVPU64_JIT_HOT_SLOTS)
-                        hot_user_smc++;
-                    js->table[k].pc_lo = 0U;
-                    js->table[k].entry = 0U;
-                    js->user_fp[k] = 0U;
-                    js->user_len[k] = 0U;
-                    if (js->user_blocks) js->user_blocks--;
-                    if (js->blocks) js->blocks--;
-                }
-            }
-            for (uint32_t p = 0; p < js->npatches; p++) {
-                if (js->patches[p].tgt_pc && (js->patches[p].tgt_pc & ~0xfffU) == page)
-                    js->patches[p].tgt_pc = 0U;
-            }
-            for (uint32_t i = 0; i < 8192U; i++) {
-                if (js->prof[i].pc && js->prof[i].pc < 0x80000000U &&
-                    (js->prof[i].pc & ~0xfffU) == page) {
-                    js->prof[i].score = 0U;
-                    js->prof[i].bad = 0U;
-                }
-            }
-            js->dirty = 1U;
         }
+    }
+
+    uint32_t hot_user_smc = 0U;
+    if (ndirty || dirty_ovf) {
+        for (uint32_t k = 0; k < MVPU64_JIT_SLOTS; k++) {
+            if (!js->user_len[k] || !js->table[k].entry)
+                continue;
+            uint32_t pc = js->table[k].pc_lo;
+            if (pc < 0x80000000U &&
+                smc_page_dirty(pc & ~0xfffU, dirty_ovf, dirty_pgs, ndirty, dirty_bm)) {
+                if ((js->table[k].entry >> 17) <= MVPU64_JIT_HOT_SLOTS)
+                    hot_user_smc++;
+                js->table[k].pc_lo = 0U;
+                js->table[k].entry = 0U;
+                js->user_fp[k] = 0U;
+                js->user_len[k] = 0U;
+                if (js->user_blocks) js->user_blocks--;
+                if (js->blocks) js->blocks--;
+            }
+        }
+        for (uint32_t p = 0; p < js->npatches; p++) {
+            uint32_t tpc = js->patches[p].tgt_pc;
+            if (tpc && tpc < 0x80000000U &&
+                smc_page_dirty(tpc & ~0xfffU, dirty_ovf, dirty_pgs, ndirty, dirty_bm))
+                js->patches[p].tgt_pc = 0U;
+        }
+        for (uint32_t i = 0; i < 8192U; i++) {
+            uint32_t pc = js->prof[i].pc;
+            if (pc && pc < 0x80000000U &&
+                smc_page_dirty(pc & ~0xfffU, dirty_ovf, dirty_pgs, ndirty, dirty_bm)) {
+                js->prof[i].score = 0U;
+                js->prof[i].bad = 0U;
+            }
+        }
+        uint32_t dst = 0U;
+        for (uint32_t i = 0; i < js->ncont_spans; i++) {
+            uint32_t slo = js->cont_spans[i].lo;
+            if (slo < 0x80000000U &&
+                smc_page_dirty(slo & ~0xfffU, dirty_ovf, dirty_pgs, ndirty, dirty_bm))
+                continue;
+            js->cont_spans[dst++] = js->cont_spans[i];
+        }
+        js->ncont_spans = dst;
+        js->dirty = 1U;
     }
     js->hot_dead += hot_user_smc;
     if (kern_smc || js->hot_dead >= 24U)
         mvpu_jit_repack(js, ram, ram_size);
 }
-
 
 static struct mvpu_jit_prof *prof_lookup(struct mvpu_jit_state *js, uint32_t pc)
 {
@@ -198,6 +296,39 @@ static int prof_cmp_desc(const void *a, const void *b)
     uint32_t sb = ((const struct mvpu_jit_prof *)b)->score;
     if (sb > sa) return 1;
     if (sb < sa) return -1;
+    uint32_t pa = ((const struct mvpu_jit_prof *)a)->pc;
+    uint32_t pb = ((const struct mvpu_jit_prof *)b)->pc;
+    if (pa < pb) return -1;
+    if (pa > pb) return 1;
+    return 0;
+}
+
+struct warm_cand {
+    uint32_t pc;
+    uint32_t score;
+    uint32_t pg_key;
+    uint32_t grp_score;
+};
+
+static int warm_cmp_pc_asc(const void *a, const void *b)
+{
+    uint32_t pa = ((const struct warm_cand *)a)->pc;
+    uint32_t pb = ((const struct warm_cand *)b)->pc;
+    if (pa < pb) return -1;
+    if (pa > pb) return 1;
+    return 0;
+}
+
+static int warm_cmp_grp_desc(const void *a, const void *b)
+{
+    const struct warm_cand *wa = (const struct warm_cand *)a;
+    const struct warm_cand *wb = (const struct warm_cand *)b;
+    if (wb->grp_score > wa->grp_score) return 1;
+    if (wb->grp_score < wa->grp_score) return -1;
+    if (wa->pg_key < wb->pg_key) return -1;
+    if (wa->pg_key > wb->pg_key) return 1;
+    if (wa->pc < wb->pc) return -1;
+    if (wa->pc > wb->pc) return 1;
     return 0;
 }
 
@@ -205,6 +336,7 @@ void mvpu_jit_decay_prof(struct mvpu_jit_state *js)
 {
     for (uint32_t i = 0; i < 8192U; i++)
         js->prof[i].score >>= 1;
+    js->hot_min_score >>= 1;
 }
 
 void mvpu_jit_repack(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t ram_size)
@@ -240,49 +372,177 @@ void mvpu_jit_repack(struct mvpu_jit_state *js, const uint8_t *ram, uint32_t ram
     js->resets++;
     js->dirty = 1U;
 
+    uint32_t min_hot = 0U;
+    int hot_full = 0;
     for (uint32_t i = 0; i < ncand; i++) {
-        if (js->cur_warm_page >= MVPU64_JIT_MAX_PAGES - 1U && js->cur_warm_off + 256U > MVPU64_JIT_PAGE_SIZE)
+        if (js->cur_hot_off + 256U > MVPU64_JIT_HOT_SIZE) {
+            hot_full = 1;
             break;
-        uint32_t p0 = js->npatches;
-        int is_kern = (cand[i].pc >= 0x80000000U);
-        int hot_space = (js->cur_hot_off + 256U <= MVPU64_JIT_HOT_SIZE);
-        if (is_kern && !hot_space && cand[i].score < 128U)
+        }
+        uint32_t pc = cand[i].pc;
+        int is_kern = (pc >= 0x80000000U);
+        if (!is_kern && cand[i].score < 16U)
             continue;
-        int want_h = (hot_space && (is_kern || cand[i].score >= 16U)) ? 1 : 0;
-        if (mvpu_jit_compile_zone(js, ram, ram_size, cand[i].pc, want_h, -1) > 0 && cand[i].score >= 24U) {
+        if (span_interior(js, pc))
+            continue;
+        uint32_t p0 = js->npatches;
+        js->last_ret_pc = 0U;
+        js->last_cont_pc = 0U;
+        if (mvpu_jit_compile_zone(js, ram, ram_size, pc, 1, -1) > 0) {
+            min_hot = cand[i].score;
             uint32_t rpc = js->last_ret_pc;
+            uint32_t cpc = js->last_cont_pc;
             uint32_t p1 = js->npatches;
-            int hot_ok = (js->cur_hot_off + 256U <= MVPU64_JIT_HOT_SIZE);
-            if (rpc && js->cur_warm_page < MVPU64_JIT_MAX_PAGES - 1U) {
-                const struct mvpu_jit_prof *te = prof_lookup(js, rpc);
-                uint32_t min_sc = (rpc < 0x80000000U) ? 4U : 16U;
-                if (te && !te->bad && te->score >= min_sc && (rpc < 0x80000000U || hot_ok))
-                    mvpu_jit_compile_zone(js, ram, ram_size, rpc,
-                        hot_ok && (rpc >= 0x80000000U || te->score >= 16U), -1);
+            if (cpc && (!is_kern ? (cand[i].score >= 24U) : (cand[i].score >= 64U))) {
+                uint32_t hi = cpc;
+                int max_cd = !is_kern ? 24 : 4;
+                int cd = 0;
+                for (; cd < max_cd && cpc && ((cpc ^ pc) < 8192U) &&
+                    !span_interior(js, cpc) &&
+                    js->cur_hot_off + 256U <= MVPU64_JIT_HOT_SIZE; cd++) {
+                    js->last_cont_pc = 0U;
+                    if (mvpu_jit_compile_zone(js, ram, ram_size, cpc, 1, -1) <= 0)
+                        break;
+                    int cs = jit_table_find(js, cpc);
+                    if (cs >= 0 && cpc + js->user_len[cs] > hi)
+                        hi = cpc + js->user_len[cs];
+                    cpc = js->last_cont_pc;
+                }
+                if (cd >= 2)
+                    span_add(js, pc, hi);
             }
-            for (uint32_t p = p0; p < p1; p++) {
-                uint32_t tgt = js->patches[p].tgt_pc;
-                if (!tgt || js->cur_warm_page >= MVPU64_JIT_MAX_PAGES - 1U)
-                    continue;
-                int thot_ok = (js->cur_hot_off + 256U <= MVPU64_JIT_HOT_SIZE);
-                if (tgt >= 0x80000000U && !thot_ok)
-                    continue;
-                struct mvpu_jit_prof *te = prof_lookup(js, tgt);
-                uint32_t min_sc = (tgt < 0x80000000U) ? 4U : 16U;
-                if (!te || te->bad || te->score < min_sc)
-                    continue;
-                if (te->score < (cand[i].score >> 1))
-                    te->score = cand[i].score >> 1;
-                mvpu_jit_compile_zone(js, ram, ram_size, tgt,
-                    thot_ok && (tgt >= 0x80000000U || te->score >= 16U), -1);
+            if (cand[i].score >= 24U && js->cur_hot_off + 256U <= MVPU64_JIT_HOT_SIZE) {
+                uint32_t tgt_min = cand[i].score >> 3;
+                if (tgt_min < 16U) tgt_min = 16U;
+                if (rpc && !span_interior(js, rpc)) {
+                    const struct mvpu_jit_prof *te = prof_lookup(js, rpc);
+                    if (te && !te->bad && te->score >= tgt_min)
+                        mvpu_jit_compile_zone(js, ram, ram_size, rpc, 1, -1);
+                }
+                for (uint32_t p = p0; p < p1 && js->cur_hot_off + 256U <= MVPU64_JIT_HOT_SIZE; p++) {
+                    uint32_t tgt = js->patches[p].tgt_pc;
+                    if (!tgt || span_interior(js, tgt))
+                        continue;
+                    struct mvpu_jit_prof *te = prof_lookup(js, tgt);
+                    if (!te || te->bad || te->score < tgt_min)
+                        continue;
+                    if (te->score < (cand[i].score >> 1))
+                        te->score = cand[i].score >> 1;
+                    mvpu_jit_compile_zone(js, ram, ram_size, tgt, 1, -1);
+                }
             }
         }
     }
+
+    struct warm_cand wc[4096];
+    uint32_t nw = 0U;
+    for (uint32_t i = 0; i < ncand; i++) {
+        uint32_t pc = cand[i].pc;
+        if (jit_table_find(js, pc) >= 0 || span_interior(js, pc))
+            continue;
+        if (pc >= 0x80000000U && cand[i].score < JIT_KERN_WARM_MIN)
+            continue;
+        wc[nw].pc = pc;
+        wc[nw].score = cand[i].score;
+        wc[nw].pg_key = pc & ~0xfffU;
+        wc[nw].grp_score = 0U;
+        nw++;
+    }
+    if (nw > 1U) {
+        qsort(wc, nw, sizeof(wc[0]), warm_cmp_pc_asc);
+        uint32_t a = 0U;
+        while (a < nw) {
+            uint32_t key = wc[a].pg_key;
+            uint32_t sum = 0U;
+            uint32_t b = a;
+            while (b < nw && wc[b].pg_key == key) {
+                sum += wc[b].score;
+                b++;
+            }
+            for (uint32_t k = a; k < b; k++)
+                wc[k].grp_score = sum;
+            a = b;
+        }
+        qsort(wc, nw, sizeof(wc[0]), warm_cmp_grp_desc);
+    }
+
+    uint32_t warm_pg_lim = MVPU64_JIT_HOT_SLOTS + 1U + JIT_WARM_REPACK_PAGES;
+    if (warm_pg_lim > MVPU64_JIT_MAX_PAGES - 1U)
+        warm_pg_lim = MVPU64_JIT_MAX_PAGES - 1U;
+    uint32_t prev_pg_key = 0xffffffffU;
+    uint32_t grp_start_wpg = js->cur_warm_page;
+    for (uint32_t i = 0; i < nw; i++) {
+        if (js->cur_warm_page >= warm_pg_lim)
+            break;
+        if (js->blocks >= MVPU64_JIT_MAX_BLOCKS)
+            break;
+        uint32_t pc = wc[i].pc;
+        if (jit_table_find(js, pc) >= 0 || span_interior(js, pc))
+            continue;
+        uint32_t pg_key = wc[i].pg_key;
+        if (pg_key != prev_pg_key) {
+            if (prev_pg_key != 0xffffffffU) {
+                for (uint32_t p = grp_start_wpg; p < js->cur_warm_page; p++)
+                    js->warm_off[p] = MVPU64_JIT_PAGE_SIZE;
+                grp_start_wpg = js->cur_warm_page;
+            }
+            prev_pg_key = pg_key;
+        }
+        uint32_t p0 = js->npatches;
+        js->last_ret_pc = 0U;
+        js->last_cont_pc = 0U;
+        if (mvpu_jit_compile_zone(js, ram, ram_size, pc, 0, -1) > 0) {
+            uint32_t rpc = js->last_ret_pc;
+            uint32_t cpc = js->last_cont_pc;
+            uint32_t p1 = js->npatches;
+            if (cpc && wc[i].score >= 8U) {
+                uint32_t hi = cpc;
+                int max_cd = (wc[i].score >= 16U) ? 24 : 8;
+                int cd = 0;
+                for (; cd < max_cd && cpc &&
+                    (cpc & ~0xfffU) == pg_key &&
+                    !span_interior(js, cpc) &&
+                    js->cur_warm_page < warm_pg_lim; cd++) {
+                    js->last_cont_pc = 0U;
+                    if (mvpu_jit_compile_zone(js, ram, ram_size, cpc, 0, -1) <= 0)
+                        break;
+                    int cs = jit_table_find(js, cpc);
+                    if (cs >= 0 && cpc + js->user_len[cs] > hi)
+                        hi = cpc + js->user_len[cs];
+                    cpc = js->last_cont_pc;
+                }
+                if (cd >= 2)
+                    span_add(js, pc, hi);
+            }
+            if (wc[i].score >= 24U && js->cur_warm_page < warm_pg_lim) {
+                if (rpc && (rpc & ~0xfffU) == pg_key && !span_interior(js, rpc)) {
+                    const struct mvpu_jit_prof *te = prof_lookup(js, rpc);
+                    uint32_t min_sc = (rpc < 0x80000000U) ? 4U : JIT_KERN_WARM_MIN;
+                    if (te && !te->bad && te->score >= min_sc)
+                        mvpu_jit_compile_zone(js, ram, ram_size, rpc, 0, -1);
+                }
+                for (uint32_t p = p0; p < p1 && js->cur_warm_page < warm_pg_lim; p++) {
+                    uint32_t tgt = js->patches[p].tgt_pc;
+                    if (!tgt || (tgt & ~0xfffU) != pg_key || span_interior(js, tgt))
+                        continue;
+                    struct mvpu_jit_prof *te = prof_lookup(js, tgt);
+                    uint32_t min_sc = (tgt < 0x80000000U) ? 4U : JIT_KERN_WARM_MIN;
+                    if (!te || te->bad || te->score < min_sc)
+                        continue;
+                    if (te->score < (wc[i].score >> 1))
+                        te->score = wc[i].score >> 1;
+                    mvpu_jit_compile_zone(js, ram, ram_size, tgt, 0, -1);
+                }
+            }
+        }
+    }
+
     mvpu_jit_sort_misses(js);
     for (uint32_t i = 0; i < 8192U; i++) {
         uint32_t s = js->prof[i].score;
         js->prof[i].score = s - (s >> 2);
     }
+    js->hot_min_score = hot_full ? (min_hot - (min_hot >> 2)) : 0U;
 }
 
 int mvpu_jit_seed_hot(struct mvpu_jit_state *js, const uint8_t *ram,
@@ -333,10 +593,13 @@ int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
 {
     int compiled = 0;
     const uint32_t follow_limit = (MVPU64_JIT_SIZE * 2U) / 3U;
+    uint32_t pending[MVPU64_JIT_HOT_N];
+    uint32_t npend = 0U;
+
     for (uint32_t i = 0; i < n; i++) {
         uint32_t raw = pcs[i];
         if (!raw)
-            continue;
+            break;
         uint32_t add = (raw & 1U) ? 32U : 4U;
         uint32_t pc = raw & ~1U;
         if (pc >= 0x80000000U) {
@@ -357,13 +620,38 @@ int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
                     if (js->cur_hot_off + 96U <= MVPU64_JIT_HOT_SIZE &&
                         mvpu_jit_compile_zone(js, ram, ram_size, pc, 1, hit) > 0)
                         compiled++;
-                    else
+                    else if (e->score >= 32U && e->score >= (js->hot_min_score >> 1))
                         js->warm_hot_cnt++;
                 }
             }
             continue;
         }
         if (e->bad || (raw & 1U))
+            continue;
+        if (span_interior(js, pc))
+            continue;
+        int is_user = (pc < 0x80000000U);
+        if (e->score >= (is_user ? 4U : 16U) && npend < MVPU64_JIT_HOT_N)
+            pending[npend++] = pc;
+    }
+
+    if (npend > 1U)
+        qsort(pending, npend, sizeof(pending[0]), u32_cmp_asc);
+
+    uint32_t prev_pc = 0xffffffffU;
+    for (uint32_t i = 0; i < npend; i++) {
+        uint32_t pc = pending[i];
+        if (pc == prev_pc)
+            continue;
+        prev_pc = pc;
+        if (jit_table_find(js, pc) >= 0 || span_interior(js, pc))
+            continue;
+        struct mvpu_jit_prof *e = prof_lookup(js, pc);
+        if (!e || e->bad)
+            continue;
+        int is_user = (pc < 0x80000000U);
+        int hot_space = (js->cur_hot_off + 256U <= MVPU64_JIT_HOT_SIZE);
+        if (!is_user && !hot_space && e->score < 128U)
             continue;
         uint32_t base = jit_set_base(pc);
         int free_slot = -1;
@@ -381,21 +669,22 @@ int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
         }
         if (free_slot < 0)
             continue;
-        int is_user = (pc < 0x80000000U);
-        if (e->score >= (is_user ? 4U : 16U)) {
-            uint32_t p0 = js->npatches;
-            int hot_space = (js->cur_hot_off + 256U <= MVPU64_JIT_HOT_SIZE);
-            if (!is_user && !hot_space && e->score < 128U)
-                continue;
-            int want_hot = is_user ? (hot_space && e->score >= 16U) : 1;
-            js->last_ret_pc = 0U;
-            js->last_cont_pc = 0U;
-            int rc = mvpu_jit_compile_zone(js, ram, ram_size, pc, want_hot, free_slot);
-            if (rc > 0) {
-                uint32_t rpc = js->last_ret_pc;
-                uint32_t cpc = js->last_cont_pc;
-                compiled++;
-                for (int cd = 0; cd < 4 && cpc && (is_user || e->score >= 16U) && js->code_len < follow_limit &&
+        uint32_t p0 = js->npatches;
+        int want_hot = is_user ? (hot_space && e->score >= 16U) : 1;
+        js->last_ret_pc = 0U;
+        js->last_cont_pc = 0U;
+        int rc = mvpu_jit_compile_zone(js, ram, ram_size, pc, want_hot, free_slot);
+        if (rc > 0) {
+            uint32_t rpc = js->last_ret_pc;
+            uint32_t cpc = js->last_cont_pc;
+            compiled++;
+            if (cpc) {
+                uint32_t hi = cpc;
+                int max_cd = (e->score >= 8U) ? 24 : 4;
+                int cd = 0;
+                for (; cd < max_cd && cpc && ((cpc ^ pc) < 8192U) &&
+                    !span_interior(js, cpc) &&
+                    (is_user || e->score >= 16U) && js->code_len < follow_limit &&
                     js->cur_warm_page < MVPU64_JIT_MAX_PAGES - 1U; cd++) {
                     int fhs = (js->cur_hot_off + 256U <= MVPU64_JIT_HOT_SIZE);
                     if (cpc >= 0x80000000U && !fhs)
@@ -405,37 +694,42 @@ int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
                     if (mvpu_jit_compile_zone(js, ram, ram_size, cpc, fhot, -1) <= 0)
                         break;
                     compiled++;
+                    int cs = jit_table_find(js, cpc);
+                    if (cs >= 0 && cpc + js->user_len[cs] > hi)
+                        hi = cpc + js->user_len[cs];
                     cpc = js->last_cont_pc;
                 }
-                if (e->score >= 16U && js->code_len < follow_limit) {
-                    if (rpc && js->cur_warm_page < MVPU64_JIT_MAX_PAGES - 1U) {
-                        int rhs = (js->cur_hot_off + 256U <= MVPU64_JIT_HOT_SIZE);
-                        int rhot = (rpc >= 0x80000000U) ? 1 : (want_hot && rhs);
-                        if (rpc < 0x80000000U || rhs) {
-                            if (mvpu_jit_compile_zone(js, ram, ram_size, rpc, rhot, -1) > 0)
-                                compiled++;
-                        }
+                if (cd >= 2)
+                    span_add(js, pc, hi);
+            }
+            if (e->score >= 16U && js->code_len < follow_limit) {
+                if (rpc && js->cur_warm_page < MVPU64_JIT_MAX_PAGES - 1U && !span_interior(js, rpc)) {
+                    int rhs = (js->cur_hot_off + 256U <= MVPU64_JIT_HOT_SIZE);
+                    int rhot = (rpc >= 0x80000000U) ? 1 : (want_hot && rhs);
+                    if (rpc < 0x80000000U || rhs) {
+                        if (mvpu_jit_compile_zone(js, ram, ram_size, rpc, rhot, -1) > 0)
+                            compiled++;
                     }
-                    uint32_t p1 = js->npatches;
-                    uint32_t max_f = (e->score >= 32U) ? 2U : 1U;
-                    uint32_t lim = (p1 - p0 > max_f) ? (p0 + max_f) : p1;
-                    for (uint32_t p = p0; p < lim && js->code_len < follow_limit; p++) {
-                        uint32_t tgt = js->patches[p].tgt_pc;
-                        if (tgt && js->cur_warm_page < MVPU64_JIT_MAX_PAGES - 1U) {
-                            int ths = (js->cur_hot_off + 256U <= MVPU64_JIT_HOT_SIZE);
-                            if (tgt >= 0x80000000U && !ths)
-                                continue;
-                            int thot = (tgt >= 0x80000000U) ? 1 : (want_hot && ths);
-                            js->last_cont_pc = 0U;
-                            if (mvpu_jit_compile_zone(js, ram, ram_size, tgt, thot, -1) > 0)
-                                compiled++;
-                        }
+                }
+                uint32_t p1 = js->npatches;
+                uint32_t max_f = (e->score >= 32U) ? 2U : 1U;
+                uint32_t lim = (p1 - p0 > max_f) ? (p0 + max_f) : p1;
+                for (uint32_t p = p0; p < lim && js->code_len < follow_limit; p++) {
+                    uint32_t tgt = js->patches[p].tgt_pc;
+                    if (tgt && js->cur_warm_page < MVPU64_JIT_MAX_PAGES - 1U && !span_interior(js, tgt)) {
+                        int ths = (js->cur_hot_off + 256U <= MVPU64_JIT_HOT_SIZE);
+                        if (tgt >= 0x80000000U && !ths)
+                            continue;
+                        int thot = (tgt >= 0x80000000U) ? 1 : (want_hot && ths);
+                        js->last_cont_pc = 0U;
+                        if (mvpu_jit_compile_zone(js, ram, ram_size, tgt, thot, -1) > 0)
+                            compiled++;
                     }
                 }
             }
-            else if (rc == -2) js->full_rejects++;
-            else if (rc == -1 && !js->table[free_slot].entry) e->bad = 1U;
         }
+        else if (rc == -2) js->full_rejects++;
+        else if (rc == -1 && !js->table[free_slot].entry) e->bad = 1U;
     }
     if (js->misses_dirty)
         mvpu_jit_sort_misses(js);

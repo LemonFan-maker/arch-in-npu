@@ -40,6 +40,11 @@ struct mvpu_jit_prof {
     uint8_t smc_cnt;
 };
 
+struct mvpu_jit_span {
+    uint32_t lo;
+    uint32_t hi;
+};
+
 struct mvpu_jit_state {
     uint8_t resident[MVPU64_JIT_RESIDENT_SIZE];
     uint8_t pool[MVPU64_JIT_POOL_SIZE];
@@ -57,6 +62,10 @@ struct mvpu_jit_state {
     uint32_t warm_hot_cnt;
     uint32_t warm_full_slices;
     uint32_t hot_dead;
+    uint32_t hot_min_score;
+    uint32_t user_seen;
+    uint32_t ncont_spans;
+    struct mvpu_jit_span cont_spans[64];
     uint16_t warm_off[MVPU64_JIT_MAX_PAGES];
     struct mvpu_jit_slot table[MVPU64_JIT_SLOTS];
     uint32_t blocks;
