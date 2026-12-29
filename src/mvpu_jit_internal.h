@@ -125,6 +125,21 @@ static inline uint32_t jit_page_imem_base(uint32_t page_id)
     return MVPU64_JIT_PAGE_BASE + (slot << MVPU64_JIT_PAGE_SHIFT);
 }
 
+#define MVPU64_JIT_VL_LD_W_OFF 0x08cU
+#define MVPU64_JIT_VL_LD_H_OFF 0x092U
+#define MVPU64_JIT_VL_LD_HU_OFF 0x098U
+#define MVPU64_JIT_VL_LD_D_OFF 0x09eU
+#define MVPU64_JIT_VL_ST_W_OFF 0x0a8U
+#define MVPU64_JIT_VL_ST_H_OFF 0x0aeU
+#define MVPU64_JIT_VL_ST_D_OFF 0x0b4U
+#define MVPU64_JIT_UA_WR_W_OFF 0x0beU
+#define MVPU64_JIT_UA_RD_D_OFF 0x1b8U
+#define MVPU64_JIT_UA_RD_HU_OFF 0x1fcU
+#define MVPU64_JIT_UA_RD_H_OFF 0x206U
+#define MVPU64_JIT_UA_WR_H_OFF 0x22cU
+#define MVPU64_JIT_UA_WR_D_OFF 0x266U
+#define MVPU64_JIT_UA_RD_W_OFF 0x758U
+
 void jit_emit16(struct emit_buf *e, uint16_t h);
 void jit_emit32(struct emit_buf *e, uint32_t w);
 void jit_emit_jal_off(struct emit_buf *e, int rd, uint32_t target);
@@ -133,6 +148,7 @@ void jit_e_li32_fixed(struct emit_buf *e, int rd, uint32_t val);
 void jit_patch_j(struct emit_buf *e, uint32_t at, uint32_t target);
 void jit_patch_j_imem(struct emit_buf *e, uint32_t at, uint32_t target_imem);
 void jit_patch_cj(struct emit_buf *e, uint32_t at, uint32_t target);
+void jit_patch_cb(struct emit_buf *e, uint32_t at, int is_nz, int rs1, uint32_t target);
 void jit_patch_b(struct emit_buf *e, uint32_t at, uint32_t f3, int rs1, int rs2, uint32_t target);
 uint32_t jit_e_cj_ph(struct emit_buf *e);
 void jit_e_addi(struct emit_buf *e, int rd, int rs1, int32_t imm);
@@ -169,6 +185,8 @@ void jit_e_sb(struct emit_buf *e, int rs1, int rs2, int32_t imm);
 void jit_e_sh(struct emit_buf *e, int rs1, int rs2, int32_t imm);
 void jit_e_sw(struct emit_buf *e, int rs1, int rs2, int32_t imm);
 void jit_e_jalr(struct emit_buf *e, int rd, int rs1, int32_t imm);
+void jit_e_c_beqz(struct emit_buf *e, int rs1, int32_t imm);
+void jit_e_c_bnez(struct emit_buf *e, int rs1, int32_t imm);
 void jit_e_c_beqz6(struct emit_buf *e, int rs1);
 void jit_e_c_bnez6(struct emit_buf *e, int rs1);
 void jit_e_mv(struct emit_buf *e, int rd, int rs1);
