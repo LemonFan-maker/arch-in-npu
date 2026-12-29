@@ -3,8 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define JIT_WARM_REPACK_PAGES 160U
-#define JIT_KERN_WARM_MIN 64U
+#define JIT_WARM_REPACK_PAGES 768U
+#define JIT_KERN_WARM_MIN 16U
 
 static void jit_reset_alloc(struct mvpu_jit_state *js)
 {
@@ -86,7 +86,7 @@ void mvpu_jit_init(struct mvpu_jit_state *js, uint32_t text_lo, uint32_t text_hi
     js->text_lo = text_lo;
     js->text_hi = text_hi;
     struct emit_buf eb = { js->resident, 0, MVPU64_JIT_RESIDENT_SIZE, MVPU64_JIT_BASE, 0U, 0 };
-    jit_build_trampoline(&eb, text_lo, text_hi);
+    jit_build_trampoline(&eb, text_lo & ~0xfffU, (text_hi + 0xfffU) & ~0xfffU);
     jit_reset_alloc(js);
     js->gen = 1U;
     js->code_len = 0U;
@@ -651,7 +651,7 @@ int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
             continue;
         int is_user = (pc < 0x80000000U);
         int hot_space = (js->cur_hot_off + 256U <= MVPU64_JIT_HOT_SIZE);
-        if (!is_user && !hot_space && e->score < 128U)
+        if (!is_user && !hot_space && e->score < 24U)
             continue;
         uint32_t base = jit_set_base(pc);
         int free_slot = -1;
@@ -670,7 +670,7 @@ int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
         if (free_slot < 0)
             continue;
         uint32_t p0 = js->npatches;
-        int want_hot = is_user ? (hot_space && e->score >= 16U) : 1;
+        int want_hot = hot_space && (!is_user || e->score >= 16U);
         js->last_ret_pc = 0U;
         js->last_cont_pc = 0U;
         int rc = mvpu_jit_compile_zone(js, ram, ram_size, pc, want_hot, free_slot);
@@ -680,16 +680,14 @@ int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
             compiled++;
             if (cpc) {
                 uint32_t hi = cpc;
-                int max_cd = (e->score >= 8U) ? 24 : 4;
+                int max_cd = (e->score >= 8U) ? (is_user ? 24 : 8) : 4;
                 int cd = 0;
                 for (; cd < max_cd && cpc && ((cpc ^ pc) < 8192U) &&
                     !span_interior(js, cpc) &&
                     (is_user || e->score >= 16U) && js->code_len < follow_limit &&
                     js->cur_warm_page < MVPU64_JIT_MAX_PAGES - 1U; cd++) {
                     int fhs = (js->cur_hot_off + 256U <= MVPU64_JIT_HOT_SIZE);
-                    if (cpc >= 0x80000000U && !fhs)
-                        break;
-                    int fhot = (cpc >= 0x80000000U) ? 1 : (want_hot && fhs);
+                    int fhot = fhs && (cpc >= 0x80000000U || want_hot);
                     js->last_cont_pc = 0U;
                     if (mvpu_jit_compile_zone(js, ram, ram_size, cpc, fhot, -1) <= 0)
                         break;
@@ -705,11 +703,9 @@ int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
             if (e->score >= 16U && js->code_len < follow_limit) {
                 if (rpc && js->cur_warm_page < MVPU64_JIT_MAX_PAGES - 1U && !span_interior(js, rpc)) {
                     int rhs = (js->cur_hot_off + 256U <= MVPU64_JIT_HOT_SIZE);
-                    int rhot = (rpc >= 0x80000000U) ? 1 : (want_hot && rhs);
-                    if (rpc < 0x80000000U || rhs) {
-                        if (mvpu_jit_compile_zone(js, ram, ram_size, rpc, rhot, -1) > 0)
-                            compiled++;
-                    }
+                    int rhot = rhs && (rpc >= 0x80000000U || want_hot);
+                    if (mvpu_jit_compile_zone(js, ram, ram_size, rpc, rhot, -1) > 0)
+                        compiled++;
                 }
                 uint32_t p1 = js->npatches;
                 uint32_t max_f = (e->score >= 32U) ? 2U : 1U;
@@ -718,9 +714,7 @@ int mvpu_jit_record_hot(struct mvpu_jit_state *js, const uint8_t *ram,
                     uint32_t tgt = js->patches[p].tgt_pc;
                     if (tgt && js->cur_warm_page < MVPU64_JIT_MAX_PAGES - 1U && !span_interior(js, tgt)) {
                         int ths = (js->cur_hot_off + 256U <= MVPU64_JIT_HOT_SIZE);
-                        if (tgt >= 0x80000000U && !ths)
-                            continue;
-                        int thot = (tgt >= 0x80000000U) ? 1 : (want_hot && ths);
+                        int thot = ths && (tgt >= 0x80000000U || want_hot);
                         js->last_cont_pc = 0U;
                         if (mvpu_jit_compile_zone(js, ram, ram_size, tgt, thot, -1) > 0)
                             compiled++;
