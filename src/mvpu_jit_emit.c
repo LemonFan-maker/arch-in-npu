@@ -217,6 +217,10 @@ void jit_e_sub(struct emit_buf *e, int rd, int rs1, int rs2)
 }
 void jit_e_mul(struct emit_buf *e, int rd, int rs1, int rs2) { jit_emit32(e, emit_r(0x33U, 0, 0x01, rd, rs1, rs2)); }
 void jit_e_mulhu(struct emit_buf *e, int rd, int rs1, int rs2) { jit_emit32(e, emit_r(0x33U, 3, 0x01, rd, rs1, rs2)); }
+void jit_e_div(struct emit_buf *e, int rd, int rs1, int rs2) { jit_emit32(e, emit_r(0x33U, 4, 0x01, rd, rs1, rs2)); }
+void jit_e_divu(struct emit_buf *e, int rd, int rs1, int rs2) { jit_emit32(e, emit_r(0x33U, 5, 0x01, rd, rs1, rs2)); }
+void jit_e_rem(struct emit_buf *e, int rd, int rs1, int rs2) { jit_emit32(e, emit_r(0x33U, 6, 0x01, rd, rs1, rs2)); }
+void jit_e_remu(struct emit_buf *e, int rd, int rs1, int rs2) { jit_emit32(e, emit_r(0x33U, 7, 0x01, rd, rs1, rs2)); }
 void jit_e_sll(struct emit_buf *e, int rd, int rs1, int rs2) { jit_emit32(e, emit_r(0x33U, 1, 0x00, rd, rs1, rs2)); }
 void jit_e_slt(struct emit_buf *e, int rd, int rs1, int rs2) { jit_emit32(e, emit_r(0x33U, 2, 0x00, rd, rs1, rs2)); }
 void jit_e_sltu(struct emit_buf *e, int rd, int rs1, int rs2) { jit_emit32(e, emit_r(0x33U, 3, 0x00, rd, rs1, rs2)); }
