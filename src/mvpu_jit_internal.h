@@ -143,7 +143,9 @@ static inline uint32_t jit_page_imem_base(uint32_t page_id)
 #define MVPU64_JIT_UA_RD_H_OFF 0x206U
 #define MVPU64_JIT_UA_WR_H_OFF 0x22cU
 #define MVPU64_JIT_UA_WR_D_OFF 0x266U
-#define MVPU64_JIT_UA_RD_W_OFF 0x758U
+#define MVPU64_JIT_UA_RD_W_OFF 0x738U
+#define MVPU64_JIT_VL_XDR_OFF 0x75cU
+#define MVPU64_JIT_VL_XDW_OFF 0x762U
 
 void jit_emit16(struct emit_buf *e, uint16_t h);
 void jit_emit32(struct emit_buf *e, uint32_t w);
