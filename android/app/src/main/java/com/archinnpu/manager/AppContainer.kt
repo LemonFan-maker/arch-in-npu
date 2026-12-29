@@ -12,6 +12,7 @@ import com.archinnpu.manager.core.ssh.GuestProbe
 import com.archinnpu.manager.core.ssh.SftpRepository
 import com.archinnpu.manager.core.ssh.SshKeyManager
 import com.archinnpu.manager.core.ssh.SshSessionManager
+import com.archinnpu.manager.core.storage.ImageManager
 import com.archinnpu.manager.core.storage.SettingsStore
 import com.archinnpu.manager.core.vm.SessionStoreAdapter
 import com.archinnpu.manager.core.vm.TelemetryClient
@@ -58,4 +59,5 @@ class AppContainer(context: Context) {
     )
     val sftp = SftpRepository(sshManager)
     val guestProbe = GuestProbe(sshManager)
+    val imageManager = ImageManager(context, shell)
 }

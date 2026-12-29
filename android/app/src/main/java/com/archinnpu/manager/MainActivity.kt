@@ -1,47 +1,343 @@
 package com.archinnpu.manager
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Dashboard
+import androidx.compose.material.icons.rounded.FolderCopy
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.archinnpu.manager.core.model.DiskImageEntry
+import com.archinnpu.manager.core.model.PortForwardRule
+import com.archinnpu.manager.core.model.SnippetItem
+import com.archinnpu.manager.core.model.VmConfig
+import com.archinnpu.manager.core.model.VmState
+import com.archinnpu.manager.service.FloatingHudService
+import com.archinnpu.manager.service.VmForegroundService
 import com.archinnpu.manager.ui.components.AmbientMeshBackground
-import com.archinnpu.manager.ui.components.LiquidGlassSurface
+import com.archinnpu.manager.ui.components.LiquidGlassPill
 import com.archinnpu.manager.ui.components.LocalGlassBackdrop
+import com.archinnpu.manager.ui.screens.DashboardScreen
+import com.archinnpu.manager.ui.screens.FilesNpuScreen
+import com.archinnpu.manager.ui.screens.OnboardingWizard
+import com.archinnpu.manager.ui.screens.SettingsThemeScreen
+import com.archinnpu.manager.ui.screens.SystemScreen
+import com.archinnpu.manager.ui.screens.TerminalScreen
 import com.archinnpu.manager.ui.theme.ArchNpuTheme
 import com.archinnpu.manager.ui.theme.ThemeConfig
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import kotlinx.coroutines.launch
+
+private data class NavTab(val label: String, val icon: ImageVector)
+
+private val mainTabs = listOf(
+    NavTab("Dash", Icons.Rounded.Dashboard),
+    NavTab("Term", Icons.Rounded.Terminal),
+    NavTab("Lab", Icons.Rounded.FolderCopy),
+    NavTab("System", Icons.Rounded.Tune),
+    NavTab("Theme", Icons.Rounded.Palette)
+)
 
 class MainActivity : ComponentActivity() {
+    private val notifPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val container = ArchNpuApp.of(this)
         setContent {
-            ArchNpuTheme(config = ThemeConfig()) {
-                val backdrop = rememberLayerBackdrop()
-                CompositionLocalProvider(LocalGlassBackdrop provides backdrop) {
-                    Box(modifier = Modifier.fillMaxSize()) {
-                        AmbientMeshBackground(modifier = Modifier.layerBackdrop(backdrop))
-                        LiquidGlassSurface(
-                            elevatedChrome = true,
-                            modifier = Modifier.align(Alignment.Center)
-                        ) {
-                            Text(
-                                text = "ArchNPU",
-                                style = MaterialTheme.typography.headlineMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.padding(horizontal = 28.dp, vertical = 18.dp)
-                            )
+            ArchNpuRoot(container = container, activity = this)
+        }
+    }
+}
+
+@Composable
+private fun ArchNpuRoot(container: AppContainer, activity: ComponentActivity) {
+    val scope = rememberCoroutineScope()
+    val themeConfig by container.settings.themeFlow.collectAsState(initial = ThemeConfig())
+    val vmConfig by container.settings.vmConfigFlow.collectAsState(initial = VmConfig())
+    val images by container.settings.imagesFlow.collectAsState(initial = DiskImageEntry.defaults())
+    val forwards by container.settings.forwardsFlow.collectAsState(initial = PortForwardRule.defaults())
+    val snippets by container.settings.snippetsFlow.collectAsState(initial = SnippetItem.defaults())
+    val benchHistory by container.settings.benchFlow.collectAsState(initial = emptyList())
+    val onboardingDone by container.settings.onboardingDoneFlow.collectAsState(initial = true)
+    val hudEnabled by container.settings.hudEnabledFlow.collectAsState(initial = false)
+    val sshPassword by container.settings.sshPasswordFlow.collectAsState(initial = "arch")
+
+    val vmState by container.vmController.state.collectAsState()
+    val activeSession by container.vmController.activeSession.collectAsState()
+    val telemetry by container.vmController.latestTelemetry.collectAsState()
+
+    var selectedTab by remember { mutableIntStateOf(0) }
+    var forceWizard by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        container.vmController.reconnectIfRunning()
+    }
+
+    LaunchedEffect(activeSession) {
+        container.sshManager.attachSerial(activeSession)
+    }
+
+    LaunchedEffect(vmState) {
+        if (vmState == VmState.RUNNING) {
+            VmForegroundService.start(activity)
+        }
+    }
+
+    ArchNpuTheme(config = themeConfig) {
+        val backdrop = rememberLayerBackdrop()
+        CompositionLocalProvider(LocalGlassBackdrop provides backdrop) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                Box(modifier = Modifier.fillMaxSize().layerBackdrop(backdrop)) {
+                    AmbientMeshBackground()
+
+                    if (!onboardingDone || forceWizard) {
+                        OnboardingWizard(
+                            container = container,
+                            vmConfig = vmConfig,
+                            onFinish = {
+                                forceWizard = false
+                                scope.launch { container.settings.setOnboardingDone(true) }
+                            }
+                        )
+                    } else {
+                        val bottomPad = 92.dp
+                        AnimatedContent(
+                            targetState = selectedTab,
+                            transitionSpec = { fadeIn() togetherWith fadeOut() },
+                            label = "main_tab_switch"
+                        ) { tab ->
+                            when (tab) {
+                                0 -> DashboardScreen(
+                                    vmController = container.vmController,
+                                    guestProbe = container.guestProbe,
+                                    vmConfig = vmConfig,
+                                    snippets = snippets,
+                                    onStartVm = {
+                                        VmForegroundService.start(activity)
+                                        scope.launch { container.vmController.startVm(vmConfig) }
+                                    },
+                                    onStopVm = {
+                                        scope.launch { container.vmController.stopVmGraceful() }
+                                    },
+                                    onForceStopVm = {
+                                        scope.launch { container.vmController.forceStopVm() }
+                                    },
+                                    onSelectProfile = { profile ->
+                                        scope.launch { container.vmController.applyProfile(profile) }
+                                    },
+                                    onRefreshNet = {
+                                        scope.launch { container.vmController.refreshNetwork(forwards) }
+                                    },
+                                    onRunSnippet = { snippet ->
+                                        container.sshManager.openSshTab(initialCmd = snippet.command)
+                                        selectedTab = 1
+                                    },
+                                    bottomNavPadding = bottomPad
+                                )
+                                1 -> TerminalScreen(
+                                    sshManager = container.sshManager,
+                                    activeSession = activeSession,
+                                    snippets = snippets,
+                                    savedPassword = sshPassword,
+                                    onSavePassword = { pwd ->
+                                        scope.launch { container.settings.saveSshPassword(pwd) }
+                                    },
+                                    bottomNavPadding = bottomPad
+                                )
+                                2 -> FilesNpuScreen(
+                                    sftp = container.sftp,
+                                    sshManager = container.sshManager,
+                                    telemetry = telemetry,
+                                    benchHistory = benchHistory,
+                                    onRecordBench = { rec ->
+                                        scope.launch { container.settings.appendBench(rec) }
+                                    },
+                                    bottomNavPadding = bottomPad
+                                )
+                                3 -> SystemScreen(
+                                    vmConfig = vmConfig,
+                                    vmState = vmState,
+                                    images = images,
+                                    forwards = forwards,
+                                    lanIp = remember(vmState) { container.network.detectLanIpv4() },
+                                    imageManager = container.imageManager,
+                                    onUpdateConfig = { cfg ->
+                                        scope.launch { container.settings.saveVmConfig(cfg) }
+                                    },
+                                    onSaveImages = { list ->
+                                        scope.launch { container.settings.saveImages(list) }
+                                    },
+                                    onSaveForwards = { list ->
+                                        scope.launch {
+                                            container.settings.saveForwards(list)
+                                            if (vmState == VmState.RUNNING) {
+                                                container.vmController.refreshNetwork(list)
+                                            }
+                                        }
+                                    },
+                                    bottomNavPadding = bottomPad
+                                )
+                                else -> SettingsThemeScreen(
+                                    themeConfig = themeConfig,
+                                    vmConfig = vmConfig,
+                                    hudEnabled = hudEnabled,
+                                    onUpdateTheme = { cfg ->
+                                        scope.launch { container.settings.saveTheme(cfg) }
+                                    },
+                                    onUpdateVmConfig = { cfg ->
+                                        scope.launch { container.settings.saveVmConfig(cfg) }
+                                    },
+                                    onToggleHud = { en ->
+                                        scope.launch { container.settings.setHudEnabled(en) }
+                                        if (en) FloatingHudService.start(activity) else FloatingHudService.stop(activity)
+                                    },
+                                    onShowWizard = { forceWizard = true },
+                                    bottomNavPadding = bottomPad
+                                )
+                            }
                         }
+                    }
+                }
+
+                if (onboardingDone && !forceWizard) {
+                    FloatingLiquidNavBar(
+                        selectedIndex = selectedTab,
+                        onSelect = { selectedTab = it },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FloatingLiquidNavBar(
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val haptic = LocalHapticFeedback.current
+    val scheme = MaterialTheme.colorScheme
+
+    LiquidGlassPill(
+        elevatedChrome = true,
+        modifier = modifier.fillMaxWidth().height(64.dp)
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxSize().padding(5.dp)
+        ) {
+            val itemW = maxWidth / mainTabs.size
+            val slideX by animateDpAsState(
+                targetValue = itemW * selectedIndex,
+                animationSpec = spring(dampingRatio = 0.76f, stiffness = 440f),
+                label = "nav_pill_slide"
+            )
+
+            Box(
+                modifier = Modifier
+                    .offset(x = slideX)
+                    .width(itemW)
+                    .fillMaxHeight()
+                    .clip(CircleShape)
+                    .background(scheme.primaryContainer.copy(alpha = 0.85f))
+            )
+
+            Row(modifier = Modifier.fillMaxSize()) {
+                mainTabs.forEachIndexed { idx, item ->
+                    val sel = idx == selectedIndex
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clip(CircleShape)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {
+                                if (!sel) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSelect(idx)
+                                }
+                            }
+                    ) {
+                        Icon(
+                            imageVector = item.icon,
+                            contentDescription = item.label,
+                            tint = if (sel) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
+                            modifier = Modifier.size(21.dp)
+                        )
+                        Text(
+                            text = item.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (sel) scheme.onPrimaryContainer else scheme.onSurfaceVariant
+                        )
                     }
                 }
             }

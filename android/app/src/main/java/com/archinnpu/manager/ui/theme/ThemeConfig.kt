@@ -25,20 +25,20 @@ enum class TerminalTheme(val label: String, val bgArgb: Long, val fgArgb: Long) 
     SOLARIZED_LIGHT("Solarized Light", 0xFFFDF6E3L, 0xFF586E75L)
 }
 
-data class FlClashSwatch(
+data class ThemeSwatch(
     val name: String,
     val argb: Long
 )
 
-object FlClashSwatches {
+object ThemeSwatches {
     val presets = listOf(
-        FlClashSwatch("FlClash Blue", 0xFF1E64F0L),
-        FlClashSwatch("Arch Cyan", 0xFF1793D1L),
-        FlClashSwatch("Periwinkle", 0xFF5B6AF0L),
-        FlClashSwatch("Emerald", 0xFF10B981L),
-        FlClashSwatch("Rose Quartz", 0xFFE11D48L),
-        FlClashSwatch("Amber Glow", 0xFFF59E0BL),
-        FlClashSwatch("Slate Mono", 0xFF64748BL)
+        ThemeSwatch("Cobalt Blue", 0xFF1E64F0L),
+        ThemeSwatch("Arch Cyan", 0xFF1793D1L),
+        ThemeSwatch("Periwinkle", 0xFF5B6AF0L),
+        ThemeSwatch("Emerald", 0xFF10B981L),
+        ThemeSwatch("Rose Quartz", 0xFFE11D48L),
+        ThemeSwatch("Amber Glow", 0xFFF59E0BL),
+        ThemeSwatch("Slate Mono", 0xFF64748BL)
     )
 }
 

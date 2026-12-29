@@ -37,6 +37,6 @@ class ThemeConfigTest {
         assertEquals(0.0f, extreme.glassRefraction)
         assertEquals(28f, extreme.glassBlurDp)
         assertEquals(9f, extreme.terminalFontSp)
-        assertTrue(FlClashSwatches.presets.size == 7)
+        assertTrue(ThemeSwatches.presets.size == 7)
     }
 }
